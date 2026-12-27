@@ -1,0 +1,17 @@
+-module(required).
+-export([main/0]).
+-check({replace/2, [in_place, no_copy]}).
+
+-spec replace(unique(ebi_heap:cell(u32())), u32()) -> ebi_heap:cell(u32()).
+replace(C, V) ->
+    ok = ebi_heap:store(C, V),
+    C.
+
+-spec run(u32()) -> u32().
+run(Initial) ->
+    {ok, C} = heap:new(Initial),
+    Next = replace(C, 42),
+    ebi_heap:take(Next).
+
+-spec main() -> u32().
+main() -> run(1).

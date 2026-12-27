@@ -1,0 +1,12 @@
+-module(bind_result).
+-behaviour(monad, [result/1]).
+-export_type([result/1]).
+-export_ebi([pure/1, bind/2]).
+-type result(A) :: {error, atom()} | {ok, A}.
+
+-spec pure(A) -> result(A).
+pure(X) -> {ok, X}.
+
+-spec bind(result(A), fun((A) -> result(B))) -> result(B).
+bind({error, Why}, _) -> {error, Why};
+bind({ok, X}, F) -> F(X).

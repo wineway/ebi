@@ -39,7 +39,7 @@ def check_options():
     invoke("check", right, "--emit-rocq", "first.v", "--emit-rocq", "second.v", error="duplicate option")
     invoke("check", right, "--emit-rocq", "model.txt", error=".v file")
     invoke("build", right, "--verify-memory", manifest, "--emit-interface",
-           "-o", batch, error="--verify-memory cannot be combined with --emit-interface")
+           "-o", batch, error="E_MEMORY_MANIFEST")
     invoke("verify", right, "--verify-memory", manifest, "--emit-rocq", manifest, error="E_OUTPUT_COLLISION")
     assert manifest.read_text() == "must not be overwritten"
     assert not batch.exists() and not (root / "first.v").exists()

@@ -1,0 +1,104 @@
+-module(edge_result).
+-export([source/3, plain/3, ordinary/4, conditional/3, by_case/3, last/3,
+         bound/4, bound_case/4, partial/3, partial_case/3,
+         repeated/2, repeated_case/2, nested/2, nested_case/2]).
+
+-type result(T) :: {ok, T} | {error, missing | blocked}.
+
+%% The selector, payload and potential exception have independent inputs.
+-spec source(byte(), ebi:i32(), byte()) -> result(ebi:i32()).
+source(0, X, D) ->
+    _ = 42 div D,
+    {ok, X};
+source(1, _, _) -> {error, missing};
+source(_, _, _) -> {error, blocked}.
+
+-spec plain(byte(), ebi:i32(), byte()) -> ebi:i32().
+plain(F, X, D) ->
+    {ok, Y} = source(F, X, D),
+    Y.
+
+-spec ordinary(byte(), ebi:i32(), byte(), ebi:i32()) -> ebi:i32().
+ordinary(F, X, D, Y) ->
+    {ok, Y} = source(F, X, D),
+    Y.
+
+-spec zero(ebi:i32()) -> result(boolean()).
+zero(X) -> {ok, X =:= 0}.
+
+-spec conditional(byte(), ebi:i32(), byte()) -> result(boolean()).
+conditional(F, X, D) ->
+    maybe
+        {ok, Y} ?= source(F, X, D),
+        zero(Y)
+    end.
+
+-spec by_case(byte(), ebi:i32(), byte()) -> result(boolean()).
+by_case(F, X, D) ->
+    case source(F, X, D) of
+        {ok, Y} -> zero(Y);
+        Error -> Error
+    end.
+
+-spec last(byte(), ebi:i32(), byte()) -> result(ebi:i32()).
+last(F, X, D) ->
+    maybe {ok, _Y} ?= source(F, X, D) end.
+
+%% Both following forms look like a bind except that Y is already bound.
+%% A spurious call on zero changes a successful mismatch into an error.
+-spec accepted(ebi:i32()) -> result(ebi:i32()).
+accepted(0) -> {error, blocked};
+accepted(_) -> {ok, 17}.
+
+-spec bound(byte(), ebi:i32(), byte(), ebi:i32()) -> result(ebi:i32()).
+bound(F, X, D, Y) ->
+    maybe {ok, Y} ?= source(F, X, D), accepted(Y) end.
+
+-spec bound_case(byte(), ebi:i32(), byte(), ebi:i32()) -> result(ebi:i32()).
+bound_case(F, X, D, Y) ->
+    case source(F, X, D) of
+        {ok, Y} -> accepted(Y);
+        Original -> Original
+    end.
+
+-spec partial(byte(), ebi:i32(), byte()) -> result(ebi:i32()).
+partial(F, X, D) ->
+    maybe {ok, 42} ?= source(F, X, D), {ok, 17} end.
+
+-spec partial_case(byte(), ebi:i32(), byte()) -> result(ebi:i32()).
+partial_case(F, X, D) ->
+    case source(F, X, D) of
+        {ok, 42} -> {ok, 17};
+        Original -> Original
+    end.
+
+%% Mismatching the second occurrence of X preserves both fields in order.
+-spec repeated(u32(), u32()) -> result({u32(), u32()}).
+repeated(A, B) ->
+    maybe {ok, {X, X}} ?= {ok, {A, B}}, {ok, {1, 2}} end.
+
+-spec repeated_case(u32(), u32()) -> result({u32(), u32()}).
+repeated_case(A, B) ->
+    case {ok, {A, B}} of
+        {ok, {X, X}} -> {ok, {1, 2}};
+        Original -> Original
+    end.
+
+%% B = 4 fails the inner match but succeeds in the enclosing block.
+%% Neither the version of A nor the inner binding of X can escape.
+-spec nested(u32(), u32()) -> {u32(), u32(), u32()}.
+nested(A, B) ->
+    Local = maybe
+                A := 7,
+                X = maybe 0 ?= B, A end,
+                4 ?= X,
+                9
+            end,
+    X = 11,
+    {Local, A, X}.
+
+-spec nested_case(u32(), u32()) -> {u32(), u32(), u32()}.
+nested_case(A, B) ->
+    X = case B of 0 -> 7; _ -> B end,
+    Local = case X of 4 -> 9; _ -> X end,
+    {Local, A, 11}.

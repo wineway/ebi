@@ -1,0 +1,4 @@
+-module(monad).
+-kind M :: type() -> type().
+-callback pure(A) -> M(A).
+-callback bind(M(A), fun((A) -> ebi:app(M, B))) -> M(B).

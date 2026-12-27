@@ -66,6 +66,8 @@ thread_local int32_t switched;
 thread_local bool active;
 
 void onAlternateStack() {
+    if (active)
+        REQUIRE(ebi_rt_v1_context_exit(current) == EBI_RT_NOT_OWNER);
     switched = active ? ebi_rt_v1_sync_leave(current) : ebi_rt_v1_sync_enter(current, 1024, 1);
 }
 

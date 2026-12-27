@@ -32,8 +32,20 @@ bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool opti
 bool needsStack(const RuntimeProgram& program);
 bool mayParkHere(const RuntimeFunction& function);
 bool needsMailbox(const RuntimeProgram& program);
+bool needsProcesses(const RuntimeProgram& program);
 bool needsContext(const RuntimeProgram& program);
 bool runtimeSymbol(llvm::StringRef name);
+struct HostInteger {
+    std::string module, name, symbol;
+};
+HostInteger hostInteger(std::string_view selection);
+struct LoweringOptions {
+    bool layout{true};
+    bool normalize{true};
+    bool allowInline{true};
+    bool sequenceFusion{true};
+};
 llvm::json::Object translate(const RuntimeProgram& program, const RuntimeModule& owner,
-                             llvm::Module& output, bool probe, bool versionLoops);
+                             llvm::Module& output, bool probe, bool versionLoops,
+                             LoweringOptions lowering = {}, const HostInteger* host = nullptr);
 } // namespace ebi::aot

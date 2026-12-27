@@ -1,0 +1,6 @@
+-module(blocked).
+-export([main/0]).
+
+% A dependency probe that enters this function will never complete.
+-spec main() -> u32().
+main() -> receive wake_up -> 20 end.

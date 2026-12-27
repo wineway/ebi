@@ -46,6 +46,29 @@ ctest --preset iris -R '^(iris_llvm_reserve|iris_storage|iris_cell_replace|rocq_
 - [rocq_storage.py](../rocq_storage.py) compares the memory model, operation locations, and native ABI. Use `--replace` to select whole-value replacement cases. Source proofs and LLVM link checks each retain their own scope. With the native resource runtime disabled, the capacity and storage tests use `--proof-only` to skip the object and execution checks that require that runtime.
 - [rocq_publication.py](../rocq_publication.py) covers conflicts and failures when publishing models, `.ebii` files, objects, and ABI reports together. [rocq_erasure.py](../rocq_erasure.py) checks that side effects survive erasure and verifies the order in which the native host actually receives messages.
 
+## Native and release checks
+
+M07 uses [native.py](native.py) to build and run the eleven original programs with a supported public entry point at O0 through O3. The 44 executions must return 42. Seven also have a separately checked total model. The other eleven accepted cases remain source checks. The script repeats both cache settings for every negative case, checks diagnostic locations and compares the previous output batch after each failure.
+
+```sh
+python3 -B tests/verification/native.py "$EBI" --jobs 4 --out build/native-replay
+```
+
+M08 and M09 exercise publication, failure, restoration and recovery in fresh working directories. Use a new output directory for each [release.py](release.py) run and the [locked installation](../../tools/rocq/README.md) for each proof profile. Plain runs hide both proof tools. Pure runs verify arithmetic. Iris runs add a memory contract.
+
+```sh
+python3 -B tests/verification/release.py "$EBI" --profile plain --out build/plain-release
+python3 -B tests/verification/release.py "$EBI" --profile pure \
+    --toolchain build/rocq-pure --out build/pure-release
+python3 -B tests/verification/release.py "$EBI" --profile iris \
+    --toolchain build/rocq --out build/iris-release
+python3 -B tests/verification/release.py "$EBI" --profile iris \
+    --toolchain build/rocq --restore build/iris-release --out build/iris-repeat
+python3 -B tests/verification/release_check.py build/iris-repeat --baseline build/iris-release
+```
+
+Each capture includes its own restoration test. The optional `--restore` compares a prior capture with a fresh build using the supplied compiler and toolchain. [release_check.py](release_check.py) checks saved data offline. Only running the compiler and proof tools again produces fresh evidence.
+
 ## Independent mathematical models
 
 In [Counterexamples.v](Counterexamples.v), `Bounds` checks counterexamples to using a single branch's upper bound, and `UnionChecks` checks disjunctive membership conditions. These two independent verification runs count separately. All 22 calls to `Print Assumptions` should report that the declarations are closed. `rocqchk` should list no axioms. Only the independent tests for invalid reflexivity proofs and illegal calls use `Fail`.

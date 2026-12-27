@@ -694,10 +694,14 @@ class Ownership {
         auto sig = memorySignature(e);
         if (e->target) sig = e->target->sig;
         if (!e->target && e->op == Op::Call && e->module == "ebi_slice" &&
-            e->text == "checked_sub" && e->args.size() == 3 && e->args[0]->type) {
+            (e->text == "checked_sub" || e->text == "checked_sub_mut") &&
+            e->args.size() == 3 && e->args[0]->type) {
             auto source = base(e->args[0]->type);
-            if (isHandle(source) && !heapCell(source) && !builtin(source, "ebi_mem", "arena"))
+            if (isHandle(source) && !heapCell(source) && !builtin(source, "ebi_mem", "arena")) {
+                if (e->text == "checked_sub_mut")
+                    source = ty(K::Name, "borrow_mut", {source}, "ebi", e->loc);
                 sig = Signature{e->loc, {source, range({}, {}), range({}, {})}, e->type};
+            }
         }
         size_t offset = 0;
         if (e->op == Op::Apply) {

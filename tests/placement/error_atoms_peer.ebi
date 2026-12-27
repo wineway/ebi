@@ -1,0 +1,36 @@
+-module(error_atoms_peer).
+-export([signal/1, tagged/1, command/1]).
+
+%% The source order deliberately differs from the order of reason codes.
+-spec signal(u8()) -> u8().
+signal(X) ->
+    case X of
+        0 -> erlang:error(map_second);
+        1 -> erlang:error(filter_first);
+        2 -> erlang:error(badarg);
+        3 -> erlang:error(badarith);
+        4 -> erlang:error(system_limit);
+        5 -> erlang:error(rethrown);
+        6 -> erlang:error(waiting);
+        7 -> erlang:error(closed);
+        8 -> erlang:error('atom-seven');
+        9 -> error(user_value);
+        _ -> X
+    end.
+
+%% A resolved local call to error/1 still has its declared semantics.
+-spec error(user_value) -> u8().
+error(_) -> 9.
+
+%% Returning and raising the same reason must use different status ranges.
+-spec tagged(u8()) -> {ok,u8()} | {error,map_second}.
+tagged(0) -> {error,map_second};
+tagged(1) -> erlang:error(map_second);
+tagged(2) -> erlang:error(filter_first);
+tagged(X) -> {ok,X}.
+
+-spec command(u8()) -> ok | {error,map_second}.
+command(0) -> {error,map_second};
+command(1) -> erlang:error(map_second);
+command(2) -> erlang:error(filter_first);
+command(_) -> ok.

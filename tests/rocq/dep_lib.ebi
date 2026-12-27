@@ -1,0 +1,15 @@
+-module(dep_lib).
+-export_ebi([sample/0, size/0, depth/0]).
+-total([sample/0, size/0, depth/0]).
+
+-spec sample() -> ebi:sigma(ebi:nat(L), ebi:vec(L, ebi:nat())).
+sample() ->
+    Xs = [3, 5, 7],
+    dep_ops:pack([dep_ops:lookup(Xs, 2), dep_ops:lookup(Xs, 0),
+                  dep_ops:lookup(Xs, 2)]).
+
+-spec size() -> non_neg_integer().
+size() -> dep_ops:seed(size) + 1.
+
+-spec depth() -> ebi:nat(2).
+depth() -> dep_ops:count({link, 4, {link, 8, nil}}).

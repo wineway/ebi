@@ -1,0 +1,54 @@
+-module(calls).
+-export([direct/3, ordinary/3, resident/3, placed/3, pause/3, immediate/3]).
+
+-spec direct(u32(), byte(), byte()) -> byte().
+direct(0, X, _) -> X;
+direct(N, X, Y) when N > 0 -> direct(N - 1, Y, (X + Y) rem 251).
+
+-spec next(byte(), byte()) -> byte().
+next(X, Y) -> (X + Y) rem 251.
+
+-spec ordinary(u32(), byte(), byte()) -> byte().
+ordinary(0, X, _) -> X;
+ordinary(N, X, Y) when N > 0 ->
+    Z = next(X, Y),
+    ordinary(N - 1, Y, Z).
+
+-spec resident(u32(), byte(), byte()) -> byte().
+resident(N, X, Y) ->
+    Z = ordinary(N, X, Y),
+    erlang:yield(),
+    Z.
+
+-spec local_step(byte(), byte()) -> byte().
+local_step(X, Y) ->
+    Pair = stack:hint({X, Y}),
+    {A, B} = Pair,
+    (A + B) rem 251.
+
+-spec steps(u32(), byte(), byte()) -> byte().
+steps(0, X, _) -> X;
+steps(N, X, Y) when N > 0 ->
+    Z = local_step(X, Y),
+    steps(N - 1, Y, Z).
+
+-spec placed(u32(), byte(), byte()) -> byte().
+placed(N, X, Y) ->
+    Z = steps(N, X, Y),
+    erlang:yield(),
+    Z.
+
+-spec pause(u32(), byte(), byte()) -> byte().
+pause(0, X, _) -> X;
+pause(N, X, Y) when N > 0 ->
+    Z = next(X, Y),
+    erlang:yield(),
+    pause(N - 1, Y, Z).
+
+-spec ready(byte(), byte()) -> byte().
+ready(X, Y) -> receive after 0 -> next(X, Y) end.
+
+-spec immediate(u32(), byte(), byte()) -> byte().
+immediate(_, X, Y) ->
+    Z = ready(X, Y),
+    Z.

@@ -1,0 +1,22 @@
+-module(dispatch).
+-export_ebi([checked/0]).
+-export([ordinary/0]).
+-total([checked/0, ordinary/0, apply_twice/2, delta/1, inc/1, seed/0]).
+
+-spec apply_twice(fun((ebi:nat()) -> ebi:nat()), ebi:nat()) -> ebi:nat().
+apply_twice(F, X) -> F(F(X)).
+
+-spec delta(fun(() -> ebi:nat())) -> ebi:nat(0).
+delta(G) -> G() - G().
+
+-spec inc(ebi:nat()) -> ebi:nat().
+inc(X) -> X + 1.
+
+-spec seed() -> ebi:nat().
+seed() -> 7.
+
+-spec checked() -> ebi:nat(9).
+checked() -> apply_twice(fun inc/1, seed()) + delta(fun seed/0).
+
+-spec ordinary() -> non_neg_integer().
+ordinary() -> apply_twice(fun inc/1, 31).

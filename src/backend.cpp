@@ -81,7 +81,7 @@ public:
             close(batch);
         close(fd);
     }
-    bool matches(const fs::path& relative, std::string_view bytes) const;
+    bool matches(const fs::path& relative, std::string_view bytes, bool executable) const;
     bool current(const fs::path& path) const {
         struct stat pinned{}, now{};
         return fstat(batch, &pinned) == 0 && lstat(path.c_str(), &now) == 0 &&
@@ -98,7 +98,7 @@ void checkDestination(const fs::path& path) {
 bool targetFile(const fs::path& relative) {
     auto name = relative.filename().string();
     for (auto suffix : {".o", ".ll", ".s", ".abi.json", ".allocation.json", ".layout.json",
-                        ".opt.json", ".so", ".link.json"})
+                        ".opt.json", ".so", ".run", ".link.json"})
         if (name.ends_with(suffix))
             return true;
     return false;
@@ -107,7 +107,7 @@ bool targetFile(const fs::path& relative) {
 // Only regular files reached without traversing symlinks are members of the
 // published batch. Compare against private output, never pass caller-supplied
 // bytes to an object reader, a linker or the dynamic loader.
-bool DirectoryLock::matches(const fs::path& relative, std::string_view bytes) const {
+bool DirectoryLock::matches(const fs::path& relative, std::string_view bytes, bool executable) const {
     int file = batch;
     for (auto it = relative.begin(); it != relative.end(); ++it) {
         int flags = std::next(it) == relative.end() ? O_NONBLOCK : O_DIRECTORY;
@@ -123,6 +123,8 @@ bool DirectoryLock::matches(const fs::path& relative, std::string_view bytes) co
     struct stat info{};
     bool same =
         fstat(file, &info) == 0 && S_ISREG(info.st_mode) && uintmax_t(info.st_size) == bytes.size();
+    if (same && executable)
+        same = (info.st_mode & 07777) == 0755;
     while (same) {
         char buffer[16384];
         auto n = read(file, buffer, sizeof(buffer));
@@ -167,7 +169,9 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
             throw Error("E_OUTPUT_COLLISION: model would replace retained target " +
                         (out / artifact.relative).string());
         replacing.insert(artifact.relative);
-        if (options.verifyOnly && !lock.matches(artifact.relative, readFile(artifact.staged)))
+        const bool executable = !artifact.model && artifact.relative.extension() == ".run";
+        if (options.verifyOnly &&
+            !lock.matches(artifact.relative, readFile(artifact.staged), executable))
             throw Error("E_LINK_ARTIFACT: missing or inconsistent published artifact " +
                         (out / artifact.relative).string());
     }
@@ -185,7 +189,7 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
             // An interface-only check cannot refresh an already built module.
             // Keep the object and its checked library in the same generation.
             for (const auto& module : program.modules)
-                for (auto suffix : {".o", ".abi.json", ".so", ".link.json"})
+                for (auto suffix : {".o", ".abi.json", ".so", ".run", ".link.json"})
                     if (fs::exists(fs::symlink_status(out / (module.name + suffix))))
                         throw Error("E_OUTPUT_COLLISION: use build --emit-interface to update " +
                                     module.name + " alongside native artifacts");
@@ -193,12 +197,12 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
         for (const auto& entry : fs::directory_iterator(out)) {
             const auto& path = entry.path();
             std::error_code statusError;
-            if (path.extension() != ".ebii" || replacing.contains(path.filename()))
+            if (path.extension() != ".ebii")
                 continue;
             if (options.verifyOnly && !fs::is_regular_file(entry.symlink_status()))
                 throw Error("E_LINK_ARTIFACT: invalid retained interface " + path.string());
             if (entry.is_regular_file(statusError))
-                verifyRetainedInterface(program, path, sources);
+                verifyRetainedInterface(program, path, sources, replacing.contains(path.filename()));
         }
     }
 
@@ -244,6 +248,10 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
         auto file = next / artifact.relative;
         fs::create_directories(file.parent_path());
         fs::copy_file(artifact.staged, file);
+        if (!artifact.model && artifact.relative.extension() == ".run")
+            fs::permissions(file, fs::perms::owner_all | fs::perms::group_read |
+                                      fs::perms::group_exec | fs::perms::others_read |
+                                      fs::perms::others_exec);
     }
     if (!fs::exists(previous)) {
         fs::rename(next, out);
@@ -308,13 +316,26 @@ std::string Verified::linkInputs(const Options& options) const {
     field(options.partialSpecialization ? "partial" : "generic");
     field(options.emitInterface ? "interface" : "");
     field(options.stagedModel.empty() ? "" : "model");
-    field(evidence.memory ? evidence.memory->name() : "");
-    if (auto& memory = evidence.memory) {
+    // Preserve the original framing for zero or one request. A batch
+    // commits to the full ordered declaration list and one common model.
+    if (evidence.memory.empty())
+        field("");
+    else if (evidence.memory.size() > 1) {
+        field("memory-batch-v1");
+        field(std::to_string(evidence.memory.size()));
+    }
+    for (size_t i = 0; i < evidence.memory.size(); ++i) {
+        const auto& memory = evidence.memory[i];
+        field(memory->name());
         field(memory->function->name());
         field(std::to_string(memory->valueId));
-        field(memory->theorem());
+        field(rocq::memoryDeclaration(evidence.memory, i));
         field(rocq::memoryStatement(*memory));
-        field(evidence.rocq->checkedMemorySource);
+    }
+    if (!evidence.memory.empty()) {
+        if (!evidence.rocq || !evidence.rocq->checkedMemorySource)
+            throw Error("E_PROOF_EVIDENCE: missing linked memory model");
+        field(*evidence.rocq->checkedMemorySource);
     }
     auto flags = options.nativeOptions;
     flags.erase("--link-runtime"); // The archive itself is independently pinned.
@@ -410,8 +431,8 @@ void validateModelInputs(const Options& options, const std::set<fs::path>& loade
         check(input);
     for (const auto& input : loaded)
         check(input);
-    if (!options.memoryFile.empty())
-        check(options.memoryFile);
+    for (const auto& manifest : options.memoryFiles)
+        check(manifest);
     auto runtime = options.nativeOptions.find("--link-runtime");
     if (runtime != options.nativeOptions.end() && !runtime->second.empty())
         check(runtime->second);
@@ -425,9 +446,6 @@ void validateOptions(Options& opts) {
     validateReplayMode(opts);
     if (opts.emitInterface && opts.action != "build" && opts.action != "check")
         throw Error("--emit-interface requires check or build");
-    if (!opts.memoryFile.empty() && opts.emitInterface)
-        throw Error("--verify-memory cannot be combined with --emit-interface: "
-                    "the current interface format cannot record memory contracts");
     validateModelInputs(opts, {});
     if (!opts.rocqFile.empty() && opts.rocqFile.extension() != ".v")
         throw Error("--emit-rocq requires a .v file");

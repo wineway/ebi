@@ -9,7 +9,8 @@ extern "C" {
 
 /* V1 managed immutable bytes. Roots, including aliases, are local to ctx.
  * Copying a root value never creates a second root. While a yield or receive
- * is pending, only info, stats and collection are allowed on the view heap.
+ * is pending, only the owner may inspect roots or collect. Stats remain
+ * available from other threads, without pinning objects or blocking entry.
  * Other view operations return EBI_RT_NOT_OWNER without calling user code. */
 typedef uint64_t ebi_rt_view_root;
 

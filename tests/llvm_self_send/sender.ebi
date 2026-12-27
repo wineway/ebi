@@ -1,0 +1,5 @@
+-module(sender).
+-export([send/0]).
+
+-spec send() -> boolean().
+send() -> (self() ! sent) =:= sent.

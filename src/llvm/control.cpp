@@ -1,12 +1,26 @@
+#include "ebi/arrays.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/heap.hpp"
 #include "emitter.hpp"
+#include "runtime_visit.hpp"
 
 #include <llvm/IR/CFG.h>
 
 #include <cstdlib>
 
 namespace ebi::aot {
+namespace {
+bool exclusiveBytes(const Ty& input) {
+    if (writableSlice(input))
+        return true;
+    if (!modeType(input) || input->name != "borrow_mut")
+        return false;
+    const auto& value = input->args.front();
+    return value->kind == K::Name && value->name == "buffer" &&
+           (value->module == "ebi_mem" || value->module == "ebi");
+}
+} // namespace
+
 void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure) {
     auto check = [&](V* matched) {
         if (failure)
@@ -17,6 +31,28 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
     if (pat->op == Op::Var) {
         if (pat->text == "_")
             return;
+        if (value.kind == Value::Variant && !env.contains(pat->binding)) {
+            // A catch-all may have been narrowed to a single failure arm.
+            // Carry just that arm across a change of success payload type.
+            auto narrowed = variantAlternative(pat->type);
+            auto shape = variantShape(value.type);
+            if (shape && narrowed) {
+                for (size_t i = 0; i < shape->alternatives.size(); ++i) {
+                    const auto& arm = shape->alternatives[i];
+                    if (arm.tag != narrowed->tag || arm.tuple != narrowed->tuple ||
+                        arm.fields.size() != narrowed->fields.size())
+                        continue;
+                    auto source = value.type->kind == K::Union ? value.type->args[i] : value.type;
+                    if (!subtype(pat->type, source))
+                        continue;
+                    check(b.CreateICmpEQ(value.data, b.getInt32(i)));
+                    auto field = value.fields.at(i);
+                    field.logical = pat->type;
+                    env.emplace(pat->binding, std::move(field));
+                    return;
+                }
+            }
+        }
         // A matched error tuple carries no success payload. In particular,
         // forwarding an allocation error as a binary error needs no buffer.
         bool error = (value.kind == Value::Result || value.kind == Value::Command) && pat->type &&
@@ -24,6 +60,8 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
                      pat->type->args[0]->kind == K::Literal && pat->type->args[0]->name == "error";
         auto [it, fresh] =
             env.emplace(pat->binding, error ? Value{Value::Result, value.data} : value);
+        if (fresh && pat->type && !(specialized() && contains(pat->type, K::Var)))
+            it->second.logical = pat->type;
         if (!fresh)
             check(compare("=:=", it->second, value, pat->loc));
         return;
@@ -31,6 +69,37 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
     if (pat->op == Op::Match) {
         for (const auto& p : pat->args)
             pattern(p, value, env, failure);
+        return;
+    }
+    if (value.kind == Value::Variant && (pat->op == Op::Tuple || pat->op == Op::Atom)) {
+        const bool tuple = pat->op == Op::Tuple;
+        auto shape = variantShape(value.type);
+        if (!shape || (tuple && (pat->args.empty() || pat->args[0]->op != Op::Atom)))
+            reject(pat->loc, "requires an explicit variant head");
+        const auto& tag = tuple ? pat->args[0]->text : pat->text;
+        std::optional<unsigned> selected;
+        for (unsigned i = 0; i < shape->alternatives.size(); ++i) {
+            const auto& alt = shape->alternatives[i];
+            if (alt.tuple != tuple || tag != alt.tag ||
+                (tuple && pat->args.size() != alt.fields.size() + 1))
+                continue;
+            auto source = value.type->kind == K::Union ? value.type->args[i] : value.type;
+            // A template variable in an expanded bind is not a disjoint
+            // type. The checked call has already supplied the actual input.
+            // Still require a unique tag and arity and test every field.
+            if (pat->type && !(specialized() && contains(pat->type, K::Var)) &&
+                meet(pat->type, source)->kind == K::Bottom)
+                continue;
+            if (selected)
+                reject(pat->loc, "ambiguous variant pattern");
+            selected = i;
+        }
+        if (!selected)
+            reject(pat->loc, "no matching variant head");
+        check(b.CreateICmpEQ(value.data, b.getInt32(*selected)));
+        if (tuple)
+            for (size_t i = 1; i < pat->args.size(); ++i)
+                pattern(pat->args[i], value.fields.at(*selected).fields.at(i), env, failure);
         return;
     }
     if (pat->op == Op::Atom && value.kind == Value::Command && pat->text == "ok") {
@@ -126,11 +195,11 @@ const Definition& Emitter::target(const RuntimeNode& node, bool resumable) const
 }
 
 std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& callee, Env& env,
-                                   V** resultSlot) {
+                                   V** resultSlot, bool mustTail) {
     std::vector<V*> values;
     Values consumed;
     std::vector<V*> complete;
-    const bool legacy = current->source.contract &&
+    const bool legacy = !specialized() && current->source.contract &&
                         current->source.contract->initializedCalls.contains(node->valueId);
     bool borrowed = false;
     for (size_t i = 0; i < node->args.size(); ++i) {
@@ -139,7 +208,19 @@ std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& ca
         auto type = scalarDomain(callee.source.inputs.at(i));
         if (value.data && (value.kind == Value::Aggregate || value.kind == Value::View))
             borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
-        if (type->kind == K::Binary && value.kind == Value::Bytes) {
+        if (writableSlice(callee.source.inputs[i])) {
+            if (value.kind != Value::BufferView || !value.writableBytes || !value.offset ||
+                !value.length || callee.boundary || !node->target ||
+                node->target->checked != callee.source.checkedExport)
+                reject(x->loc, "an exclusive slice argument requires a writable buffer view");
+            if (type->args.size() == 2)
+                require(compare("=:=", {Value::Int, value.length},
+                                constant(type->args.front()->name, x->loc), x->loc),
+                        Length);
+            values.insert(values.end(), {value.data, value.offset, value.length});
+        } else if (const auto& layout = callee.variantInputs.at(i)) {
+            values.push_back(packVariant(value, *layout, x->loc));
+        } else if (type->kind == K::Binary && value.kind == Value::Bytes) {
             values.push_back(value.data);
             values.push_back(value.length);
             borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
@@ -153,7 +234,10 @@ std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& ca
             else
                 borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
         } else if (view(type) && value.kind == Value::View) {
-            if (!equal(value.type->args.back(), type->args.back()))
+            if (value.localSequence && (!resultSlot || mustTail))
+                reject(x->loc, "a numeric sequence temporary cannot outlive a tail transfer");
+            if (!equal(value.type->args.back(), type->args.back()) &&
+                !arraySubtype(value.type, type))
                 reject(x->loc, "view format differs from the callee");
             values.push_back(value.data);
             values.push_back(value.length);
@@ -185,7 +269,15 @@ std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& ca
     }
     for (const auto& value : consumed)
         transfer(value, node->loc);
-    if (node->tail && !owners.empty()) {
+    if (node->tail && !specialized() && !owners.empty()) {
+        // A direct call that borrows a byte range returns to finish() or
+        // stop() for cleanup. A jump back to this function's own loop has
+        // no such continuation and cannot carry the caller's owners.
+        if (std::ranges::any_of(callee.source.inputs, exclusiveBytes)) {
+            if (!resultSlot)
+                reject(node->loc, "a recursive byte view cannot retain a local owner");
+            return values;
+        }
         if (std::ranges::find(owners, Value::Arena, &Owner::kind) != owners.end())
             reject(node->loc, "a tail call cannot bypass arena cleanup");
         if (borrowed)
@@ -196,34 +288,102 @@ std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& ca
     return values;
 }
 
+std::pair<Value, V*> Emitter::readPayload(const Ty& payload, T* type, V* dest, V* status,
+                                          const Loc& loc) {
+    // A user error is a normal return with no initialized output. Even a
+    // speculative load followed by a select would read an unwritten slot.
+    V* success = status ? b.CreateIsNull(status) : b.getTrue();
+    auto* before = b.GetInsertBlock();
+    auto* done = status ? block("result.join") : nullptr;
+    if (done) {
+        auto* valid = block("result.success");
+        resultReads.push_back({loc, dest, status, before, valid, done, payload->kind == K::Product});
+        b.CreateCondBr(success, valid, done);
+        b.SetInsertPoint(valid);
+    }
+    V* scalar = payload->kind == K::Product ? dest : b.CreateLoad(type, dest);
+    auto result = unpack(payload, scalar, nullptr, loc);
+    // Newly allocated children and transferred buffers are writable. A
+    // borrowed function input gets its permission from its mode instead.
+    if (result.kind == Value::Buffer)
+        result.writableBytes = true;
+    if (done) {
+        auto* valid = b.GetInsertBlock();
+        b.CreateBr(done);
+        b.SetInsertPoint(done);
+        auto merge = [&](V*& data) {
+            if (!data || llvm::isa<llvm::Constant>(data))
+                return;
+            auto* phi = b.CreatePHI(data->getType(), 2, "result.payload");
+            phi->addIncoming(data, valid);
+            phi->addIncoming(llvm::Constant::getNullValue(data->getType()), before);
+            data = phi;
+        };
+        auto join = [&](this auto&& self, Value& field) -> void {
+            merge(field.data);
+            merge(field.length);
+            for (auto& item : field.fields)
+                self(item);
+        };
+        join(result);
+    }
+    return {std::move(result), success};
+}
+
+Value Emitter::directCall(const RuntimeNode& node, const Definition& callee, Env& env) {
+    const auto& loc = node->loc;
+    V* dest{};
+    auto args = arguments(node, callee, env, &dest);
+    auto* type = callee.callerSlot() ? nullptr
+                 : callee.variantOutput ? callee.variantOutput->storage
+                                        : storage(callee.payload, loc);
+    if (!dest)
+        dest = temporary(type);
+    if (runtimeContext)
+        args.insert(args.begin(), runtimeContext);
+    args.insert(args.begin(), dest);
+    auto* status = b.CreateCall(callee.function, args);
+    propagate(status, callee.tagged);
+    if (callee.callerSlot())
+        return stackValue(callee.payload, dest, loc);
+    if (callee.command)
+        return {Value::Command, status};
+    if (callee.variantOutput)
+        return unpackVariant(b.CreateLoad(type, dest), *callee.variantOutput, loc);
+
+    auto [result, success] = readPayload(callee.payload, type, dest,
+                                         callee.tagged ? status : nullptr, loc);
+    acquire(result, success, dest);
+    return callee.tagged ? Value::ok(status, result) : result;
+}
+
 Value Emitter::call(const RuntimeNode& node, Env& env) {
     auto& name = node->text;
     const auto& loc = node->loc;
     if (node->yields())
         reject(loc, "erlang:yield/0 requires a complete statement or a result binding");
     if (node->target) {
-        auto& callee = target(node);
-        V* dest{};
-        auto args = arguments(node, callee, env, &dest);
-        auto* type = callee.callerSlot() ? nullptr : storage(callee.payload, loc);
-        if (!dest)
-            dest = temporary(type);
-        if (callee.tagged)
-            b.CreateStore(llvm::Constant::getNullValue(type), dest);
-        if (runtimeContext)
-            args.insert(args.begin(), runtimeContext);
-        args.insert(args.begin(), dest);
-        auto* status = b.CreateCall(callee.function, args);
-        propagate(status, callee.tagged);
-        if (callee.callerSlot())
-            return stackValue(callee.payload, dest, loc);
-        V* scalar = callee.payload->kind == K::Product ? dest : b.CreateLoad(type, dest);
-        auto result = unpack(callee.payload, scalar, nullptr, loc);
-        acquire(result, b.CreateIsNull(status), dest);
-        if (callee.command)
-            return {Value::Command, status};
-        return callee.tagged ? Value::ok(status, result) : result;
+        if (node->target->external)
+            return hostCall(node);
+        if (listLookups.contains({node->target->module, node->target->key}))
+            return listLookup(node, env);
+        if (inlineBodies.contains({node->target->module, node->target->key}))
+            return callback(node, env);
+        const auto& callee = target(node);
+        // Include ordinary edges when checking cycles through an Apply
+        // adapter. Calls already analyzed by sequence() have a separate
+        // stack-transfer proof and need no duplicate edge here.
+        if (node->tail && callbackTail && (stackPlans.empty() || specialized())) {
+            const bool cleanup =
+                !owners.empty() && std::ranges::any_of(callee.source.inputs, exclusiveBytes);
+            stackTails[current->function].push_back({callee.function, node->loc, !cleanup});
+        }
+        return directCall(node, callee, env);
     }
+    if (processes && spawnPrimitive(*node))
+        return spawnProcess(node, env);
+    if (processes && selfPrimitive(*node))
+        return processId(node);
     if (node->module == "ebi_num" && name == "checked") {
         if (node->args.size() != 2 || node->args.front()->op != Op::Atom)
             reject(loc, "requires a literal conversion format");
@@ -234,6 +394,10 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
         args.push_back(expression(x, env));
     if (node->stack)
         return stackArray(node, args);
+    if ((node->module == "ebi_array" && (name == "map" || name == "filter" ||
+                                        name == "fill" || name == "from_tuple")) ||
+        node->module == "ebi_vector")
+        return numericSequence(node, args);
     if (node->module == "ebi_array" || node->module == "ebi_slice")
         return collection(node, args);
     if (node->module == "ebi_heap")
@@ -252,14 +416,25 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
                                                extend(args[0], width), extend(args[1], width))};
         }
         if (name == "element" && node->args.size() == 2 && node->args[0]->op == Op::Int &&
-            args[1].kind == Value::Aggregate) {
+            (args[1].kind == Value::Aggregate ||
+             (variantLayouts && (args[1].kind == Value::Result || args[1].kind == Value::Variant)))) {
+            auto tuple = logicalTuple(args[1], loc);
             mpz_class i(node->args[0]->text);
-            if (i > 0 && i <= args[1].fields.size())
-                return args[1].fields.at(i.get_ui() - 1);
+            if (i > 0 && i <= tuple.fields.size())
+                return tuple.fields.at(i.get_ui() - 1);
             reject(loc, "invalid projection");
         }
         if (args.size() == 1) {
             auto kind = args[0].kind;
+            if (kind == Value::Variant && (name == "is_atom" || name == "is_boolean")) {
+                V* matched = b.getFalse();
+                for (size_t i = 0; i < args[0].fields.size(); ++i) {
+                    auto arm = args[0].fields[i].kind;
+                    if (arm == Value::Bool || (name == "is_atom" && arm == Value::Atom))
+                        matched = b.CreateOr(matched, b.CreateICmpEQ(args[0].data, b.getInt32(i)));
+                }
+                return {Value::Bool, matched};
+            }
             if (name == "is_integer")
                 return {Value::Bool, b.getInt1(kind == Value::Int)};
             if (name == "is_float")
@@ -272,6 +447,19 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
                 return {Value::Bool, b.getInt1(kind == Value::Int || kind == Value::Float)};
             if (name == "tuple_size" && kind == Value::Aggregate)
                 return constant(std::to_string(args[0].fields.size()), loc);
+            if (variantLayouts && name == "tuple_size" && kind == Value::Result)
+                return constant("2", loc);
+            if (name == "tuple_size" && kind == Value::Variant) {
+                V* arity = b.getInt32(0);
+                for (size_t i = 0; i < args[0].fields.size(); ++i) {
+                    const auto& arm = args[0].fields[i];
+                    if (arm.kind == Value::Aggregate)
+                        arity = b.CreateSelect(b.CreateICmpEQ(args[0].data, b.getInt32(i)),
+                                               b.getInt32(arm.fields.size()), arity);
+                }
+                require(b.CreateIsNotNull(arity), BadArgument);
+                return {Value::Int, arity};
+            }
         }
     }
     reject(loc, "cannot lower " + node->module + ":" + name + "/" + std::to_string(args.size()));
@@ -286,6 +474,13 @@ Value Emitter::blockValue(const RuntimeNodes& body, Env& env) {
 }
 
 Value Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
+    auto value = emitExpression(node, env, resultUsed);
+    if (!value.logical)
+        value.logical = node->type;
+    return value;
+}
+
+Value Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed) {
     const auto& loc = node->loc;
     auto& args = node->args;
     if (node->op == Op::Call || node->op == Op::BinaryOp || node->op == Op::Unary) {
@@ -334,6 +529,10 @@ Value Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
         return operation(node, env);
     case Op::Call:
         return call(node, env);
+    case Op::Ref:
+    case Op::Lambda:
+    case Op::Apply:
+        return callback(node, env);
     case Op::Tuple: {
         // A one-field record named ok or error has a declared layout,
         // even though its logical tuple has the shape of a tagged result.
@@ -343,9 +542,12 @@ Value Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
                 return Value::ok(b.getInt32(Success), expression(args[1], env));
             if (args[0]->text == "error") {
                 auto error = expression(args[1], env);
-                if (error.kind != Value::Atom)
+                if (error.kind == Value::Atom)
+                    return {Value::Result, error.data};
+                if (!variantLayouts)
                     reject(loc, "error reasons must be atoms");
-                return {Value::Result, error.data};
+                return {Value::Aggregate, nullptr, false, nullptr, node->type,
+                        {atomValue("error"), std::move(error)}};
             }
         }
         Value tuple{Value::Aggregate};
@@ -372,12 +574,19 @@ Value Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
 void Emitter::finish(const Value& value, const Loc& loc) {
     if (!afterScopes.empty())
         return completeScope(&value, nullptr, loc);
+    if (current->variantOutput) {
+        auto* packed = packVariant(value, *current->variantOutput, loc);
+        unwind();
+        b.CreateAlignedStore(packed, current->function->getArg(0), llvm::Align(1));
+        returnStatus(b.getInt32(Success));
+        return;
+    }
     if (current->callerSlot()) {
         if (value.data != current->function->getArg(0) || !value.type ||
             !equal(value.type, current->payload))
             reject(loc, "local result was not constructed directly in its caller's slot");
         unwind();
-        b.CreateRet(b.getInt32(Success));
+        returnStatus(b.getInt32(Success));
         return;
     }
     if (value.kind == Value::Command && current->command)
@@ -401,14 +610,14 @@ void Emitter::finish(const Value& value, const Loc& loc) {
     if (current->payload->kind == K::Product) {
         storeFields(*result, current->payload, current->function->getArg(0), loc);
         unwind();
-        b.CreateRet(b.getInt32(Success));
+        returnStatus(b.getInt32(Success));
         return;
     }
     auto* physical = pack(*result, current->payload, loc);
     transfer(*result, loc);
     unwind();
     b.CreateAlignedStore(physical, current->function->getArg(0), llvm::Align(1));
-    b.CreateRet(b.getInt32(Success));
+    returnStatus(b.getInt32(Success));
 }
 
 void Emitter::sequence(const RuntimeNodes& body, Env& env) {
@@ -428,6 +637,8 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
             discard(statement, expression(statement, env, false));
     }
     const auto& tail = body.back();
+    if (literalError(tail))
+        return;
     if (tail->op == Op::Block)
         return sequence(tail->args, env);
     if (tail->op == Op::Receive)
@@ -436,11 +647,18 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
         return protectedSequence(tail, env);
     if (tail->op == Op::Case) {
         auto scrutinee = expression(tail->args.at(0), env);
+        if (auto bind = recognizeBind(tail, env)) {
+            lowerBind(*bind, {scrutinee}, env, true);
+            return;
+        }
         return clauses(tail->clauses, {scrutinee}, env);
     }
     if (tail->op == Op::If)
         return clauses(tail->clauses, {}, env);
-    if (tail->op == Op::Call && tail->target && tail->tail && &target(tail) == current) {
+    bool tailCall = tail->op == Op::Call && tail->target && tail->tail && !tail->target->external &&
+                    !listLookups.contains({tail->target->module, tail->target->key}) &&
+                    !inlineBodies.contains({tail->target->module, tail->target->key});
+    if (tailCall && &target(tail) == current) {
         auto args = arguments(tail, *current, env);
         if (args.size() != loopArgs.size())
             reject(tail->loc, "tail-call ABI mismatch");
@@ -455,27 +673,28 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
                                                 {"tail", true}});
         return;
     }
-    if (tail->op == Op::Call && tail->target && tail->tail && !stackPlans.empty()) {
+    if (tailCall && !stackPlans.empty()) {
         auto& callee = target(tail);
         bool forward = current->callerSlot() && callee.callerSlot();
         bool scalar = !current->callerSlot() && !callee.callerSlot() && !current->tagged &&
                       !callee.tagged &&
                       (simpleInt(current->payload) || current->payload->kind == K::Float) &&
                       equal(current->payload, callee.payload);
-        bool direct = (forward || scalar) &&
+        bool cleanup = !owners.empty() && std::ranges::any_of(callee.source.inputs, exclusiveBytes);
+        bool direct = (forward || scalar) && !cleanup &&
                       callee.function->getFunctionType() == current->function->getFunctionType();
         stackTails[current->function].push_back({callee.function, tail->loc, direct});
         if (direct) {
             // Neither a caller-owned object nor an unchanged scalar ABI
             // needs a return continuation. A tail hint is insufficient at -O0.
             V* dest = current->function->getArg(0);
-            auto args = arguments(tail, callee, env, &dest);
+            auto args = arguments(tail, callee, env, &dest, true);
             if (!owners.empty() || !afterScopes.empty() || dest != current->function->getArg(0))
                 reject(tail->loc, "cannot transfer the result destination before cleanup");
             args.insert(args.begin(), {dest, runtimeContext});
             auto* status = b.CreateCall(callee.function, args);
             status->setTailCallKind(llvm::CallInst::TCK_MustTail);
-            b.CreateRet(status);
+            returnStatus(status, status);
             operations.push_back(llvm::json::Object{
                 {"function", current->function->getName().str()},
                 {"source", tail->loc.str()},

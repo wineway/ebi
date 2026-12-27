@@ -7,6 +7,7 @@
 #include "ebi/driver.hpp"
 #include "ebi/effects.hpp"
 #include "ebi/generic_resources.hpp"
+#include "ebi/rocq_memory.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -18,6 +19,9 @@ namespace {
 const std::string magic = "EBI-INTERFACE " + std::to_string(FunctionContract::version) + "\n";
 // The v3 envelope adds per-module resource extensions to base v2 contracts.
 constexpr std::string_view storageMagic = "EBI-INTERFACE 3\n";
+constexpr std::string_view memoryMagic = "EBI-INTERFACE 4\n";
+constexpr std::string_view batchMagic = "EBI-INTERFACE 5\n";
+constexpr std::string_view replayHeader = "PROOF-SEMANTICS 1\nMEMORY-CONTRACT 1\n";
 constexpr std::string_view definitions = "DEFINITIONS\n";
 
 [[noreturn]] void invalid(const fs::path& file, const std::string& reason) {
@@ -61,11 +65,46 @@ struct Library {
     std::map<std::string, std::string> sources;
 };
 
-ImportedInterface contents(Reader& reader, const auto& acceptSource) {
+std::string_view replayFormat(std::string_view input) {
+    if (input.starts_with(batchMagic))
+        return batchMagic;
+    return input.starts_with(memoryMagic) ? memoryMagic : std::string_view{};
+}
+
+size_t memoryCount(Reader& reader) {
+    auto field = reader.view();
+    size_t count{};
+    const auto* end = field.data() + field.size();
+    const auto [last, error] = std::from_chars(field.data(), end, count);
+    // Even an empty framed pair takes six bytes. Never allocate based
+    // solely on a length or count from an imported package.
+    if (field.empty() || error != std::errc{} || last != end || count < 2 || field.front() == '0' ||
+        count > reader.bytes.size() / 6)
+        invalid(reader.path, "invalid memory request count");
+    return count;
+}
+
+ImportedInterface contents(Reader& reader, bool storage, std::string_view replay,
+                           const auto& acceptSource) {
     ImportedInterface info;
     info.path = reader.path;
     info.entry = reader.field();
     info.summary = reader.field();
+    info.storage = storage;
+    if (!replay.empty()) {
+        reader.expect(replayHeader);
+        auto base = reader.view();
+        if (base != "2" && base != "3")
+            invalid(reader.path, "unsupported base contract version");
+        info.storage = base == "3";
+        const auto count = replay == batchMagic ? memoryCount(reader) : 1;
+        for (size_t i = 0; i < count; ++i) {
+            MemoryRequest request{reader.field(), reader.field()};
+            if (i && request.selection <= info.memory.back().selection)
+                invalid(reader.path, "memory requests must be strictly ordered");
+            info.memory.push_back(std::move(request));
+        }
+    }
     reader.expect(definitions);
     while (!reader.bytes.empty()) {
         auto unit = reader.field();
@@ -85,13 +124,13 @@ Library decode(const fs::path& file, const std::string& input) {
     if (reader.bytes.starts_with("EBI-INTERFACE 1\n"))
         invalid(file, "v1 lacks inferred effects, rebuild the producer and all dependents from source");
     bool storage = reader.bytes.starts_with(storageMagic);
-    reader.expect(storage ? storageMagic : std::string_view(magic));
+    auto replay = replayFormat(reader.bytes);
+    reader.expect(!replay.empty() ? replay : storage ? storageMagic : std::string_view(magic));
     Library library;
-    library.metadata = contents(reader, [&](const std::string& unit, std::string_view source) {
+    library.metadata = contents(reader, storage, replay, [&](const std::string& unit, std::string_view source) {
         if (!library.sources.emplace(unit, source).second)
             invalid(reader.path, "duplicate definition " + unit);
     });
-    library.metadata.storage = storage;
     return library;
 }
 
@@ -210,6 +249,9 @@ std::string describe(const Program& p, const std::set<std::string>& modules,
         for (auto& impl : m.behaviours)
             out << "  implements " << std::quoted(impl.name) << " via "
                 << (impl.constructor ? label(*impl.constructor) : "-") << " derive=" << impl.derived << '\n';
+        for (const auto& [group, _] : m.laws)
+            out << "  laws-v1 " << std::quoted(group.first) << " "
+                << std::quoted(label(group.second)) << '\n';
         for (auto& [key, decl] : m.layouts) {
             out << "  layout " << std::quoted(label(key)) << " " << decl->mode
                 << " alignment=" << decl->alignment << '\n';
@@ -290,6 +332,28 @@ struct RetainedSources {
 };
 } // namespace
 
+MemoryRequest memoryRequest(const rocq::MemoryPlan& plan) {
+    auto& f = *plan.function;
+    // Core IDs are unique only within a batch. Bind to the operation in
+    // the checked definition, then obtain fresh IDs at each import.
+    unsigned position{}, ordinal{};
+    walk(f.clauses, [&](const Node& term) {
+        ++position;
+        if (term->valueId == plan.valueId) {
+            if (ordinal || term->loc != plan.allocation)
+                fail(term->loc, "E_INTERFACE_MEMORY: ambiguous memory operation");
+            ordinal = position;
+        }
+    });
+    if (!ordinal)
+        fail(plan.allocation, "E_INTERFACE_MEMORY: missing memory operation");
+    auto selection = plan.name() + " " + f.name() + " " + std::to_string(plan.allocation.line) +
+                     ":" + std::to_string(plan.allocation.col);
+    auto binding = "operation=" + std::to_string(ordinal) + " theorem=" + plan.theorem() +
+                   " word-bits=" + std::to_string(plan.wordBits) + " " + plan.scope();
+    return {std::move(selection), std::move(binding)};
+}
+
 std::string exportedContracts(const Program& program, const Module& module) {
     // Use precisely the same serialization for a single-module publication
     // as for a dependency embedded in a multi-module package.
@@ -297,12 +361,13 @@ std::string exportedContracts(const Program& program, const Module& module) {
 }
 
 void verifyRetainedInterface(const RuntimeProgram& program, const fs::path& path,
-                             const InterfaceSources& sources) {
+                             const InterfaceSources& sources, bool replacing) {
     // Read the dependency inventory, including the one in v1 packages. These
     // fields can veto publication but never supply definitions to the compiler.
     ImportedInterface recorded;
     std::string bytes;
     RetainedSources retained;
+    std::map<std::string, std::vector<const MemoryRequest*>> requests;
     bool sharedSource{};
     bool current;
     try {
@@ -311,26 +376,52 @@ void verifyRetainedInterface(const RuntimeProgram& program, const fs::path& path
         auto end = bytes.find('\n');
         if (end == std::string::npos || !bytes.starts_with("EBI-INTERFACE "))
             invalid(path, "malformed version");
-        current = bytes.starts_with(magic) || bytes.starts_with(storageMagic);
+        auto replay = replayFormat(bytes);
+        current = !replay.empty() || bytes.starts_with(magic) || bytes.starts_with(storageMagic);
+        if (replacing && !current && !bytes.starts_with("EBI-INTERFACE 1\n"))
+            invalid(path, "unsupported retained version");
         bool storage = bytes.starts_with(storageMagic);
         reader.bytes.remove_prefix(end + 1);
         // A retained v3 package can rebuild private copies from embedded
         // definitions. Compare the bytes that were actually parsed, even for
         // sources from another package. Reopening a path here could race a
         // source edit between compilation and publication.
-        recorded = contents(reader, [&](const std::string& unit, std::string_view source) {
-            if (!storage) return;
+        recorded = contents(reader, storage, replay, [&](const std::string& unit, std::string_view source) {
+            if (!storage && replay.empty()) return;
             if (unit.ends_with(".ebi") && sources.files.contains(unit)) sharedSource = true;
             auto [it, inserted] = retained.definitions.emplace(unit, source);
             if (!inserted) it->second.reset();
         });
-        recorded.storage = storage;
+        std::set<std::string> functions;
+        for (const auto& request : recorded.memory) {
+            auto [module, entry] = rocq::memorySubject(path, request.selection);
+            if (!recorded.modules.contains(module) || !functions.insert(entry).second ||
+                request.binding.empty())
+                invalid(path, "invalid retained memory subject");
+            requests[module].push_back(&request);
+        }
     } catch (const Error&) {
         // Unrelated files in a shared output directory need not be packages.
-        if (sharedSource ||
+        if (replacing || sharedSource ||
             std::ranges::find(program.modules, path.stem().string(), &RuntimeModule::name) !=
                 program.modules.end())
             invalid(path, "unreadable retained interface, rebuild the batch from source");
+        return;
+    }
+    if (replacing) {
+        // Rebuilding the whole package may change its source locations,
+        // but cannot silently remove or weaken the old requirement.
+        auto subject = [](const MemoryRequest& request) {
+            return request.selection.substr(0, request.selection.rfind(' '));
+        };
+        std::set<std::string> required;
+        for (const auto& old : recorded.memory)
+            required.insert(subject(old));
+        for (const auto& currentRequest : program.memoryRequests)
+            required.erase(subject(currentRequest));
+        if (!required.empty())
+            fail({path.string()}, "E_INTERFACE_MEMORY: cannot remove or change the memory contract " +
+                                      *required.begin());
         return;
     }
     // Compare whole module sections. A quoted identifier can span
@@ -379,7 +470,12 @@ void verifyRetainedInterface(const RuntimeProgram& program, const fs::path& path
             fail(module.loc, "E_INTERFACE_CONTRACT: " + module.name + " conflicts with retained " +
                  path.string() + ", rebuild the batch from source" +
                  difference(expected, module.exportedContracts));
-        if (recorded.storage) retained.check(module, path, sources);
+        if (recorded.storage || !recorded.memory.empty())
+            retained.check(module, path, sources);
+        for (auto request : requests[module.name])
+            if (!std::ranges::contains(program.memoryRequests, *request))
+                fail(module.loc, "E_INTERFACE_MEMORY: retained package requires replay of " +
+                                     request->selection);
     }
 }
 
@@ -401,9 +497,24 @@ void loadInterface(Program& program, const fs::path& path, std::vector<SourceUni
 }
 
 void verifyInterfaces(const Program& program, const std::vector<fs::path>& requirements) {
-    if (program.packages)
-        for (auto& item : program.packages->imports) compare(program, item);
-    for (auto& file : requirements) compare(program, decode(file, readFile(file)).metadata);
+    auto& packages = *program.packages;
+    packages.replay.clear();
+    auto check = [&](const ImportedInterface& info) {
+        compare(program, info);
+        for (auto& request : info.memory) {
+            auto plan = rocq::memoryPlan(program, info.path, request.selection);
+            auto& f = *plan.function;
+            if (!info.modules.contains(f.module) || (!f.exported && !f.checkedExport))
+                fail({info.path.string()}, "E_INTERFACE_MEMORY: expected an exported package member");
+            if (memoryRequest(plan) != request)
+                fail({info.path.string()}, "E_INTERFACE_MEMORY: memory binding differs from source");
+            packages.replay.push_back(std::make_shared<const rocq::MemoryPlan>(std::move(plan)));
+        }
+    };
+    for (auto& item : packages.imports)
+        check(item);
+    for (auto& file : requirements)
+        check(decode(file, readFile(file)).metadata);
 }
 
 std::string dumpInterfaces(const Program& program) {
@@ -424,9 +535,22 @@ InterfaceFile emitInterface(const Verified& checked) {
     std::ostringstream out;
     bool storage{};
     auto description = describe(p, modules, &storage);
-    out << (storage ? storageMagic : std::string_view(magic));
+    const auto& plans = checked.memoryPlans();
+    out << (plans.size() > 1 ? batchMagic : !plans.empty() ? memoryMagic
+                             : storage ? storageMagic : std::string_view(magic));
     field(out, p.entry);
     field(out, description);
+    if (!plans.empty()) {
+        out << replayHeader;
+        field(out, storage ? "3" : "2");
+        if (plans.size() > 1)
+            field(out, std::to_string(plans.size()));
+        for (const auto& plan : plans) {
+            auto request = memoryRequest(*plan);
+            field(out, request.selection);
+            field(out, request.binding);
+        }
+    }
     out << definitions;
     for (auto& [name, identity] : p.packages->packaged) {
         field(out, name);

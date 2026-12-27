@@ -20,7 +20,8 @@ int main(int argc, char** argv) try {
     bool binding =
         runtimeCode || (argc == 6 && std::string_view(argv[4]) == "--verify-runtime-binding");
     bool linked = argc == 6 && std::string_view(argv[4]) == "--verify-linked";
-    bool verifyBatch = linked || (argc == 5 && std::string_view(argv[4]) == "--verify-batch");
+    bool host = argc == 6 && std::string_view(argv[4]) == "--verify-host-integer";
+    bool verifyBatch = host || linked || (argc == 5 && std::string_view(argv[4]) == "--verify-batch");
     bool code = (argc == 5 || argc == 6) && std::string_view(argv[4]) == "--verify-link-code";
     bool verifyOnly = code || (argc == 5 && std::string_view(argv[4]) == "--verify-only");
     bool checkCells = argc == 5 && std::string_view(argv[4]) == "--verify-cell-ir";
@@ -29,8 +30,9 @@ int main(int argc, char** argv) try {
         throw Error("usage: test_llvm_probe source.ebi output-dir -O0|-O1|-O2|-O3 "
                     "[--verify-only|--verify-batch|--verify-linked "
                     "FILE|--verify-link-code [FILE]|--verify-update-ir|--verify-cell-ir|"
-                    "--verify-runtime-binding FILE|--verify-runtime-code FILE]");
-    const auto& probe = linked || code || binding ? llvmBackend() : llvmProbeBackend();
+                    "--verify-runtime-binding FILE|--verify-runtime-code FILE|"
+                    "--verify-host-integer MODULE:FUNCTION/0]");
+    const auto& probe = linked || code || binding || host ? llvmBackend() : llvmProbeBackend();
     Options options;
     options.action = "build";
     options.target = SelectedBackend{&probe, probe.capabilities(options.llvmTarget)};
@@ -39,6 +41,8 @@ int main(int argc, char** argv) try {
     options.nativeOptions = {{"--emit-llvm", ""},     {"--emit-asm", ""},
                              {"--layout-report", ""}, {"--allocation-report", ""},
                              {"--opt-report", ""},    {argv[3], ""}};
+    if (host)
+        options.nativeOptions = {{"--emit-llvm", ""}, {"--host-integer", argv[5]}, {argv[3], ""}};
     // The linked replay fixture publishes the checked interface together
     // with all native reports. The public CLI replays its actual options.
     options.emitInterface = linked;

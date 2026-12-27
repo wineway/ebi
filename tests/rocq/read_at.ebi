@@ -1,0 +1,11 @@
+-module(read_at).
+-export_ebi([fetch/3]).
+-export([run/3]).
+-spec fetch(buffer(), u64(), u64()) -> {ok,binary()} | {error,bounds}.
+fetch(B, Offset, Size) ->
+    ebi_mem:read(B, Offset, Size).
+-spec run(binary(), u64(), u64()) -> {ok,binary()} | {error,bounds}.
+run(Data, O, N) ->
+    {ok, B} = heap:zalloc(8),
+    ok = ebi_mem:write(B, 0, Data),
+    X = fetch(B, O, N), X.

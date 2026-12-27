@@ -1,0 +1,26 @@
+-module(launch).
+-export([main/0]).
+
+-ebi([arena]).
+
+-spec main() -> u32().
+main() ->
+    {ok,B} = heap:zalloc(3),
+    ok = ebi_mem:write(B,0,<<2,0,4>>),
+    Frozen = ebi_mem:freeze(B),
+    case byte_size(Frozen) of
+        3 -> case nested() of {ok,V} -> V; {error,_} -> 6 end;
+        _ -> 0
+    end.
+
+-spec nested() -> {ok,u32()} | {error,atom()}.
+nested() ->
+    arena 4 of A ->
+        {ok,H} = arena:zalloc(A,4),
+        ok = ebi_mem:write(H,0,<<1,2>>),
+        arena 2 of Child ->
+            {ok,T} = arena:zalloc(Child,2),
+            ok = ebi_mem:copy(H,0,T,0,2),
+            {ok,214}
+        end
+    end.

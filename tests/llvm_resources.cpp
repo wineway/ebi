@@ -1,6 +1,6 @@
 // Exercise the exact Ebi objects. The driver only prepares caller-owned data,
 // injects faults at the runtime ABI and checks outputs and resource counters.
-#include "ebi_runtime.h"
+#include "llvm_frames.hpp"
 #ifdef EBI_RT_TESTING
 #include "tests/ebi_runtime_test.h"
 #endif
@@ -32,6 +32,7 @@ Status ebi_5_owned_loop_1(void*, Ctx*, uint32_t);
 Status ebi_5_owned_prepare_1(void*, Ctx*, uint32_t);
 Status ebi_5_owned_bounds_1(void*, Ctx*, const uint8_t*, uint64_t);
 Status ebi_5_owned_huge_0(void*, Ctx*);
+Status ebi_10_owned_wait_run_2(uint8_t*, Ctx*, Handle, Handle);
 Status ebi_12_arena_checks_snapshot_1(Binary*, Ctx*, const uint8_t*, uint64_t);
 Status ebi_12_arena_checks_retry_0(Binary*, Ctx*);
 Status ebi_12_arena_checks_exhausted_0(void*, Ctx*);
@@ -72,6 +73,37 @@ struct Execution {
                   << s.arena_closes << '\n';
     }
 };
+
+void acceptedOwners(bool failGrowth) {
+    Execution run(2, 1);
+    Handle a{}, b{};
+    check(!ebi_rt_v1_alloc(&a, run, 1) && !ebi_rt_v1_alloc(&b, run, 1), "prepare owners");
+    // Checked probes run inside a process interval supplied by the host.
+    check(!ebi_rt_v1_process_enter(run), "enter checked call");
+#ifdef EBI_RT_TESTING
+    if (failGrowth)
+        check(!ebi_rt_test_fail_next(run, EBI_RT_TEST_FRAME_GROW, EBI_RT_ENOMEM), "frame fault");
+#endif
+    uint8_t result = 255;
+    const auto code = ebi_10_owned_wait_run_2(&result, run, a, b);
+    check(!ebi_rt_v1_process_leave(run) && result == 255, "first output untouched");
+    if (failGrowth) {
+        ebi_rt_mailbox_stats mailbox{};
+        check(code == EBI_RESUME_SYSTEM_LIMIT && !releasedFrames(run).pushes &&
+                  !ebi_rt_v1_mailbox_stats(&mailbox, run) && !mailbox.suspensions,
+              "failed entry published a wait");
+        run.finish("owned-frame-failure", 2, 2, 0, 0);
+        return;
+    }
+    check(code == EBI_RESUME_WAITING && parkedFrames(run, 1).used_bytes == 32 &&
+              run.counters().live_handles == 2,
+          "wait lost owners");
+    uint8_t resumed = 255;
+    check(!ebi_rt_v1_resume(&resumed, run) && resumed == 7 && result == 255 &&
+              releasedFrames(run).pops == 1,
+          "resume did not release owners");
+    run.finish("owned-frame-complete", 2, 0, 2, 0);
+}
 
 void packets() {
     for (size_t n : {0, 1, 16, 255, 256, 257, 4096}) {
@@ -258,6 +290,10 @@ int main(int argc, char** argv) try {
     if (argc != 8)
         return 2;
     packets();
+    acceptedOwners(false);
+#ifdef EBI_RT_TESTING
+    acceptedOwners(true);
+#endif
     errors(std::stoul(argv[1]), std::stoul(argv[2]), std::stoul(argv[3]), std::stoul(argv[4]));
     scopes();
     arenas(std::stoul(argv[5]), std::stoul(argv[6]), std::stoul(argv[7]));

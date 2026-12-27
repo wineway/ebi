@@ -13,6 +13,7 @@ if(EBI_ENABLE_GC)
     ebi_runtime_test(native_views views.cpp)
 endif()
 ebi_runtime_test(native_mailbox mailbox.cpp "${CMAKE_CURRENT_BINARY_DIR}/mailbox-events.json")
+ebi_runtime_test(native_resident resident.cpp "${CMAKE_CURRENT_BINARY_DIR}/resident-events.jsonl")
 ebi_runtime_test(native_stack stack.cpp "${CMAKE_CURRENT_BINARY_DIR}/stack-events.jsonl")
 if(EBI_SANITIZE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # The native branch intentionally validates pointers against the physical

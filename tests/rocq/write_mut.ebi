@@ -1,0 +1,12 @@
+-module(write_mut).
+-export_ebi([put/3]).
+-export([run/2]).
+-spec put(borrow_mut(buffer()), u64(), binary()) -> ok | {error,bounds}.
+put(B, Offset, Data) ->
+    ebi_mem:write(B, Offset, Data).
+
+-spec run(u64(), binary()) -> binary().
+run(O, Data) ->
+    {ok,B} = heap:zalloc(5),
+    _ = put(B, O, Data),
+    ebi_mem:freeze(B).

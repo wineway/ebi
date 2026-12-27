@@ -980,7 +980,7 @@ class Parser {
         checkingAttribute = a=="check" || (a!="pure" && requirement(a));
         if (mod.header && (checkingAttribute || a=="specialize" || a=="proof" || a=="export_ebi" || a=="ebi" || a=="layout" ||
                            a=="kind" || a=="callback" || a=="behaviour" || a=="behavior" ||
-                           a=="derive"))
+                           a=="derive" || a=="lawful"))
             fail(attrName.loc,"E_UNTRUSTED_INTERFACE: an external interface cannot certify -" + a);
         if (a == "spec" || a=="callback")
             spec(a=="callback");
@@ -1011,6 +1011,18 @@ class Parser {
                     need("]");
                 }
                 mod.behaviours.push_back(std::move(declaration));
+            } else if (a=="lawful") {
+                auto iface=name();
+                need(","); need("[");
+                auto subject=key();
+                need("]");
+                if ((iface.text!="monad" && iface.text!="tuple_all") || subject.second!=1)
+                    fail(iface.loc,"E_LAW_INSTANCE: expected monad with a unary type constructor"
+                                   " or tuple_all with a unary function");
+                auto identity=std::pair{iface.text,subject};
+                auto [prior,inserted]=mod.laws.emplace(identity,iface.loc);
+                if (!inserted)
+                    fail(iface.loc,"E_LAW_INSTANCE: duplicate law request at "+prior->second.str());
             } else if (a == "include") {
                 if (peek().kind != TokenKind::String)
                     expected("a header filename");

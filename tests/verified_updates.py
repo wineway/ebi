@@ -282,6 +282,8 @@ def verify(kind, reviewed, level):
     if kind == "bytes":
         assert row["initialization"] == "written range only, preserving all other slots"
         assert "independent live buffer, including partial initialization" in row["preconditions"]
+        assert ("unassigned resource table or unsuspended process on its owning system fiber"
+                in row["preconditions"])
         bytes_host(lib)
     elif kind == "batch":
         batch_host(lib)

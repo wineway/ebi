@@ -1,4 +1,5 @@
 #include "../runtime/ebi_runtime.h"
+#include "cell_segments.hpp"
 #include "ebi/heap.hpp"
 #include "ebi/layout.hpp"
 #include "lower.hpp"
@@ -189,6 +190,9 @@ bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool opti
     std::set<Format> formats;
     for (auto& [_, site] : sites)
         formats.insert(site.format);
+    CellSegments segments;
+    if (!optimized && !sites.empty() && needsMailbox(program))
+        segments = cellSegments(program, ir);
     for (const auto& fn : ir)
         for (auto& inst : llvm::instructions(fn)) {
             auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
@@ -213,10 +217,15 @@ bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool opti
             // discards attribution, still require a known descriptor and ABI.
             if (!site && optimized && !call->getMetadata("ebi.cell") && formats.contains(actual))
                 continue;
-            if (!site || site->format != actual ||
-                (!optimized && (fn.getName() != site->function ||
-                                !site->blocks.emplace(call->getParent(), call).second)))
+            if (!site || site->format != actual)
                 reject();
+            if (!optimized) {
+                auto allowed = segments.find(id);
+                bool matches = allowed == segments.end() ? fn.getName() == site->function
+                                                         : allowed->second.contains(&fn);
+                if (!matches || !site->blocks.emplace(call->getParent(), call).second)
+                    reject();
+            }
         }
     if (!optimized)
         for (auto& [id, site] : sites) {

@@ -1,0 +1,124 @@
+-module(edge_owner).
+-export([move/3, by_case/3, guarded/3, sequence/1, conditional/1,
+         inspect/1, pending/1, replaced/1]).
+
+-spec send(unique(buffer())) -> buffer().
+send(B) -> B.
+
+-spec write(borrow_mut(buffer()), u32()) -> ok | {error, bounds}.
+write(B, O) -> ebi_mem:write(B, O, <<11>>).
+
+%% The offsets O and P can fail independently before and after the move.
+%% Dividing by zero between the writes makes reordering visible.
+-spec move(u32(), u32(), byte()) -> {ok, binary()} | {error, atom()}.
+move(O, P, D) ->
+    maybe
+        {ok, B} ?= ebi_mem:alloc(2),
+        ok ?= write(B, O),
+        _ = 1 div D,
+        C = send(B),
+        ok ?= ebi_mem:write(C, P, <<22>>),
+        {ok, ebi_mem:freeze(C)}
+    end.
+
+-spec by_case(u32(), u32(), byte()) -> {ok, binary()} | {error, atom()}.
+by_case(O, P, D) ->
+    case ebi_mem:alloc(2) of
+        {ok, B} ->
+            case write(B, O) of
+                ok ->
+                    _ = 1 div D,
+                    C = send(B),
+                    case ebi_mem:write(C, P, <<22>>) of
+                        ok -> {ok, ebi_mem:freeze(C)};
+                        Err -> Err
+                    end;
+                Err -> Err
+            end;
+        Err -> Err
+    end.
+
+%% On mismatch or exception, drop B before the first write in after.
+%% If K is zero, the final match overrides the pending result or exception.
+-spec guarded(u32(), byte(), byte()) -> {ok, u32()} | {error, atom()}.
+guarded(O, D, K) ->
+    {ok, A} = ebi_mem:alloc(1),
+    try
+        maybe
+            {ok, B} ?= ebi_mem:alloc(2),
+            ok ?= write(B, O),
+            _ = 1 div D,
+            C = send(B),
+            ok = ebi_mem:free(C),
+            {ok, 42}
+        end
+    after
+        ok = ebi_mem:write(A, 0, <<33>>),
+        ok = ebi_mem:free(A),
+        1 = K
+    end.
+
+%% A returned bounds error stops conditional/1. It leaves sequence/1 running.
+-spec sequence(u32()) -> ok.
+sequence(O) ->
+    {ok, B} = ebi_mem:alloc(2),
+    write(B, O),
+    ok = ebi_mem:write(B, 1, <<22>>),
+    ebi_mem:free(B).
+
+-spec conditional(u32()) -> ok | {error, atom()}.
+conditional(O) ->
+    {ok, B} = ebi_mem:alloc(2),
+    maybe
+        ok ?= write(B, O),
+        ok = ebi_mem:write(B, 1, <<22>>),
+        ebi_mem:free(B)
+    end.
+
+%% A failing finalizer must release the snapshot without delivering it.
+-spec pending(byte()) -> {ok, binary()} | {error, atom()}.
+pending(K) ->
+    {ok, A} = ebi_mem:alloc(1),
+    try
+        maybe
+            {ok, B} ?= ebi_mem:alloc(2),
+            ok ?= write(B, 0),
+            {ok, ebi_mem:freeze(B)}
+        end
+    after
+        ok = ebi_mem:write(A, 0, <<33>>),
+        ok = ebi_mem:free(A),
+        1 = K
+    end.
+
+%% The body consumes an outer owner, then acquires a different owner.
+%% A one-byte quota makes the scope exit visible to the after block.
+-spec replaced(u32()) -> {ok, u32()} | {error, atom()}.
+replaced(O) ->
+    {ok, A} = ebi_mem:alloc(1),
+    try
+        ok = ebi_mem:free(A),
+        maybe
+            {ok, B} ?= ebi_mem:alloc(1),
+            ok ?= write(B, O),
+            {ok, 42}
+        end
+    after
+        {ok, C} = ebi_mem:alloc(1),
+        ok = ebi_mem:free(C)
+    end.
+
+-spec peek(borrow(buffer()), u32()) -> {ok, binary()} | {error, atom()}.
+peek(B, Offset) -> ebi_mem:read(B, Offset, 2).
+
+%% A snapshot can outlive its source. The read-only borrow ends before send.
+-spec inspect(u32()) -> {ok, binary()} | {error, atom()}.
+inspect(Offset) ->
+    maybe
+        {ok, B} ?= ebi_mem:alloc(2),
+        ok ?= write(B, 0),
+        {ok, Data} ?= peek(B, Offset),
+        C = send(B),
+        ok = ebi_mem:free(C),
+        {ok, Data}
+    end.

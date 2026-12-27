@@ -1,0 +1,28 @@
+-module(vector_shapes).
+-export([inspect/0]).
+-total([empty/0, singleton/0, inspect/0]).
+
+-spec empty() -> ebi:vec(0, ebi:nat()).
+empty() -> [].
+
+-spec singleton() -> ebi:vec(1, {ebi:nat(), {ebi:nat()}}).
+singleton() -> [{7, {4}}].
+
+-spec inspect() ->
+    {ebi:vec(3, {ebi:nat(), ebi:nat()}),
+     ebi:vec(4, {ebi:nat(), ebi:nat()}),
+     {ebi:nat(), ebi:nat()},
+     ebi:vec(0, ebi:nat()),
+     ebi:vec(1, {ebi:nat(), {ebi:nat()}}),
+     {ebi:nat()}, ebi:nat(),
+     {ebi:nat(), ebi:nat(), ebi:nat()},
+     {ebi:nat(), {ebi:nat(), ebi:nat()}}}.
+inspect() ->
+    Values = vector_steps:join([11], [0, 13, 5]),
+    %% The two identical lookups need independent bounds at different sites.
+    Rows = vector_steps:rows(Values,
+        [vector_steps:fetch(Values, 3), vector_steps:fetch(Values, 0),
+         vector_steps:fetch(Values, 3), vector_steps:fetch(Values, 1)]),
+    Row = vector_steps:fetch(Rows, 2),
+    {vectors:main(), Rows, {element(2, Row), element(1, Row)}, empty(), singleton(),
+     {1}, 1, {1, 2, 3}, {1, {2, 3}}}.

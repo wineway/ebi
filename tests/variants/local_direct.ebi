@@ -1,0 +1,38 @@
+-module(local_direct).
+-export([identity/1, choose/3, score/4, absent/1, present/1, two/1, equal/2,
+         unwrap_ok/1, unwrap_found/1]).
+
+%% All controls use the same native parameter and result types as their tests.
+-spec identity(ebi:i32()) -> ebi:i32().
+identity(I) -> I.
+
+-spec choose(ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i32().
+choose(Flag, I, J) ->
+    case Flag of 0 -> J; _ -> I end.
+
+-spec score(ebi:i32(), ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i64().
+score(Flag, I, J, K) ->
+    case Flag of 0 -> J; _ -> I + K end.
+
+-spec absent(ebi:i32()) -> boolean().
+absent(_) -> false.
+
+-spec present(ebi:i32()) -> boolean().
+present(_) -> true.
+
+-spec two(ebi:i32()) -> ebi:i32().
+two(_) -> 2.
+
+-spec equal(ebi:i32(), ebi:i32()) -> boolean().
+equal(I, J) -> I =:= J.
+
+%% VM01. A known variant carries only the dynamic payload.
+-spec unwrap_ok(ebi:i32()) -> ebi:i32().
+unwrap_ok(I) ->
+    {ok, X} = {ok, I},
+    X.
+
+-spec unwrap_found(ebi:i32()) -> ebi:i32().
+unwrap_found(I) ->
+    {found, X} = {found, I},
+    X.

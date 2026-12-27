@@ -35,19 +35,12 @@ struct Selection {
 
 // The manifest selects an existing template and an exact Core site. No
 // strings from it are ever inserted into a proof or executed as tactics.
-Selection select(const fs::path& file) {
+Selection select(std::string_view row, const fs::path& file) {
     const Loc where{file.string()};
-    std::string text;
-    try {
-        text = readFile(file);
-    } catch (const Error& err) {
-        fail(where, "E_MEMORY_MANIFEST: " + std::string(err.what()));
-    }
     auto invalid = [&] {
         fail(where,
              "E_MEMORY_MANIFEST: expected one line 'template module:function/arity line:column'");
     };
-    std::string_view row(text);
     if (row.ends_with("\r\n"))
         row.remove_suffix(2);
     else if (row.ends_with('\n'))
@@ -83,17 +76,27 @@ Selection select(const fs::path& file) {
         model = MemoryModel::Reserve;
     else if (name == "cell-swap-v1")
         model = MemoryModel::CellSwap;
+    else if (name == "cell-after-v1")
+        model = MemoryModel::CellAfter;
     else if (name == "cell-replace-v1")
         model = MemoryModel::CellReplace;
     else if (name == "write-v1")
         model = MemoryModel::Write;
+    else if (name == "write-at-v1")
+        model = MemoryModel::WriteAt;
+    else if (name == "read-at-v1")
+        model = MemoryModel::ReadAt;
+    else if (name == "write-mut-v1")
+        model = MemoryModel::WriteMut;
+    else if (name == "slice-put-v1")
+        model = MemoryModel::SlicePut;
     else if (name == "encode-v1")
         model = MemoryModel::Encode;
     else
         invalid();
-    int arity = model == MemoryModel::Reserve || model == MemoryModel::Encode ? 1 : 2;
+    int arity = memoryArity(model);
     return {atom(take(":")),
-            atom(take(arity == 1 ? "/1 " : "/2 ")),
+            atom(take("/" + std::to_string(arity) + " ")),
             number(take(":")),
             number(row),
             arity,
@@ -304,8 +307,27 @@ bool sameMemoryFlow(const ControlFlow& before, const ControlFlow& after) {
            std::ranges::equal(before.points, after.points, samePoint);
 }
 
+std::pair<std::string, std::string> memorySubject(const fs::path& file, std::string_view row) {
+    auto selected = select(row, file);
+    auto entry = selected.module + ":" + selected.function + "/" + std::to_string(selected.arity);
+    auto site = entry + " " + std::to_string(selected.line) + ":" + std::to_string(selected.column);
+    if (row.substr(row.find(' ') + 1) != site)
+        fail({file.string()}, "E_INTERFACE_MEMORY: noncanonical retained selection");
+    return {std::move(selected.module), std::move(entry)};
+}
+
 MemoryPlan memoryPlan(const Program& program, const fs::path& manifest) {
-    auto selected = select(manifest);
+    std::string request;
+    try {
+        request = readFile(manifest);
+    } catch (const Error& err) {
+        fail({manifest.string()}, "E_MEMORY_MANIFEST: " + std::string(err.what()));
+    }
+    return memoryPlan(program, manifest, request);
+}
+
+MemoryPlan memoryPlan(const Program& program, const fs::path& manifest, std::string_view request) {
+    auto selected = select(request, manifest);
     auto module = program.modules.find(selected.module);
     if (module == program.modules.end() || module->second.header)
         fail({manifest.string()}, "E_MEMORY_MANIFEST: unknown module " + selected.module);
@@ -344,13 +366,23 @@ std::string memoryStatement(const MemoryPlan& plan) {
            std::to_string(plan.dropped);
 }
 
-void emitMemory(const MemoryPlan& plan, Document& doc) {
+std::string memoryDeclaration(const MemoryPlans& plans, size_t index) {
+    auto name = plans.at(index)->theorem();
+    if (plans.size() > 1)
+        name += "_" + std::to_string(index + 1);
+    return name;
+}
+
+void emitMemory(const MemoryPlan& plan, Document& doc, std::string name) {
+    if (name.empty())
+        name = plan.theorem();
+    if (!doc.memory.emplace(name, plan.model).second)
+        fail(plan.allocation, "E_PROOF_EVIDENCE: duplicate memory declaration " + name);
     if (plan.model != MemoryModel::Reserve)
-        return emitStorage(plan, doc);
+        return emitStorage(plan, doc, name);
     auto type = memoryStatement(plan);
-    doc.memory = plan.theorem();
-    doc.claim(doc.memory, type, plan.allocation, "E_MEMORY_PROOF");
-    doc.add("Theorem " + doc.memory + " : " + type +
+    doc.claim(name, type, plan.allocation, "E_MEMORY_PROOF");
+    doc.add("Theorem " + name + " : " + type +
                 ".\n"
                 "Proof. intro n. cbv zeta. apply EbiReserve.certify; ebi_auto. Qed.",
             plan.allocation, "E_MEMORY_PROOF");

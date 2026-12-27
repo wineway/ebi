@@ -2,6 +2,9 @@
 
 #include "ebi/stack_plan.hpp"
 #include "lower.hpp"
+#include "sequence_plan.hpp"
+#include "variant_abi.hpp"
+#include "variant_audit.hpp"
 
 #include <llvm/IR/IRBuilder.h>
 
@@ -10,6 +13,10 @@ using V = llvm::Value;
 using T = llvm::Type;
 using Block = llvm::BasicBlock;
 using KeyedFunction = std::pair<std::string, Key>;
+bool inlineCallbackBody(const RuntimeFunction& function);
+bool listLookupBody(const std::string& module, const RuntimeFunction& function);
+bool supportsPendingBuffer(const FunctionContract& contract, bool tagged);
+struct LocalClosure;
 
 struct Value {
     enum Kind {
@@ -17,6 +24,7 @@ struct Value {
         Float,
         Bool,
         Atom,
+        Process,
         Aggregate,
         View,
         BufferView,
@@ -28,10 +36,13 @@ struct Value {
         Command,
         Arena,
         StackBuffer,
-        StackSlot
+        StackSlot,
+        Variant,
+        Callback,
+        DeferredSequence
     } kind;
-    // View has the ordinary (pointer, length) ABI. BufferView is local to
-    // this function and keeps the opaque handle, byte offset and length.
+    // View has the ordinary (pointer, length) ABI. BufferView keeps the
+    // opaque handle, byte offset and length within checked code.
     // ByteRoot carries only a process-local root number, including across waits.
     // A result is (status, optional payload). Aggregate fields stay ordered.
     V* data{};
@@ -40,8 +51,26 @@ struct Value {
     Ty type;
     std::vector<Value> fields;
     V* offset{};
-    static Value bufferView(V* handle, V* start, V* size) {
-        return {BufferView, handle, false, size, {}, {}, start};
+    const TargetFunction* callback{};
+    Ty logical;
+    // Only an unchanged, unpacked private variant may reuse its original bits.
+    V* physical{};
+    std::shared_ptr<const LocalClosure> closure;
+    // Only immutable literal backing storage may cross a local tuple join.
+    bool literalBytes{};
+    // Write access originates at an allocation or checked exclusive input.
+    // Read-only subviews always clear it, even for a writable parent.
+    bool writableBytes{};
+    // A view of a private stage or of one of its subranges cannot be
+    // forwarded when its producer frame is reused or removed.
+    bool localSequence{};
+    // A planned single-use stage holds its evaluated callback and input
+    // until the matching reduction. It cannot be converted to a native view.
+    const RuntimeExpr* deferred{};
+    static Value bufferView(V* handle, V* start, V* size, bool writable) {
+        Value result{BufferView, handle, false, size, {}, {}, start};
+        result.writableBytes = writable;
+        return result;
     }
     static Value ok(V* status, Value payload) {
         return {Result, status, false, nullptr, {}, {std::move(payload)}};
@@ -50,6 +79,13 @@ struct Value {
 };
 using Values = std::vector<Value>;
 using Env = std::map<unsigned, Value>;
+
+// A compile-time environment. Each entry already dominates creation of this
+// callback. It has no address in the generated program or public ABI.
+struct LocalClosure {
+    RuntimeNode source;
+    Env captures;
+};
 
 struct Definition {
     const RuntimeFunction& source;
@@ -60,6 +96,8 @@ struct Definition {
     bool command{};
     const StackPlan* slots{};
     size_t waitGroup{}; // Strongly connected component of the waiting call graph.
+    std::vector<std::optional<VariantLayout>> variantInputs;
+    std::optional<VariantLayout> variantOutput;
     bool callerSlot() const { return slots && slots->callerSlot; }
 };
 
@@ -70,6 +108,7 @@ struct Owner {
     V* identity;
     V* acquired;
     V* slot{};
+    size_t afterDepth{};
     bool operator==(const Owner&) const = default;
 };
 
@@ -100,11 +139,27 @@ class Emitter {
     llvm::Module& output;
     llvm::LLVMContext& context;
     llvm::IRBuilder<> b;
-    bool probe, versionLoops, contextual;
+    bool probe, versionLoops, contextual, processes;
+    bool variantLayouts, normalizeMonads, allowInline, fuseSequences;
+    const HostInteger* host;
+    std::set<KeyedFunction> listLookups;
+    llvm::json::Array hostCalls;
+    llvm::json::Array processCalls;
     V* runtimeContext{};
     std::vector<Owner> owners;
+    std::vector<ResultRead> resultReads;
     std::vector<AfterScope> afterScopes;
     std::map<KeyedFunction, Definition> definitions;
+    std::map<KeyedFunction, const RuntimeFunction*> inlineBodies;
+    std::set<KeyedFunction> tupleBodies;
+    bool tupleScope{};
+    std::set<KeyedFunction> expanding;
+    std::set<const RuntimeExpr*> applying;
+    bool specialized() const { return !expanding.empty() || !applying.empty(); }
+    bool callbackTail{true};
+    RuntimeNode specializationSite;
+    unsigned retainedInstances{}, specializedCalls{}, variantPacks{}, variantUnpacks{};
+    llvm::json::Array binds;
     struct TailEdge {
         llvm::Function* callee;
         Loc loc;
@@ -116,8 +171,15 @@ class Emitter {
     llvm::json::Array waits;
     llvm::json::Array yields;
     llvm::json::Array invokes;
+    struct Resident;
+    Resident* resident{};
+    void returnStatus(V* status, llvm::CallInst* transfer = nullptr);
     std::set<KeyedFunction> waiters;
     std::map<std::string, unsigned> atoms;
+    std::map<std::string, Status> errorAtoms;
+    std::map<const RuntimeExpr*, SequenceChain> sequencePlans;
+    llvm::json::Array sequenceLoops;
+    std::map<llvm::Function*, uint64_t> sequenceScratch;
     Definition* current{};
     Block* head{};
     Block* failedGuard{};
@@ -133,7 +195,7 @@ class Emitter {
     Block* block(std::string_view name);
     void branch(V* condition, Block* failure);
     void require(V* condition, unsigned status);
-    void propagate(V* status, bool tagged);
+    void propagate(V* status, bool tagged, bool runtimeOnly = false);
     void failBlock(Block* failure, V* status);
     void release(const Owner& owner);
     void unwind();
@@ -161,15 +223,41 @@ class Emitter {
     Value stackArray(const RuntimeNode& node, const Values& evaluated);
     llvm::json::Object describeStack(const Ty& physical, const Loc& loc);
     unsigned atomId(const std::string& name);
+    static bool isLiteralError(const RuntimeNode& node);
+    bool literalError(const RuntimeNode& node);
+    void collectErrorAtoms();
     Value atomValue(const std::string& name);
+    std::optional<VariantLayout> variantLayout(const Ty& type, const Loc& loc);
+    V* packVariant(const Value& value, const VariantLayout& layout, const Loc& loc);
+    Value unpackVariant(V* packed, const VariantLayout& layout, const Loc& loc);
+    llvm::json::Object describeVariant(const VariantLayout& layout);
+    Value asVariant(const Value& value, const Ty& type, const Loc& loc);
+    Value logicalTuple(const Value& value, const Loc& loc);
+    Value mergeValues(const Values& values, const std::vector<Block*>& exits, const Ty& type,
+                      const Loc& loc);
+    void planCalls();
+    struct BindVariant {
+        RuntimeNode site;
+        Ty input, output;
+        unsigned success;
+        const RuntimeClause* continuation;
+    };
+    std::optional<BindVariant> recognizeBind(const RuntimeNode& node, const Env& env);
+    std::optional<BindVariant> bindPlan(const RuntimeNode& site, const RuntimeClauses& choices,
+                                        const Ty& input, const Ty& output, const std::string& tag,
+                                        const TargetFunction& next, std::string_view form);
+    std::optional<Value> lowerBind(const BindVariant& plan, const Values& inputs,
+                                   const Env& outer, bool tail);
 
     static bool view(const Ty& type);
     static bool booleanType(const Ty& type);
+    static bool statusUnion(const Ty& type);
     static bool record(const Ty& type);
     static bool signedInt(const Ty& type);
     T* storage(const Ty& type, const Loc& loc, bool nativeABI = false);
     Ty resultType(const Ty& type, bool& tagged, const Loc& loc);
     Value unpack(const Ty& type, V* scalar, V* length, const Loc& loc);
+    std::pair<Value, V*> readPayload(const Ty& payload, T* type, V* dest, V* status, const Loc& loc);
     V* pack(const Value& value, const Ty& type, const Loc& loc);
     V* fits(const Value& value, const Ty& type, const Loc& loc);
     V* finite(V* value);
@@ -189,7 +277,10 @@ class Emitter {
     Value operation(const RuntimeNode& node, Env& env);
     Value cast(const RuntimeNode& node, const Value& value);
     Value collection(const RuntimeNode& node, const Values& args);
-    Value bufferSlice(const RuntimeNode& node, const Value& data, V* valid, V* index, V* size);
+    Value numericSequence(const RuntimeNode& node, const Values& args);
+    Value sequenceCallback(const RuntimeNode& operation, const Value& fn, Value input);
+    Value bufferSlice(const RuntimeNode& node, const Value& data, V* valid, V* index, V* size,
+                      V* storedByte);
 
     void pattern(const RuntimeNode& pattern, const Value& value, Env& env, Block* failure);
     void guards(const RuntimeClause& clause, Env& env, Block* failure);
@@ -197,6 +288,10 @@ class Emitter {
                     Block* failure);
     void clauses(const RuntimeClauses& clauses, const Values& inputs, const Env& outer);
     Value selection(const RuntimeNode& node, Env& env);
+    Value selection(const RuntimeFunction& function, const Values& inputs, const Ty& outputType);
+    Value tupleArgument(Value value, const Ty& type, const Loc& loc);
+    Value selectClauses(const RuntimeClauses& clauses, const Values& inputs, Env& env,
+                        const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc);
     Value blockValue(const RuntimeNodes& body, Env& env);
     void sequence(const RuntimeNodes& body, Env& env);
     void checkTailCycles() const;
@@ -212,17 +307,30 @@ class Emitter {
     void handleError(AfterScope& scope, V* error);
     void completeScope(const Value* result, V* error, const Loc& loc);
     Value expression(const RuntimeNode& node, Env& env, bool resultUsed = true);
+    Value emitExpression(const RuntimeNode& node, Env& env, bool resultUsed);
     Value call(const RuntimeNode& node, Env& env);
+    Value hostCall(const RuntimeNode& node);
+    Value processId(const RuntimeNode& node);
+    Value spawnProcess(const RuntimeNode& node, Env& env);
+    Value listLookup(const RuntimeNode& node, Env& env);
+    Value callback(const RuntimeNode& node, Env& env);
+    Value applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env, bool tail);
+    void prepareCallback(const Values& inputs, bool tail, const Loc& loc);
+    Value directCall(const RuntimeNode& node, const Definition& callee, Env& env);
     std::vector<V*> arguments(const RuntimeNode& node, const Definition& target, Env& env,
-                              V** resultSlot = nullptr);
+                              V** resultSlot = nullptr, bool mustTail = false);
     const Definition& target(const RuntimeNode& node, bool resumable = false) const;
     void finish(const Value& value, const Loc& loc);
 
 public:
     Emitter(const RuntimeProgram& input, const RuntimeModule& module, llvm::Module& result,
-            bool testEntries, bool allowVersioning)
+            bool testEntries, bool allowVersioning, LoweringOptions options = {},
+            const HostInteger* integerSource = nullptr)
         : program(input), owner(module), output(result), context(result.getContext()), b(context),
-          probe(testEntries), versionLoops(allowVersioning), contextual(needsContext(input)) {}
+          probe(testEntries), versionLoops(allowVersioning), contextual(needsContext(input)),
+          processes(needsProcesses(input)),
+          variantLayouts(options.layout), normalizeMonads(options.normalize),
+          allowInline(options.allowInline), fuseSequences(options.sequenceFusion), host(integerSource) {}
     llvm::json::Object generate();
 };
 } // namespace ebi::aot

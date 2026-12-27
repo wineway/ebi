@@ -8,6 +8,8 @@ import shlex
 import subprocess
 import sys
 
+from llvm_frames import validate_frames
+
 EBI, PROBE, CXX, OBJDUMP, RUNTIME = (Path(name).absolute() for name in sys.argv[1:6])
 SANITIZE = sys.argv[6].upper() in {"ON", "1", "YES", "TRUE"}
 PRODUCTION = Path(sys.argv[7]).absolute()
@@ -71,6 +73,10 @@ def execute(level):
     assert native["transfer"] == native["whole_function"] == ZERO_COSTS, native
     packet, normal = module(ROOT / "tests/drop_cases/packet.ebi", out, level)
     owned, controlled = module(ROOT / "tests/llvm_inputs/owned.ebi", out, level, probe=True)
+    deferred, waiting = module(ROOT / "tests/llvm_inputs/owned_wait.ebi", out, level, probe=True)
+    validate_frames(waiting, (deferred.parent / "owned_wait.before.ll").read_text())
+    site, = waiting["yields"]
+    assert site["cleanup_count"] == 2 and site["live_bytes"] == 16 and site["frame_bytes"] == 32
     arena, regions = module(ROOT / "tests/llvm_inputs/arena_checks.ebi", out, level)
     assert all(e["visibility"] == "internal" for e in normal["entries"]
                if e["function"] == "packet:encode/1")
@@ -97,7 +103,7 @@ def execute(level):
         driver = path.with_suffix(".o")
         run(CXX, *flags, "-I", ROOT / "src/runtime", *defines, "-c",
             ROOT / "tests/llvm_resources.cpp", "-o", driver)
-        run(CXX, *flags, *LINK, driver, packet, owned, arena, certified, library, "-o", path)
+        run(CXX, *flags, *LINK, driver, packet, owned, deferred, arena, certified, library, "-o", path)
 
     link_driver(executable, RUNTIME, "-DEBI_RT_TESTING=1")
     disasm = run(OBJDUMP, "-d", executable)
@@ -114,7 +120,7 @@ def execute(level):
     link_driver(production, PRODUCTION)
     assert "ebi_rt_test_fail_next" not in run(OBJDUMP, "-t", production)
     ordinary = run(production, *labels).splitlines()
-    assert len(ordinary) == 41 and set(ordinary).issubset(rows.splitlines())
+    assert len(ordinary) == 42 and set(ordinary).issubset(rows.splitlines())
     costs = {}
     fields = ("allocations", "releases", "implicit_drops", "explicit_frees", "freezes",
               "snapshots", "zeroed_bytes", "copied_bytes", "chunks", "arena_closes")
@@ -122,10 +128,10 @@ def execute(level):
         name, *values = line.split()
         assert name not in costs
         costs[name] = dict(zip(fields, map(int, values), strict=True))
-    assert len(costs) == 48, sorted(costs)
+    assert len(costs) == 50, sorted(costs)
     return {"costs": costs, "production_cases": [line.split()[0] for line in ordinary],
             "sha256": {p.name: file_hash(p) for p in
-                       (packet, owned, arena, certified, executable, production)},
+                       (packet, owned, deferred, arena, certified, executable, production)},
             "abi": normal["abi"], "probe_abi": controlled["abi"]}
 
 

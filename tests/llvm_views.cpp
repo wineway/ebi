@@ -118,7 +118,11 @@ void exercise(Context* ctx, Bytes input, uint64_t cap, int32_t expected) {
     constexpr Root marker = UINT64_MAX;
     Root result = marker;
     Parse state{ctx, cap};
+    // The pure parser has no context argument. Its host enters the process
+    // explicitly, then tests ownership after the execution interval ends.
+    CHECK(ebi_rt_v1_process_enter(ctx) == EBI_RT_OK);
     CHECK(ebi_rt_v1_view_apply(&result, ctx, source, parse, &state) == expected);
+    CHECK(ebi_rt_v1_process_leave(ctx) == EBI_RT_OK);
     CHECK(state.calls == 1 && stats(ctx).pins == 0);
     CHECK(stats(ctx).pinned_skips == before.pinned_skips + 2);
     CHECK(info(ctx, source).generation == base.generation);
@@ -135,16 +139,25 @@ void exercise(Context* ctx, Bytes input, uint64_t cap, int32_t expected) {
         CHECK(projected.source == base.source && projected.generation == base.generation);
         CHECK(check(ctx, result, bytes) == state.address);
 
-        // Cross a worker boundary carrying only the root. No parsing or
-        // pointer restoration takes place in the resuming worker.
-        std::thread resume([&] {
-            CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_OK);
-            auto moved = info(ctx, result);
-            CHECK(moved.source == projected.source && moved.offset == projected.offset);
-            CHECK(moved.size == projected.size && moved.generation == projected.generation + 1);
-            CHECK(check(ctx, result, bytes) != state.address);
-        });
-        resume.join();
+        // Knowing a root does not permit another thread to pin, move or drop it.
+        auto saved = stats(ctx);
+        std::thread([&] {
+            Root denied = marker;
+            CHECK(ebi_rt_v1_view_apply(&denied, ctx, result, parse, &state) == EBI_RT_NOT_OWNER);
+            CHECK(denied == marker && state.calls == 1);
+            CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_NOT_OWNER);
+            CHECK(ebi_rt_v1_view_drop(ctx, result) == EBI_RT_NOT_OWNER);
+            auto observed = stats(ctx);
+            CHECK(observed.roots == 1 && !observed.pins &&
+                  observed.collections == saved.collections);
+        }).join();
+        CHECK(info(ctx, result).generation == projected.generation);
+        CHECK(check(ctx, result, bytes) == state.address);
+        CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_OK);
+        auto moved = info(ctx, result);
+        CHECK(moved.source == projected.source && moved.offset == projected.offset);
+        CHECK(moved.size == projected.size && moved.generation == projected.generation + 1);
+        CHECK(check(ctx, result, bytes) != state.address);
         CHECK(state.calls == 1);
         CHECK(ebi_rt_v1_view_drop(ctx, result) == EBI_RT_OK);
     }

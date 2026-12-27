@@ -1,0 +1,9 @@
+-module(math_ops).
+-export([main/0, subtract/2]).
+
+% Each module exports its own main/0. The first input selects the executable.
+-spec main() -> u16().
+main() -> 77.
+
+-spec subtract(i64(), u64()) -> integer().
+subtract(X, Y) -> X - Y.

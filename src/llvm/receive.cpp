@@ -7,15 +7,13 @@ void Emitter::yield(const RuntimeNode& node, const RuntimeNode& match, const Run
     if (!runtimeContext || failedGuard)
         reject(node->loc, "erlang:yield/0 requires an active process");
     Continuation saved(*this, node, env);
-    saved.pack();
     auto* ptr = b.getPtrTy();
     auto* next = saved.callback(node, ".yield.", {ptr, ptr, ptr, b.getInt32Ty()});
     yields.push_back(saved.report(llvm::json::Object{{"source", node->loc.str()},
                                                      {"value_id", node->valueId},
                                                      {"callback", next->getName().str()},
                                                      {"after_depth", saved.scopes.size()}}));
-    auto* result =
-        runtimeCall("yield", {runtimeContext, saved.state, b.getInt64(saved.bytes), next});
+    auto* result = saved.schedule("yield_frame", {runtimeContext}, {next});
     auto* parked = block("yield.waiting");
     auto* failed = block("yield.failed");
     b.CreateCondBr(b.CreateICmpEQ(result, b.getInt32(EBI_RT_WAITING)), parked, failed);
@@ -70,7 +68,6 @@ void Emitter::receive(const RuntimeNode& node, const Env& env) {
     }
 
     Continuation saved(*this, node, env);
-    saved.pack();
     auto* next = saved.callback(node, ".resume.", {ptr, ptr, ptr, status});
     next->getArg(3)->setName("selected");
     waits.push_back(saved.report(
@@ -82,9 +79,10 @@ void Emitter::receive(const RuntimeNode& node, const Env& env) {
                                                                 : llvm::json::Value(timeout)},
                            {"after_depth", saved.scopes.size()}}));
     auto* index = temporary(status);
-    auto* result =
-        runtimeCall("receive", {index, runtimeContext, names, b.getInt32(node->clauses.size()),
-                                b.getInt64(timeout), saved.state, b.getInt64(saved.bytes), next});
+    auto* result = saved.schedule(
+        "receive_frame",
+        {index, runtimeContext, names, b.getInt32(node->clauses.size()), b.getInt64(timeout)},
+        {next});
     auto* parked = block("waiting");
     auto* selected = block("selected");
     auto* failed = block("receive.failed");
@@ -100,7 +98,7 @@ void Emitter::receive(const RuntimeNode& node, const Env& env) {
                                     b.CreateLoad(status, index)}));
 
     // Both the fast and resumed cases execute exactly this body. The
-    // runtime passes a fresh destination and may use a different thread.
+    // owner passes a fresh destination when it resumes the process.
     saved.resume(next, [&](Env& bindings) {
         auto remaining = owners;
         auto* invalid = block("bad.index");

@@ -1,0 +1,85 @@
+-module(closures).
+-export([map_option/3, ap_option/3, map_result/3, ap_result/3, twice/2, nested/2]).
+
+-spec mark(u32()) -> ok.
+mark(N) ->
+    {ok, B} = heap:zalloc(N),
+    ebi_mem:free(B).
+
+-spec above(i32()) -> fun((i32()) -> boolean()).
+above(T) ->
+    mark(1),
+    fun(V) -> mark(3), V > T end.
+
+-spec pivot(i32()) -> i32().
+pivot(55) -> -5;
+pivot(T) -> T.
+
+-spec option_input(i32(), i32()) -> bind_option:option(i32()).
+option_input(Flag, I) ->
+    mark(2),
+    case Flag of
+        0 -> none;
+        2 -> none;
+        _ -> bind_option:pure(I)
+    end.
+
+-spec result_input(i32(), i32()) -> bind_result:result(i32()).
+result_input(Flag, I) ->
+    mark(2),
+    case Flag of
+        0 -> {error, missing};
+        2 -> {error, missing};
+        _ -> bind_result:pure(I)
+    end.
+
+-spec map_option(i32(), i32(), i32()) -> i32().
+map_option(Flag, I, T) ->
+    R = bind_option:map(above(T), option_input(Flag, I)),
+    case R of none -> -1; {ok, false} -> 0; {ok, true} -> 1 end.
+
+-spec wrap_option(i32(), i32()) -> bind_option:option(fun((i32()) -> boolean())).
+wrap_option(Flag, T) ->
+    case Flag of
+        2 -> mark(4), none;
+        3 -> mark(4), none;
+        4 -> bind_option:pure(above(0));
+        _ -> bind_option:pure(above(pivot(T)))
+    end.
+
+-spec ap_option(i32(), i32(), i32()) -> i32().
+ap_option(Flag, I, T) ->
+    R = bind_option:ap(wrap_option(Flag, T), option_input(Flag, I)),
+    case R of none -> -1; {ok, false} -> 0; {ok, true} -> 1 end.
+
+-spec map_result(i32(), i32(), i32()) -> bind_result:result(boolean()).
+map_result(Flag, I, T) ->
+    bind_result:map(above(T), result_input(Flag, I)).
+
+-spec wrap_result(i32(), i32()) -> bind_result:result(fun((i32()) -> boolean())).
+wrap_result(Flag, T) ->
+    case Flag of
+        2 -> mark(4), {error, denied};
+        3 -> mark(4), {error, denied};
+        4 -> bind_result:pure(above(0));
+        _ -> bind_result:pure(above(pivot(T)))
+    end.
+
+-spec ap_result(i32(), i32(), i32()) -> bind_result:result(boolean()).
+ap_result(Flag, I, T) ->
+    bind_result:ap(wrap_result(Flag, T), result_input(Flag, I)).
+
+-spec plus(i32()) -> fun((i32()) -> integer()).
+plus(I) -> fun(J) -> J + I end.
+
+-spec twice(i32(), i32()) -> integer().
+twice(I, J) ->
+    F = plus(I),
+    G = plus(J),
+    F(I) - G(J).
+
+-spec nested(i32(), i32()) -> boolean().
+nested(I, J) ->
+    F = above(I),
+    G = fun(V) -> F(V) end,
+    G(J).

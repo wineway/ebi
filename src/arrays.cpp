@@ -94,12 +94,26 @@ Ty inferredElement(const Types& fields, const Loc& loc) {
     return result;
 }
 
-void validateType(const Ty& t, unsigned wordBits, const Loc& loc) {
+bool byteElement(const Ty& t) {
+    return formatOf(t) == "u8" && lower(t) == 0 && upper(t) == 255;
+}
+
+} // namespace
+
+bool writableSlice(const Ty& t) {
+    return modeType(t) && t->name == "borrow_mut" && arrayContainer(t->args[0]) &&
+           t->args[0]->name == "slice" && !t->args[0]->args.empty() &&
+           t->args[0]->args.size() <= 2 && byteElement(t->args[0]->args.back());
+}
+
+namespace {
+void validateType(const Ty& t, unsigned wordBits, const Loc& loc, bool parameter = false) {
     if (!needsArrays(t))
         return;
-    if (modeType(t) && (t->name == "borrow_mut" || t->name == "unique"))
+    if (modeType(t) && (t->name == "borrow_mut" || t->name == "unique") &&
+        !(parameter && writableSlice(t)))
         fail(t->loc,
-             "E_SLICE_PERMISSION: portable numeric arrays and slices support only read access");
+             "E_SLICE_PERMISSION: only a byte slice parameter can require an exclusive loan");
     const auto& site = t->loc.file.empty() ? loc : t->loc;
     if (t->kind == K::Fun || t->kind == K::Pi)
         fail(site, "E_ARRAY_CONTEXT: indirect array calls need a checked representation contract");
@@ -272,12 +286,18 @@ Ty Checker::arrayBuiltin(const Node& e, Env& env, const Ty& hint) {
         return ty(K::Name, "array", {count, element}, "ebi", e->loc);
     }
 
-    bool slice = !array && (name == "sub" || name == "checked_sub");
-    if (!slice && name != "length" && name != "get" && name != "at")
+    const bool exclusive = !array && name == "checked_sub_mut";
+    const bool put = !array && name == "put";
+    bool slice = !array && (name == "sub" || name == "checked_sub" || exclusive);
+    if (!slice && !put && name != "length" && name != "get" && name != "at")
         fail(e->loc, "E_ARRAY_OPERATION: unknown operation " + e->module + ":" + name);
-    arity(slice ? 3 : name == "length" ? 1 : 2);
+    arity(slice || put ? 3 : name == "length" ? 1 : 2);
     auto data = base(infer(args[0], env));
-    bool buffer = slice && name == "checked_sub" && byteBuffer(data);
+    bool buffer = slice && (name == "checked_sub" || exclusive) && byteBuffer(data);
+    if ((exclusive || put) && !buffer &&
+        (!arrayContainer(data) || data->name != "slice" || !byteElement(data->args.back())))
+        fail(args[0]->loc, "E_SLICE_PERMISSION: expected a writable byte slice" +
+                               std::string(exclusive ? " or buffer" : ""));
     if (!buffer && (!arrayContainer(data) || (!slice && data->name != (array ? "array" : "slice"))))
         fail(args[0]->loc,
              "E_ARRAY_TYPE: invalid input to " + e->module + ":" + name + ", got " + show(data));
@@ -292,9 +312,13 @@ Ty Checker::arrayBuiltin(const Node& e, Env& env, const Ty& hint) {
     if (name == "length")
         return fixed ? length : range(0, maximum);
 
-    bool dynamic = name == "at" || name == "checked_sub";
+    bool dynamic = name == "at" || name == "checked_sub" || exclusive || put;
     auto offset = position(1, dynamic);
     auto end = upper(offset);
+    if (put) {
+        require(args[2], infer(args[2], env, element), element, env);
+        return unionOf({atom("ok"), tagged("error", atom("bounds"))});
+    }
     if (!slice) {
         if (dynamic)
             return checked(element);
@@ -317,7 +341,7 @@ Ty Checker::arrayBuiltin(const Node& e, Env& env, const Ty& hint) {
 }
 
 namespace {
-// A read-only view retains a single backing parameter or local allocation.
+// A view retains a single backing parameter or local allocation.
 // Both projections matter when an argument and result contain several views.
 // Intervals are relative to the incoming view, in elements. Unknown runtime
 // values deliberately stay unknown across calls, never inferred as zero.
@@ -432,8 +456,66 @@ void explicitViews(const Node& node, const Regions& values, const Ty& type) {
 
 class ViewAnalysis {
     const Returns& summaries;
+    const std::set<const Function*>& suspending;
     SliceLoans loans;
     using Args = std::vector<Regions>;
+    // Catch handlers can observe any access preceding an exceptional exit,
+    // including one on a branch without a normal continuation.
+    std::map<unsigned, std::vector<std::pair<SliceLoan, SliceEffect>>> accesses;
+
+    bool maySuspend(const Node& expr) const {
+        return expr->op == Op::Receive || expr->op == Op::Apply ||
+               (expr->op == Op::Call &&
+                (expr->target ? suspending.contains(expr->target)
+                              : expr->module == "erlang" && expr->text == "yield"));
+    }
+
+    void access(const Node& expr, const Region& r, SliceEffect effect, Variables& vars) {
+        if (!r.loan.id)
+            return;
+        vars.loans.access(r.loan, effect);
+        accesses[expr->valueId].emplace_back(r.loan, std::move(effect));
+    }
+
+    static void requireWritable(const Node& arg, const Regions& values) {
+        if (values.empty() || !std::ranges::all_of(values, [](const Region& r) {
+                return r.view && r.output.empty() && r.loan.exclusive;
+            }))
+            fail(arg->loc, "E_SLICE_PERMISSION: expected a live exclusive byte slice");
+    }
+
+    void checkArguments(const Node& expr, const Args& args, Variables& vars) {
+        const auto& inputs = expr->target->sig->inputs;
+        for (size_t i = 0; i < args.size(); ++i) {
+            const bool writer = writableSlice(inputs[i]);
+            if (writer) {
+                requireWritable(expr->args[i], args[i]);
+                auto actual = base(expr->args[i]->type);
+                if (!arrayContainer(actual) || !byteElement(actual->args.back()))
+                    fail(expr->args[i]->loc, "E_SLICE_PERMISSION: writable elements are invariant");
+            }
+            for (const auto& region : args[i]) {
+                if (!region.view || !region.loan.id)
+                    continue;
+                SliceEffect effect{expr->loc,    expr->target->name(), false,
+                                   region.begin, region.count,         !writer};
+                // Arguments stay borrowed together until the call returns.
+                // Even the same id in both positions represents two loans.
+                for (size_t j = 0; j < i; ++j) {
+                    if (!writer && !writableSlice(inputs[j]))
+                        continue;
+                    for (const auto& prior : args[j])
+                        if (region.loan.sameStorage(prior.loan) &&
+                            !effect.disjoint(prior.begin, prior.count))
+                            fail(expr->args[i]->loc,
+                                 "E_BORROW_CONFLICT: overlapping slice arguments to " +
+                                     expr->target->name() + "\n" + expr->args[j]->loc.str() +
+                                     ": earlier loan");
+                }
+                access(expr, region, effect, vars);
+            }
+        }
+    }
 
     static void use(const Regions& regions, const Variables& vars, const Loc& loc) {
         for (auto& r : regions)
@@ -481,7 +563,7 @@ class ViewAnalysis {
         return true;
     }
 
-    Regions subrange(const Node& expr, Regions values) {
+    Regions subrange(const Node& expr, Regions values, Variables& vars, bool buffer = false) {
         if (values.empty())
             fail(expr->loc, "E_SLICE_ORIGIN: cannot establish the source of the subrange");
         auto offset = constant(expr->args[1]->type);
@@ -490,12 +572,23 @@ class ViewAnalysis {
             offset.reset();
         if (count && *count < 0)
             count.reset();
+        const bool checked = expr->text != "sub";
+        const bool exclusive = expr->text == "checked_sub_mut";
+        if (exclusive && !buffer)
+            requireWritable(expr->args[0], values);
         for (auto& r : values) {
             r.view = true;
             r.unchanged = false;
             r.begin = plus(r.begin, offset);
             r.count = count;
-            if (expr->text == "checked_sub")
+            if (!buffer && r.loan.exclusive) {
+                access(expr, r,
+                       {expr->loc, "ebi_slice:" + expr->text, false, r.begin, r.count, !exclusive,
+                        checked ? expr->valueId : 0},
+                       vars);
+                r.loan = loans.reborrow(r.loan, expr, vars.loans, checked, exclusive);
+            }
+            if (checked)
                 r.output = {{1, 2, "ok"}};
         }
         return values;
@@ -505,15 +598,30 @@ class ViewAnalysis {
         if (expr->module == "ebi_array")
             return containers(expr->type);
         if (expr->module == "ebi_slice") {
-            if (expr->text == "checked_sub" && byteBuffer(expr->args.front()->type)) {
+            const bool checked = expr->text == "checked_sub" || expr->text == "checked_sub_mut";
+            if (checked && byteBuffer(expr->args.front()->type)) {
                 Regions source;
                 for (auto loan : loans.borrow(expr, expr->args.front(), vars.loans, true))
                     source.push_back(
                         {loan.argument, {}, {}, false, mpz_class(0), {}, loan.created, loan});
-                return subrange(expr, std::move(source));
+                return subrange(expr, std::move(source), vars, true);
             }
-            if (expr->text == "sub" || expr->text == "checked_sub")
-                return subrange(expr, args[0]);
+            if (expr->text == "sub" || checked)
+                return subrange(expr, args[0], vars);
+            const bool put = expr->text == "put";
+            if (put)
+                requireWritable(expr->args[0], args[0]);
+            if (put || expr->text == "at" || expr->text == "get")
+                for (const auto& r : args[0]) {
+                    auto index = constant(expr->args[1]->type);
+                    if (index && (*index < 0 || (r.count && *index >= *r.count)))
+                        continue;
+                    access(expr, r,
+                           {expr->loc, "ebi_slice:" + expr->text, false,
+                            index ? plus(r.begin, index) : r.begin, index ? Bound{1} : r.count,
+                            !put},
+                           vars);
+                }
             return {};
         }
         auto target = expr->target;
@@ -535,6 +643,7 @@ class ViewAnalysis {
                 fail(expr->args[i]->loc,
                      "E_SLICE_ESCAPE: use a checked entry to pass a borrowed view");
         }
+        checkArguments(expr, args, vars);
         if (!needsArrays(expr->type))
             return {};
         Regions result;
@@ -544,7 +653,7 @@ class ViewAnalysis {
                     result.push_back(r);
                     continue;
                 }
-                if (r.loan.id) {
+                if (r.loan.id && !r.fromSlice) {
                     auto& arg = expr->args.at(r.argument - 1);
                     for (auto loan : loans.borrow(expr, arg, vars.loans, !r.output.empty())) {
                         auto mapped = r;
@@ -567,7 +676,10 @@ class ViewAnalysis {
                         a.count = r.count;
                         a.unchanged = false;
                     }
-                    a.loan.conditional = false;
+                    if (a.loan.exclusive)
+                        a.loan = loans.reborrow(a.loan, expr, vars.loans, !r.output.empty(), false);
+                    else
+                        a.loan.conditional = false;
                     result.push_back(std::move(a));
                 }
             }
@@ -590,7 +702,10 @@ class ViewAnalysis {
                         r.begin.reset();
                         r.count = dst.count;
                         r.unchanged = false;
-                        r.loan.conditional = false;
+                        if (r.loan.exclusive)
+                            r.loan = loans.reborrow(r.loan, expr, vars.loans, false, false);
+                        else
+                            r.loan.conditional = false;
                         result.push_back(std::move(r));
                     }
             }
@@ -655,12 +770,20 @@ class ViewAnalysis {
         walk(expr, [&](const Node& x) {
             if (x->op == Op::Call || x->op == Op::Apply)
                 loans.call(x, vars.loans);
+            if (auto it = accesses.find(x->valueId); it != accesses.end())
+                for (const auto& [source, effect] : it->second)
+                    vars.loans.access(source, effect);
+            if (maySuspend(x))
+                vars.loans.suspend(x->loc);
         });
     }
 
     Regions branches(const Clauses& alternatives, const Regions& source, Variables& vars) {
         Regions result;
         auto joined = vars;
+        // Join only paths that actually return. The input state can contain
+        // a tentative loan which every returning clause has ruled out.
+        joined.loans = {};
         for (auto& clause : alternatives) {
             auto local = vars;
             for (auto& p : clause.patterns) {
@@ -798,6 +921,8 @@ class ViewAnalysis {
         case Op::Ref:
         case Op::Receive:
         case Op::Comprehension:
+            if (expr->op == Op::Receive)
+                vars.loans.suspend(expr->loc);
             walk(expr, [&](const Node& x) {
                 if (containsSlice(x->type))
                     fail(x->loc, "E_SLICE_ESCAPE: cannot establish the lifetime of the view here");
@@ -813,6 +938,8 @@ class ViewAnalysis {
             args.push_back(eval(x, vars));
         if (expr->op == Op::Call || expr->op == Op::Apply) {
             loans.call(expr, vars.loans);
+            if (maySuspend(expr))
+                vars.loans.suspend(expr->loc);
             for (auto& values : args)
                 use(values, vars, expr->loc);
         }
@@ -824,26 +951,34 @@ class ViewAnalysis {
     }
 
 public:
-    ViewAnalysis(const Returns& previous, const Function& f) : summaries(previous), loans(f) {}
+    ViewAnalysis(const Returns& previous, const Function& f, const std::set<const Function*>& waits)
+        : summaries(previous), suspending(waits), loans(f) {}
 
     Regions run(Function& f) {
         auto c = std::make_shared<FunctionContract>(*f.contract);
         for (auto& input : c->inputs)
             if (containsSlice(input.type))
-                input.permission = Permission::Read;
+                input.permission = writableSlice(input.type) ? Permission::Write : Permission::Read;
         if (containsSlice(c->output.type))
             c->output.permission = Permission::Read;
         Regions result;
         for (auto& clause : f.clauses) {
             Variables vars;
-            for (unsigned i = 0; i < clause.patterns.size(); ++i)
-                bind(clause.patterns[i], containers(f.sig->inputs[i], i + 1), vars);
+            for (unsigned i = 0; i < clause.patterns.size(); ++i) {
+                auto values = containers(f.sig->inputs[i], i + 1);
+                if (writableSlice(f.sig->inputs[i]))
+                    for (auto& r : values)
+                        r.loan = loans.parameter(i + 1, clause.patterns[i]->loc, vars.loans);
+                bind(clause.patterns[i], values, vars);
+            }
             auto delivered = sequence(clause.body, vars);
             auto& last = clause.body.back();
             explicitViews(last, delivered, f.sig->output);
             for (auto& r : delivered) {
                 if (!r.view)
                     continue;
+                if (r.loan.exclusive)
+                    fail(last->loc, "E_SLICE_ESCAPE: cannot return an exclusive byte view");
                 if (!r.argument)
                     fail(last->loc, "E_SLICE_ESCAPE: result borrows local storage from " +
                                         r.backing.str() + " with no input lifetime");
@@ -871,7 +1006,7 @@ void checkSlices(const Program& program) {
             if (!f.sig)
                 continue;
             for (const auto& t : f.sig->inputs)
-                validateType(t, program.wordBits, f.sig->loc);
+                validateType(t, program.wordBits, f.sig->loc, true);
             validateType(f.sig->output, program.wordBits, f.sig->loc);
             if (f.external &&
                 (needsArrays(f.sig->output) || std::ranges::any_of(f.sig->inputs, needsArrays)))
@@ -880,6 +1015,26 @@ void checkSlices(const Program& program) {
                     "E_UNTRUSTED_INTERFACE: external signatures cannot establish array invariants");
         }
     }
+    // Propagate actual waits through direct calls, including recursive groups.
+    std::set<const Function*> suspending;
+    std::map<const Function*, std::set<const Function*>> callers;
+    std::vector<const Function*> pending;
+    for (auto* f : program.order)
+        walk(f->clauses, [&](const Node& x) {
+            if (x->op == Op::Call && x->target)
+                callers[x->target].insert(f);
+            if (x->op == Op::Receive || x->op == Op::Apply ||
+                (x->op == Op::Call && !x->target && x->module == "erlang" && x->text == "yield"))
+                if (suspending.insert(f).second)
+                    pending.push_back(f);
+        });
+    while (!pending.empty()) {
+        auto* f = pending.back();
+        pending.pop_back();
+        for (auto* caller : callers[f])
+            if (suspending.insert(caller).second)
+                pending.push_back(caller);
+    }
     Returns summaries;
     for (auto* f : program.order) {
         bool active =
@@ -887,7 +1042,7 @@ void checkSlices(const Program& program) {
         if (!active)
             walk(f->clauses, [&](const Node& x) { active |= needsArrays(x->type); });
         if (active)
-            summaries.emplace(f, ViewAnalysis(summaries, *f).run(*f));
+            summaries.emplace(f, ViewAnalysis(summaries, *f, suspending).run(*f));
     }
 }
 } // namespace ebi

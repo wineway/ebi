@@ -117,6 +117,8 @@ encode(Data) ->
 
 Allocation failure returns the corresponding error. An out-of-bounds write returns `{error,bounds}` and destroys `B`. An ordinary comma still continues the sequence, and a dynamic mismatch with `=` still raises `badmatch`. Exceptions from the right-hand side follow the existing `try` and `after` rules. The [syntax index](12-grammar.md#updates) explains how these forms coexist with existing names and map syntax.
 
+A compiler may share a decision tree across explicit `case` and conditional matching if the paths have the same results and effects. Preserve the original scrutinee on mismatch, including all fields of a failed partial pattern. A final successful `?=` also returns the whole value. A normal match still raises its ordinary exception on failure. A comma continues after any normal value, including an error tuple. See [static bind selection](03-generics.md#variant-bind).
+
 ## Evaluation, extensions, and parsing rules
 
 1. Wherever Erlang permits a choice of evaluation order, Ebi evaluates subexpressions **left to right, once each**. [Automatic effect inference](07-functions-effects.md#inference) collects an upper bound on possible effects. Checking the right-hand side first during inference leaves the execution order unchanged. In `f(left(), right())`, `left()` runs first. If it throws, neither `right()` nor `f` runs.
@@ -124,3 +126,5 @@ Allocation failure returns the corresponding error. An out-of-bounds write retur
 3. Resource creation and reclamation are observable. If an expression in a sequence does not retain a temporary resource, its cleanup must finish before the next expression runs. For named owners, consuming calls, exceptions, and tail calls, see [Destruction rules](05-ownership.md).
 4. `stack:hint(Expr)` is a [stack placement declaration](06-regions.md) and needs no extension flag. The [explicit allocation operations](10-library.md#placement) are `heap:new/1`, `heap:alloc/1`, `heap:zalloc/1`, `arena:alloc/2`, and `arena:zalloc/2`. The only supported use of `gc:hint/1` is for [local read-only byte literals](06-regions.md#gc-bytes), as in `B = gc:hint(<<7,9>>)`. These qualified built-in names are reserved. Check their arity and reject attempts to use them through fabricated external declarations, imports, function references, or dynamic dispatch. Only `arena N of A -> ... end` still requires `-ebi([arena]).`.
 5. `-check` takes a single attribute value. The Ebi frontend parses extensions such as `M(A)`, kinds and generic behaviors, specialization, layouts, and regions. After checking attributes, types, and proofs, the compiler applies the [erasure rules](09-proof-erasure.md).
+
+The attribute `-lawful(monad, [option/1]).` requests proofs for the specified local unary constructor in a module with a corresponding `-behaviour` declaration. Write one request per constructor. A header cannot request or certify these laws. See [interface laws](09-proof-erasure.md#interface-laws).

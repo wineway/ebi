@@ -49,9 +49,9 @@ Here `one/0` always returns 1, so evaluating `main/0` by hand gives `{0,42,<<1>>
 
 To request a full specialization with multiple parameters, write `-specialize(transform/2, [[{A, integer()}, {B, atom()}]]).` Explicit requests currently support ordinary type parameters. Higher-kinded constructors use [named implementations](generics.md). Dependent value indices do not yet accept explicit requests. The report lists limits on automatic and required instance counts, depth, and the shape of recursive expansion. For ordinary data, the compiler can reuse the checked generic implementation when it reaches the automatic specialization limit. If a required resource instance exceeds a limit, the checker reports `E_INSTANCE_LIMIT` with the call chain.
 
-### Limits of proofs for total functions
+### Total callback proofs
 
-To prove that `F() - F()` equals 0 for every valid callback `F`, you must also prove that both calls terminate and return the same natural number. Save this module as `diff_proof.ebi`. Running `ebi verify diff_proof.ebi` reports `E_ROCQ_UNSUPPORTED` because the current Rocq translation cannot represent this function-typed parameter. The purity report above cannot establish the proposition.
+To prove that `F() - F()` equals zero, check that the callback is total and each application denotes the same natural number. Save the following module as `diff_proof.ebi` and run `ebi verify diff_proof.ebi --dump-core`. The Rocq translation takes `F` as a function from `unit` to `nat`, retains two applications and proves the subtraction premise. In the [executable example](../tests/repair/cases/identity.ebi), `fun one/0` becomes a function over `unit` and `one()` denotes the result. Passing an effectful receive callback instead triggers `E_TOTAL_CALLBACK`.
 
 ```erlang
 -module(diff_proof).

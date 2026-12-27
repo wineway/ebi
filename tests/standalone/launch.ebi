@@ -1,0 +1,9 @@
+-module(launch).
+-include("imports.hrl").
+-export([main/0, other/0]).
+
+-spec other() -> u8().
+other() -> 3.
+
+-spec main() -> integer().
+main() -> math_ops:subtract(-9223372036854775808, 18446744073709551615).

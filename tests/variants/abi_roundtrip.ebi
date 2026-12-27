@@ -1,0 +1,183 @@
+-module(abi_roundtrip).
+-export([single/1, option/3, renamed/3, full/2, narrow/2, flip/2, disjoint/2, reverse/2, widen/2,
+         many/3, heads/2, atoms/1, local_atoms/1, subset/1, mixed/5, plain/1]).
+
+%% VM08. Each exported scalar entry crosses a private return and parameter.
+-spec single(ebi:i32()) -> ebi:i32().
+single(I) -> take_single(make_single(I)).
+
+-spec make_single(ebi:i32()) -> {ok, ebi:i32()}.
+make_single(I) -> {ok, I}.
+
+-spec take_single({ok, ebi:i32()}) -> ebi:i32().
+take_single({ok, I}) -> I.
+
+-spec option(ebi:u8(), ebi:i32(), ebi:i32()) -> ebi:i32().
+option(Flag, I, J) -> take_option(make_option(Flag, I), J).
+
+-spec make_option(ebi:u8(), ebi:i32()) -> none | {ok, ebi:i32()}.
+make_option(0, _) -> none;
+make_option(_, I) -> {ok, I}.
+
+-spec take_option(none | {ok, ebi:i32()}, ebi:i32()) -> ebi:i32().
+take_option(none, J) -> J;
+take_option({ok, I}, _) -> I.
+
+-spec renamed(ebi:u8(), ebi:i32(), ebi:i32()) -> ebi:i32().
+renamed(Flag, I, J) -> take_renamed(make_renamed(Flag, I), J).
+
+-spec make_renamed(ebi:u8(), ebi:i32()) -> missing | {found, ebi:i32()}.
+make_renamed(0, _) -> missing;
+make_renamed(_, I) -> {found, I}.
+
+-spec take_renamed(missing | {found, ebi:i32()}, ebi:i32()) -> ebi:i32().
+take_renamed(missing, J) -> J;
+take_renamed({found, I}, _) -> I.
+
+%% 256 is outside the byte domain. Even a successful zero is observable.
+-spec full(ebi:u8(), ebi:u8()) -> ebi:u16().
+full(Flag, I) -> take_full(make_full(Flag, I)).
+
+-spec make_full(ebi:u8(), ebi:u8()) -> none | {ok, ebi:u8()}.
+make_full(0, _) -> none;
+make_full(_, I) -> {ok, I}.
+
+-spec take_full(none | {ok, ebi:u8()}) -> ebi:u16().
+take_full(none) -> 256;
+take_full({ok, I}) -> I.
+
+-spec narrow(ebi:u8(), 1..255) -> ebi:u16().
+narrow(Flag, I) -> take_narrow(make_narrow(Flag, I)).
+
+-spec make_narrow(ebi:u8(), 1..255) -> none | {ok, 1..255}.
+make_narrow(0, _) -> none;
+make_narrow(_, I) -> {ok, I}.
+
+-spec take_narrow(none | {ok, 1..255}) -> ebi:u16().
+take_narrow(none) -> 256;
+take_narrow({ok, I}) -> I.
+
+%% Zero represents the empty arm even when that arm comes second.
+-spec flip(ebi:u8(), 1..255) -> ebi:u16().
+flip(Flag, I) -> take_flip(make_flip(Flag, I)).
+
+-spec make_flip(ebi:u8(), 1..255) -> {found, 1..255} | missing.
+make_flip(0, _) -> missing;
+make_flip(_, I) -> {found, I}.
+
+-spec take_flip({found, 1..255} | missing) -> ebi:u16().
+take_flip(missing) -> 256;
+take_flip({found, I}) -> I.
+
+%% The head and arity coincide. Only the payload domains distinguish the arms.
+-spec disjoint(ebi:u8(), 1..255) -> ebi:u16().
+disjoint(Flag, I) -> take_disjoint(make_disjoint(Flag, I)).
+
+-spec make_disjoint(ebi:u8(), 1..255) -> {v, 0} | {v, 1..255}.
+make_disjoint(0, _) -> {v, 0};
+make_disjoint(_, I) -> {v, I}.
+
+-spec take_disjoint({v, 0} | {v, 1..255}) -> ebi:u16().
+take_disjoint({v, 0}) -> 256;
+take_disjoint({v, I}) -> I.
+
+%% Identical physical types can have different tag orders. A widening
+%% conversion must also reconstruct the tag omitted from a narrow byte.
+-spec reverse(ebi:u8(), ebi:u8()) -> ebi:u16().
+reverse(Flag, I) -> take_reverse(make_full(Flag, I)).
+
+-spec take_reverse({ok, ebi:u8()} | none) -> ebi:u16().
+take_reverse({ok, I}) -> I;
+take_reverse(none) -> 256.
+
+-spec widen(ebi:u8(), 1..255) -> ebi:u16().
+widen(Flag, I) -> take_full(make_narrow(Flag, I)).
+
+%% Distinct field orders share scalar storage. The two bare failures must
+%% remain distinct. The retry byte shares a slot with a wider signed value.
+-type event() :: absent | closed | {left, ebi:u8(), ebi:i32()}
+              | {right, ebi:i32(), ebi:u8()} | {retry, ebi:u8()}.
+
+-spec many(ebi:u8(), ebi:u8(), ebi:i32()) -> ebi:i64().
+many(Flag, Byte, I) -> take_many(make_many(Flag, Byte, I)).
+
+-spec make_many(ebi:u8(), ebi:u8(), ebi:i32()) -> event().
+make_many(0, _, _) -> absent;
+make_many(1, _, _) -> closed;
+make_many(2, B, I) -> {left, B, I};
+make_many(3, B, _) -> {retry, B};
+make_many(_, B, I) -> {right, I, B}.
+
+-spec take_many(event()) -> ebi:i64().
+take_many(absent) -> -1;
+take_many(closed) -> -2;
+take_many({retry, B}) -> B - 512;
+take_many({left, B, I}) -> I * 1024 + B * 2;
+take_many({right, I, B}) -> I * 1024 + B * 2 + 1.
+
+%% An atom and two tuple arities may have the very same tag.
+-type head() :: data | {data} | {data, ebi:u8()}.
+
+-spec heads(ebi:u8(), ebi:u8()) -> ebi:u16().
+heads(Flag, B) -> take_heads(make_heads(Flag, B)).
+
+-spec make_heads(ebi:u8(), ebi:u8()) -> head().
+make_heads(0, _) -> data;
+make_heads(1, _) -> {data};
+make_heads(_, B) -> {data, B}.
+
+-spec take_heads(head()) -> ebi:u16().
+take_heads(data) -> 256;
+take_heads({data}) -> 257;
+take_heads({data, B}) -> B.
+
+%% A closed set of bare atoms needs only a discriminant.
+-spec atoms(ebi:u8()) -> ebi:u8().
+atoms(Flag) -> take_atoms(make_atoms(Flag)).
+
+-spec make_atoms(ebi:u8()) -> idle | busy | done.
+make_atoms(0) -> idle;
+make_atoms(1) -> busy;
+make_atoms(_) -> done.
+
+-spec take_atoms(idle | busy | done) -> ebi:u8().
+take_atoms(idle) -> 0;
+take_atoms(busy) -> 1;
+take_atoms(done) -> 2.
+
+%% A merged atom value can also enter a wider private shape with tuple arms.
+-spec local_atoms(ebi:u8()) -> ebi:u8().
+local_atoms(Flag) ->
+    A = case Flag of 0 -> idle; 1 -> busy; _ -> done end,
+    take_atoms(A).
+
+-spec subset(ebi:u8()) -> ebi:i64().
+subset(Flag) ->
+    A = case Flag of 0 -> absent; _ -> closed end,
+    take_many(A).
+
+%% Signed integers and floating-point bits can occupy the same aligned slot.
+-type scalar() :: none | {signed, ebi:i32()} | {real, ebi:f64()}.
+
+-spec mixed(ebi:u8(), ebi:i32(), ebi:f64(), ebi:i32(), ebi:f64()) -> boolean().
+mixed(Flag, I, F, J, G) -> take_mixed(make_mixed(Flag, I, F), J, G).
+
+-spec make_mixed(ebi:u8(), ebi:i32(), ebi:f64()) -> scalar().
+make_mixed(0, _, _) -> none;
+make_mixed(1, I, _) -> {signed, I};
+make_mixed(_, _, F) -> {real, F}.
+
+-spec take_mixed(scalar(), ebi:i32(), ebi:f64()) -> boolean().
+take_mixed(none, _, _) -> false;
+take_mixed({signed, I}, J, _) -> I =:= J;
+take_mixed({real, F}, _, G) -> F =:= G.
+
+%% The same pair of private calls using the scalar ABI directly.
+-spec plain(ebi:i32()) -> ebi:i32().
+plain(I) -> take_plain(make_plain(I)).
+
+-spec make_plain(ebi:i32()) -> ebi:i32().
+make_plain(I) -> I.
+
+-spec take_plain(ebi:i32()) -> ebi:i32().
+take_plain(I) -> I.

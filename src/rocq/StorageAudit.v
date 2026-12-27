@@ -2,10 +2,12 @@
    has been checked. Refer to concrete state constructors instead of using
    the generator's admission, transition, refund and postcondition helpers. *)
 From Stdlib Require Import List ZArith.
-From iris.program_logic Require adequacy.
+From iris.proofmode Require proofmode.
+From iris.program_logic Require ownp adequacy.
 From iris.prelude Require options.
 
 Module EbiCheckStorage.
+Import iris.proofmode.proofmode iris.program_logic.ownp.
 Import iris.program_logic.adequacy iris.prelude.options EbiStorage.
 
 Definition reaches (c : cmd) (s : mem) (r : answer) (t : mem) :=
@@ -81,8 +83,7 @@ Definition checked_update p expected amount c s r t :=
         end
     end.
 
-Definition write p off :=
-  cleanup p = holder p ∧
+Definition spans off :=
   ((∀ old data : list nat, off + length data ≤ length old →
      let new := firstn off old ++ data ++ skipn (off + length data) old in
      length new = length old ∧ firstn off new = firstn off old ∧
@@ -97,7 +98,10 @@ Definition write p off :=
       target = map code (firstn off old ++ map (@Some nat) data ++
                          skipn (off + length data) old) ∧
       map visible target = firstn off (map visible source) ++ repeat true (length data) ++
-                           skipn (off + length data) (map visible source))) ∧
+                           skipn (off + length data) (map visible source))).
+
+Definition write p off :=
+  cleanup p = holder p ∧ spans off ∧
   ∀ e g backing old data, length old ≤ free_budget e →
     let h := Handle (pid e) (length (frame e)) g (holder p) in
     let b := Block h backing Raw (length old) old in
@@ -115,7 +119,296 @@ Definition write p off :=
       end
     else run Badmatch lost.
 
+Definition write_at p :=
+  ∀ arg : Z, (0 ≤ arg < 2 ^ 64)%Z →
+    Z.of_nat (Z.to_nat arg) = arg ∧
+    (∀ size capacity : nat,
+      (if Z.leb arg (Z.of_nat capacity)
+       then Z.leb (Z.of_nat size) (Z.of_nat capacity - arg)
+       else false) = Nat.leb (Z.to_nat arg + size) capacity) ∧
+    write p (Z.to_nat arg).
+
+(* Reconstruct the permission obligations separately from the split and
+   rejoin proof. An entire view still cannot manufacture authority. *)
+Section Permissions.
+  Context `{!EbiRead.readG Σ}.
+  Definition fractions : Prop :=
+    (∀ γ q1 q2 xs, EbiRead.view γ (q1 + q2) xs ⊣⊢
+                  EbiRead.view γ q1 xs ∗ EbiRead.view γ q2 xs) ∧
+    (∀ γ q1 q2 xs ys, EbiRead.view γ q1 xs -∗ EbiRead.view γ q2 ys -∗ ⌜xs = ys⌝) ∧
+    (∀ γ q xs ys, EbiRead.control γ xs -∗ EbiRead.view γ q ys -∗ ⌜xs = ys⌝) ∧
+    (∀ γ xs ys, EbiRead.control γ xs -∗ EbiRead.control γ ys -∗ False) ∧
+    (∀ γ q xs ys, EbiRead.view γ q xs -∗ EbiRead.control γ ys -∗
+                  EbiRead.view γ 1 ys -∗ False) ∧
+    (∀ q xs ys, (q ≤ 1)%Qp → ¬ (∀ γ, EbiRead.view γ q xs ⊢ |==> EbiRead.control γ ys)) ∧
+    (∀ γ q xs ys, EbiRead.control γ xs -∗ EbiRead.view γ q xs -∗
+                  (EbiRead.view γ q xs -∗ |==> EbiRead.control γ ys) -∗ False) ∧
+    (∀ q1 q2 xs ys, (q1 ≤ 1)%Qp → xs ≠ ys →
+        ¬ (∀ γ, EbiRead.view γ q1 xs ⊢ |==> EbiRead.view γ q2 ys)).
+End Permissions.
+
+Definition description b :=
+  let h := key b in
+  process h :: slot h :: generation h :: owner h :: storage b :: capacity b :: fields b.
+
+Section ReturnRights.
+  Context `{!ownPGS L Σ, !EbiRead.readG Σ}.
+  Definition read_only (c : cmd) (s : mem) (r : answer) (b : block) :=
+    let bytes := description b in
+    ∀ γ q, ownP s ∗ EbiRead.view γ q bytes ⊢
+      WP c {{ o, ⌜o = Exit r s⌝ ∗ ownP s ∗ EbiRead.view γ q bytes }}.
+  Definition control_returned (c : cmd) (s : mem) (r : answer) (b : block) :=
+    let bytes := description b in
+    ∀ γ observed, ownP s ∗ EbiRead.control γ bytes ∗ EbiRead.view γ 1 observed ⊢
+      WP c {{ o, ⌜o = Exit r s ∧ observed = bytes⌝ ∗ ownP s ∗
+                 EbiRead.control γ bytes ∗ EbiRead.view γ 1 bytes }}.
+End ReturnRights.
+
+Definition unchanged c s r b :=
+  live s = Some b ∧ format b = Raw ∧
+  (∀ Σ (G : ownPGS L Σ) (R : EbiRead.readG Σ),
+    @read_only Σ G R c s r b ∧ @control_returned Σ G R c s r b) ∧
+  reaches c s r s.
+
+Definition read_at r :=
+  let p := source r in let a := buffer_arg r in let i := offset_arg r in let n := size_arg r in
+  let bound := λ x, Nat.ltb 0 (formal_binding x) && Nat.eqb (formal_binding x) (actual_binding x) in
+  (Nat.ltb 0 (holder p) && Nat.ltb 0 (loan r) && Nat.eqb (acquire p) (formal_id a) &&
+   Nat.eqb (commit p) 0 && Nat.eqb (consume p) 0 && Nat.eqb (cleanup p) 0 &&
+   bound a && bound i && bound n &&
+   negb (Nat.eqb (formal_binding a) (formal_binding i)) &&
+   negb (Nat.eqb (formal_binding i) (formal_binding n)) &&
+   negb (Nat.eqb (formal_binding a) (formal_binding n)) &&
+   Nat.ltb 0 (formal_id a) && Nat.ltb (formal_id a) (formal_id i) &&
+   Nat.ltb (formal_id i) (formal_id n) && Nat.ltb (formal_id n) (load p) &&
+   Nat.ltb (load p) (occurrence a) && Nat.ltb (occurrence a) (occurrence i) &&
+   Nat.ltb (occurrence i) (occurrence n)) = true ∧
+  (∀ Σ (R : EbiRead.readG Σ), @fractions Σ R) ∧
+  ∀ pos size : Z, (0 ≤ pos < 2 ^ 64)%Z → (0 ≤ size < 2 ^ 64)%Z →
+    let off := Z.to_nat pos in let len := Z.to_nat size in
+    Z.of_nat off = pos ∧ Z.of_nat len = size ∧
+    (∀ cap : nat, (if Z.leb pos (Z.of_nat cap)
+                   then Z.leb size (Z.of_nat cap - pos) else false) = Nat.leb (off + len) cap) ∧
+    ∀ e g backing (old : list (option nat)), length old ≤ free_budget e →
+      let code := λ (x : option nat), match x with None => 0 | Some v => S v end in
+      let h := Handle (pid e) (length (frame e)) g (holder p) in
+      let b := Block h backing Raw (length old) (map code old) in
+      let before := M e (free_budget e - length old) g (Some b) [] in
+      let done := λ a, unchanged (Snapshot r off len) before a b in
+      let portion := firstn len (skipn off old) in
+      if Nat.leb (off + len) (length old) then
+        if forallb (λ x, match x with None => false | Some _ => true end) portion then
+          let data := map (λ x, match x with None => 0 | Some v => v end) portion in
+          length data = len ∧ map (@Some nat) data = portion ∧
+          match injection e with
+          | ReadFailed => done SnapshotFailed
+          | _ =>
+              let copy := S (fold_right Nat.max backing (map storage (frame e))) in
+              backing < copy ∧ (∀ other, In other (frame e) → storage other < copy) ∧
+              done (Copied copy data)
+          end
+        else In None portion ∧ done Uninitialized
+      else done Bounds.
+
+(* Identify the token left with the caller separately from the bytes
+   the writer may change. Expand both resources down to control and view. *)
+Definition retained b :=
+  [process (key b); slot (key b); generation (key b); owner (key b); storage b; capacity b].
+
+Section Exclusive.
+  Context `{!EbiRead.readG Σ}.
+  Definition access (g : EbiMut.name) (xs : list nat) : iProp Σ :=
+    EbiRead.control (fst g) xs ∗ EbiRead.view (fst g) 1 xs.
+  Definition disposal (g : EbiMut.name) (id : list nat) : iProp Σ :=
+    EbiRead.control (snd g) id.
+
+  Definition exclusive : Prop :=
+    (∀ id xs, ⊢ |==> ∃ g, disposal g id ∗ access g xs) ∧
+    (∀ g id xs, disposal g id -∗ access g xs -∗ ⌜fst g ≠ snd g⌝) ∧
+    (∀ g a b, access g a -∗ access g b -∗ False) ∧
+    (∀ g q a b, access g a -∗ EbiRead.view (fst g) q b -∗ False) ∧
+    (∀ g a b, access g a ==∗ access g b) ∧
+    (∀ g id other, disposal g id -∗ disposal g other -∗ False) ∧
+    (∀ g id xs other, disposal g id -∗ access g xs -∗
+       (access g xs -∗ |==> disposal g other) -∗ False) ∧
+    (∀ xs id, ¬ (∀ g, access g xs ⊢ |==> disposal g id)).
+End Exclusive.
+
+Section WriteRights.
+  Context `{!ownPGS L Σ, !EbiRead.readG Σ}.
+  Definition on_loan (c : cmd) (s : mem) (r : answer) (t : mem) b b' :=
+    ∀ g, ownP s ∗ access g (description b) ⊢
+      WP c {{ o, ⌜o = Exit r t⌝ ∗ ownP t ∗ access g (description b') }}.
+  Definition with_owner (c : cmd) (s : mem) (r : answer) (t : mem) b b' :=
+    ∀ g, ownP s ∗ disposal g (retained b) ∗ access g (description b) ⊢
+      WP c {{ o, ⌜o = Exit r t⌝ ∗ ownP t ∗
+                  disposal g (retained b') ∗ access g (description b') }}.
+End WriteRights.
+
+Definition returned c s r t b b' writes sent :=
+  live s = Some b ∧ live t = Some b' ∧ retained b = retained b' ∧
+  recount (log t) = Charges writes 0 0 0 sent ∧
+  (∀ Σ (G : ownPGS L Σ) (R : EbiRead.readG Σ),
+    @on_loan Σ G R c s r t b b' ∧ @with_owner Σ G R c s r t b b') ∧
+  owner_run c s r t.
+
+Definition write_mut r :=
+  let p := mut_source r in
+  let a := mut_buffer r in let i := mut_offset r in let n := mut_data r in
+  let bound := λ x, Nat.ltb 0 (formal_binding x) && Nat.eqb (formal_binding x) (actual_binding x) in
+  (Nat.ltb 0 (holder p) && Nat.ltb 0 (mut_loan r) && Nat.eqb (acquire p) (formal_id a) &&
+   Nat.eqb (load p) 0 && Nat.eqb (consume p) 0 && Nat.eqb (cleanup p) 0 &&
+   bound a && bound i && bound n &&
+   negb (Nat.eqb (formal_binding a) (formal_binding i)) &&
+   negb (Nat.eqb (formal_binding i) (formal_binding n)) &&
+   negb (Nat.eqb (formal_binding a) (formal_binding n)) &&
+   Nat.ltb 0 (formal_id a) && Nat.ltb (formal_id a) (formal_id i) &&
+   Nat.ltb (formal_id i) (formal_id n) && Nat.ltb (formal_id n) (commit p) &&
+   Nat.ltb (commit p) (occurrence a) && Nat.ltb (occurrence a) (occurrence i) &&
+   Nat.ltb (occurrence i) (occurrence n)) = true ∧
+  (∀ Σ (R : EbiRead.readG Σ), @exclusive Σ R) ∧
+  ∀ pos : Z, (0 ≤ pos < 2 ^ 64)%Z →
+    let off := Z.to_nat pos in Z.of_nat off = pos ∧
+    (∀ len cap : nat, (if Z.leb pos (Z.of_nat cap)
+      then Z.leb (Z.of_nat len) (Z.of_nat cap - pos) else false) = Nat.leb (off + len) cap) ∧
+    spans off ∧
+    ∀ e g addr (old : list (option nat)) (data : list nat), length old ≤ free_budget e →
+      let code := λ (x : option nat), match x with None => 0 | Some v => S v end in
+      let h := Handle (pid e) (length (frame e)) g (holder p) in
+      let b := Block h addr Raw (length old) (map code old) in
+      let before := M e (free_budget e - length old) g (Some b) [] in
+      let done := λ result t, returned (Mutate r off data) before result t b in
+      if Nat.leb (off + length data) (length old) then
+        let xs := firstn off old ++ map (@Some nat) data ++ skipn (off + length data) old in
+        let after := Block h addr Raw (length old) (map code xs) in
+        match injection e with
+        | StoreFailed => done Trap before b 0 0
+        | _ => done Stored (M e (free_budget e - length old) g (Some after)
+                [Changed (commit p) after (ByteWrite off data)]) after 1 (length data)
+        end
+      else done Bounds before b 0 0.
+
+(* Repeat the actual preorder and each binding comparison independently.
+   Reconstruct the expected bytes from the old optional slots. The
+   postcondition also recounts the committed write from the event log. *)
+Definition slice_put r :=
+  let p := slice_source r in let b := slice_buffer r in let o := slice_offset r in
+  let n := slice_count r in let i := slice_index r in let v := slice_value r in
+  let s := slice_view r in
+  let bound := λ x, Nat.ltb 0 (formal_binding x) && Nat.eqb (formal_binding x) (actual_binding x) in
+  let check := fold_right andb true in
+  (Nat.ltb 0 (holder p) && Nat.ltb 0 (slice_loan r) && Nat.eqb (acquire p) (formal_id b) &&
+   Nat.eqb (consume p) 0 && Nat.eqb (cleanup p) 0 &&
+   check [bound b; bound o; bound n; bound i; bound v; bound s] &&
+   check [Nat.ltb 0 (formal_binding b); Nat.ltb (formal_binding b) (formal_binding o);
+          Nat.ltb (formal_binding o) (formal_binding n); Nat.ltb (formal_binding n) (formal_binding i);
+          Nat.ltb (formal_binding i) (formal_binding v); Nat.ltb (formal_binding v) (formal_binding s)] &&
+   check [Nat.ltb 0 (formal_id b); Nat.ltb (formal_id b) (formal_id o);
+          Nat.ltb (formal_id o) (formal_id n); Nat.ltb (formal_id n) (formal_id i);
+          Nat.ltb (formal_id i) (formal_id v); Nat.ltb (formal_id v) (slice_case r);
+          Nat.ltb (slice_case r) (load p); Nat.ltb (load p) (occurrence b);
+          Nat.ltb (occurrence b) (occurrence o); Nat.ltb (occurrence o) (occurrence n);
+          Nat.ltb (occurrence n) (formal_id s); Nat.ltb (formal_id s) (commit p);
+          Nat.ltb (commit p) (occurrence s); Nat.ltb (occurrence s) (occurrence i);
+          Nat.ltb (occurrence i) (occurrence v); Nat.ltb (occurrence v) (slice_error r)]) = true ∧
+  (∀ Σ (R : EbiRead.readG Σ), @exclusive Σ R) ∧
+  ∀ start count index : Z, (0 ≤ start < 2 ^ 64)%Z → (0 ≤ count < 2 ^ 64)%Z →
+    (0 ≤ index < 2 ^ 64)%Z →
+    let off := Z.to_nat start in let len := Z.to_nat count in let k := Z.to_nat index in
+    let fits := λ cap, if Z.leb start cap then Z.leb count (cap - start) else false in
+    Z.of_nat off = start ∧ Z.of_nat len = count ∧ Z.of_nat k = index ∧
+    (∀ cap, fits (Z.of_nat cap) = Nat.leb (off + len) cap) ∧
+    Z.ltb index count = Nat.ltb k len ∧
+    (∀ cap : Z, (cap < 2 ^ 64)%Z → fits cap = true → (index < count)%Z →
+       Z.of_nat (off + k) = (start + index)%Z ∧ (start ≤ start + index < cap)%Z ∧
+       (start + index < 2 ^ 64)%Z) ∧
+    ∀ e g addr (old : list (option nat)) (byte : nat), length old ≤ free_budget e →
+      let code := λ (x : option nat), match x with None => 0 | Some u => S u end in
+      let ready := λ (x : option nat), match x with None => false | Some _ => true end in
+      let h := Handle (pid e) (length (frame e)) g (holder p) in
+      let input := Block h addr Raw (length old) (map code old) in
+      let before := M e (free_budget e - length old) g (Some input) [] in
+      let done := λ result t, returned (SlicePut r off len k byte) before result t input in
+      let span := firstn len (skipn off old) in
+      if Nat.leb (off + len) (length old) then
+        if forallb ready span then
+          if Nat.ltb k len then
+            let at_byte := off + k in
+            let xs := firstn at_byte old ++ [Some byte] ++ skipn (at_byte + 1) old in
+            let after := Block h addr Raw (length old) (map code xs) in
+            (∃ u, nth_error old at_byte = Some (Some u)) ∧ map ready xs = map ready old ∧
+            nth_error xs at_byte = Some (Some byte) ∧
+            (∀ j, j ≠ at_byte → nth_error xs j = nth_error old j) ∧
+            match injection e with
+            | StoreFailed => done Trap before input 0 0
+            | _ => done Stored (M e (free_budget e - length old) g (Some after)
+                     [Changed (commit p) after (ByteWrite at_byte [byte])]) after 1 1
+            end
+          else done Bounds before input 0 0
+        else In None span ∧ done Uninitialized before input 0 0
+      else done Bounds before input 0 0.
+
+
 Definition in_range (w v : nat) := (Z.of_nat v < 2 ^ (8 * Z.of_nat w))%Z.
+
+(* The protected region must retain the result through a distinct free
+   operation on both paths. A cleanup label attached to the outer match
+   cannot stand in for a source free inside the finalizer. *)
+Definition cell_after r t :=
+  let p := after_source r in let first := seed_arg r in let second := divisor_arg r in
+  let read := load_arg r in let drop := free_arg r in
+  let bound := λ x, Nat.ltb 0 (formal_binding x) && Nat.eqb (formal_binding x) (actual_binding x) in
+  (Nat.ltb 0 (holder p) && Nat.ltb 0 (after_loan r) &&
+   Nat.eqb (cleanup p) (holder p) && Nat.eqb (commit p) 0 &&
+   bound first && bound second && bound read && bound drop &&
+   negb (Nat.eqb (formal_binding first) (formal_binding second)) &&
+   negb (Nat.eqb (formal_binding first) (formal_binding read)) &&
+   negb (Nat.eqb (formal_binding second) (formal_binding read)) &&
+   Nat.eqb (formal_binding read) (formal_binding drop) && Nat.eqb (formal_id read) (formal_id drop) &&
+   Nat.ltb 0 (formal_id first) && Nat.ltb (formal_id first) (formal_id second) &&
+   Nat.ltb (formal_id second) (match_id r) && Nat.ltb (match_id r) (formal_id read) &&
+   Nat.ltb (formal_id read) (acquire p) && Nat.ltb (acquire p) (occurrence first) &&
+   Nat.ltb (occurrence first) (try_id r) && Nat.ltb (try_id r) (division_id r) &&
+   Nat.ltb (division_id r) (load p) && Nat.ltb (load p) (occurrence read) &&
+   Nat.ltb (occurrence read) (occurrence second) && Nat.ltb (occurrence second) (consume p) &&
+   Nat.ltb (consume p) (occurrence drop)) = true ∧
+  t = Layout [117;51;50] [4] [0] 4 4 ∧ bytes t = 4 ∧ separate ∧
+  ∀ x n : nat, in_range 4 x → in_range 4 n →
+    (n ≠ 0 → in_range 4 (x / n)) ∧
+    ∀ e g,
+      let s := M e (free_budget e) g None [] in
+      let c := Guard r t x n in
+      let reject := λ why,
+        next c s = Some (Done (Exit (AllocationMismatch why) s),s) ∧
+        reaches c s (AllocationMismatch why) s in
+      if Nat.leb 4 (limit e) then
+        if Nat.leb 4 (free_budget e) then
+          match injection e with
+          | AllocFailed why => reject why
+          | _ =>
+              let b := object p e g (Cell t) 4 [x] in
+              let made := Created (acquire p) b in
+              let before := M e (free_budget e - 4) (S g) (Some b) [made] in
+              let loaded := M e (free_budget e - 4) (S g) (Some b) [Loaded (load p) b;made] in
+              let cleanup_path := λ a u count,
+                let history := Released (consume p) b :: log u in
+                let final := M e (free_budget e) (S g) None history in
+                next (Finally r a) u = Some (Resume a,final) ∧
+                next (Resume a) final = Some (Done (Exit a final),final) ∧
+                recount history = Charges 0 1 count (count * 4) 0 ∧ reaches c s a final in
+              next c s = Some (ProtectedLoad r n,before) ∧
+              match injection e with
+              | ReadFailed => next (ProtectedLoad r n) before = Some (Finally r Trap,before) ∧
+                              cleanup_path Trap before 0
+              | _ =>
+                  let result := if Nat.eqb n 0 then Badarith else Quotient (Nat.div x n) in
+                  next (ProtectedLoad r n) before = Some (Divide r x n,loaded) ∧
+                  next (Divide r x n) loaded = Some (Finally r result,loaded) ∧
+                  cleanup_path result loaded 1
+              end
+          end
+        else reject OutOfQuota
+      else reject TooLarge.
 
 Definition replace_cell p t n :=
   t = canonical (nominal t) (widths t) ∧ n = bytes t ∧ cleanup p = holder p ∧
@@ -190,6 +483,11 @@ Definition encode p n :=
 
 Definition same_replace : @EbiStorage.replace_contract = @replace_cell := eq_refl.
 Definition same_write : @EbiStorage.write_contract = @write := eq_refl.
+Definition same_write_at : @EbiStorage.write_at_contract = @write_at := eq_refl.
+Definition same_read_at : @EbiStorage.read_at_contract = @read_at := eq_refl.
+Definition same_write_mut : @EbiStorage.write_mut_contract = @write_mut := eq_refl.
+Definition same_slice_put : @EbiStorage.slice_put_contract = @slice_put := eq_refl.
+Definition same_cell_after : @EbiStorage.cell_after_contract = @cell_after := eq_refl.
 Definition same_swap : @EbiStorage.swap_contract = @swap := eq_refl.
 Definition same_encode : @EbiStorage.encode_contract = @encode := eq_refl.
 End EbiCheckStorage.

@@ -1,0 +1,109 @@
+-module(bind_events).
+-export([via_case/2, via_maybe/2, via_hkt/2, eager/3, custom/3, redirect/2, chain/2, owned/3]).
+
+-spec bind(M(A), fun((A) -> M(B))) -> M(B) when M :: monad().
+bind(R, F) -> M:bind(R, F).
+
+%% Allocation sizes are observable event identifiers in the native host.
+-spec mark(u32()) -> ok.
+mark(N) ->
+    {ok, B} = heap:zalloc(N),
+    ebi_mem:free(B).
+
+-spec input(i32(), i32()) -> bind_result:result(i32()).
+input(Flag, I) ->
+    mark(1),
+    case Flag of
+        0 -> {error, missing};
+        1 -> {error, denied};
+        _ -> {ok, I}
+    end.
+
+-spec counted(i32()) -> bind_result:result(boolean()).
+counted(I) ->
+    mark(4),
+    _ = 1 div I,
+    {ok, I > 0}.
+
+-spec via_case(i32(), i32()) -> bind_result:result(boolean()).
+via_case(Flag, I) ->
+    case input(Flag, I) of
+        {ok, X} -> counted(X);
+        {error, Why} -> {error, Why}
+    end.
+
+-spec via_maybe(i32(), i32()) -> bind_result:result(boolean()).
+via_maybe(Flag, I) ->
+    maybe {ok, X} ?= input(Flag, I), counted(X) end.
+
+-spec via_hkt(i32(), i32()) -> bind_result:result(boolean()).
+via_hkt(Flag, I) ->
+    bind(input(Flag, I), fun counted/1).
+
+-spec make(i32()) -> fun((i32()) -> bind_result:result(boolean())).
+make(D) ->
+    mark(2),
+    _ = 1 div D,
+    fun counted/1.
+
+-spec eager(i32(), i32(), i32()) -> bind_result:result(boolean()).
+eager(Flag, I, D) ->
+    bind(input(Flag, I), make(D)).
+
+%% Tail transfer drops this local after both arguments and before the callback.
+-spec owned(i32(), i32(), i32()) -> bind_result:result(boolean()).
+owned(Flag, I, D) ->
+    {ok, _B} = heap:zalloc(10),
+    bind(input(Flag, I), make(D)).
+
+-spec custom_input(i32(), i32()) -> bind_custom:result(i32()).
+custom_input(Flag, I) ->
+    mark(1),
+    case Flag of 0 -> {error, missing}; _ -> {ok, I} end.
+
+-spec custom_counted(i32()) -> bind_custom:result(boolean()).
+custom_counted(I) ->
+    mark(4),
+    _ = 1 div I,
+    {ok, I > 0}.
+
+-spec custom_make(i32()) -> fun((i32()) -> bind_custom:result(boolean())).
+custom_make(D) ->
+    mark(2),
+    _ = 1 div D,
+    fun custom_counted/1.
+
+-spec custom(i32(), i32(), i32()) -> bind_custom:result(boolean()).
+custom(Flag, I, D) ->
+    bind(custom_input(Flag, I), custom_make(D)).
+
+-spec redirect_input(i32(), i32()) -> bind_redirect:result(i32()).
+redirect_input(Flag, I) -> input(Flag, I).
+
+-spec redirect_counted(i32()) -> bind_redirect:result(boolean()).
+redirect_counted(I) -> counted(I).
+
+-spec redirect(i32(), i32()) -> bind_redirect:result(boolean()).
+redirect(Flag, I) ->
+    bind(redirect_input(Flag, I), fun redirect_counted/1).
+
+-spec first(i32()) -> bind_result:result(i32()).
+first(I) ->
+    mark(5),
+    case I of 11 -> {error, first}; _ -> {ok, I} end.
+
+-spec second(i32()) -> bind_result:result(i32()).
+second(I) ->
+    mark(6),
+    case I of 22 -> {error, second}; _ -> {ok, I} end.
+
+-spec third(i32()) -> bind_result:result(boolean()).
+third(I) ->
+    mark(7),
+    case I of 33 -> {error, third}; _ -> {ok, I =/= 0} end.
+
+-spec chain(i32(), i32()) -> bind_result:result(boolean()).
+chain(Flag, I) ->
+    A = bind(input(Flag, I), fun first/1),
+    B = bind(A, fun second/1),
+    bind(B, fun third/1).

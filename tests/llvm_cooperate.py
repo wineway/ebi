@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 
+from llvm_frames import validate_frames
 from llvm_host import Host
 
 host = Host(sys.argv[1:])
@@ -15,13 +16,16 @@ host.compile(source.with_suffix(".cpp"), out / "host.o")
 for opt in ("O0", "O3"):
     generated = out / opt
     dump = run(ebi, "build", source, "--backend", "llvm", "--dump-runtime",
-               "--allocation-report", "--opt-report", "-" + opt, "-o", generated)
+               "--allocation-report", "--opt-report", "--emit-llvm", "-" + opt, "-o", generated)
     assert dump.count(" yield v") == 2, dump
     abi, allocation, optimization = (
         json.loads((generated / f"cooperate.{name}.json").read_text())
         for name in ("abi", "allocation", "opt"))
     assert len(abi["yields"]) == 2 and not abi["receives"] and not abi["invokes"]
-    assert not abi["stack_sites"] and all(p["saved_bytes"] == 0 for p in abi["yields"])
+    validate_frames(abi, (generated / "cooperate.before.ll").read_text())
+    assert not abi["stack_sites"]
+    assert all(p["live_bytes"] == 0 and not p["slot_offsets"] and p["frame_bytes"] == 16
+               for p in abi["yields"])
     assert abi["yields"] == allocation["yields"] == optimization["yields"]
     assert all("sync_enter" not in symbol for symbol in abi["runtime_imports"])
     executable = out / f"host-{opt}"

@@ -257,6 +257,31 @@ void suspendedRoot(bool receive) {
     auto source = create(ctx, payload);
     auto root = project(ctx, source, 1, 2);
     CHECK(ebi_rt_v1_view_drop(ctx, source) == EBI_RT_OK);
+    auto rejectPrivate = [&] {
+        auto forbidden = [](View*, const uint8_t*, uint64_t, void*) -> int32_t {
+            std::abort();
+        };
+        Root result = 37;
+        CHECK(ebi_rt_v1_view_set_quota(ctx, 64) == EBI_RT_NOT_OWNER);
+        CHECK(ebi_rt_v1_view_create(&result, ctx, payload.data(), payload.size()) ==
+              EBI_RT_NOT_OWNER);
+        CHECK(ebi_rt_v1_view_apply(&result, ctx, root, forbidden, nullptr) == EBI_RT_NOT_OWNER);
+        CHECK(ebi_rt_v1_view_apply(nullptr, ctx, root, forbidden, nullptr) == EBI_RT_NOT_OWNER);
+        CHECK(ebi_rt_v1_view_drop(ctx, root) == EBI_RT_NOT_OWNER);
+        CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_NOT_OWNER);
+        ebi_rt_view_info hidden{11, 12, 13, 14};
+        CHECK(ebi_rt_v1_view_info(&hidden, ctx, root) == EBI_RT_NOT_OWNER);
+        CHECK(hidden.source == 11 && hidden.offset == 12 && hidden.size == 13 &&
+              hidden.generation == 14);
+        CHECK(ebi_rt_v1_context_exit(ctx) == EBI_RT_NOT_OWNER);
+        const auto s = stats(ctx);
+        CHECK(result == 37 && s.roots == 1 && !s.pins && !s.collections && !s.moved_objects);
+    };
+    // A process remains private between intervals even without a saved frame.
+    CHECK(ebi_rt_v1_process_leave(ctx) == EBI_RT_OK);
+    std::thread idle(rejectPrivate);
+    idle.join();
+    CHECK(ebi_rt_v1_process_enter(ctx) == EBI_RT_OK);
     auto resume = [](void* out, Context* current, const void* state, uint32_t index) -> int32_t {
         CHECK(index == 0);
         Root saved;
@@ -277,34 +302,56 @@ void suspendedRoot(bool receive) {
     }
     CHECK(ebi_rt_v1_view_drop(ctx, root) == EBI_RT_NOT_OWNER);
     CHECK(ebi_rt_v1_process_leave(ctx) == EBI_RT_OK);
-    std::thread next([&] {
-        auto forbidden = [](View*, const uint8_t*, uint64_t, void*) -> int32_t {
-            std::abort();
-        };
-        Root result = 37;
-        CHECK(ebi_rt_v1_view_set_quota(ctx, 64) == EBI_RT_NOT_OWNER);
-        CHECK(ebi_rt_v1_view_create(&result, ctx, payload.data(), payload.size()) ==
-              EBI_RT_NOT_OWNER);
-        CHECK(ebi_rt_v1_view_apply(&result, ctx, root, forbidden, nullptr) == EBI_RT_NOT_OWNER);
-        CHECK(ebi_rt_v1_view_apply(nullptr, ctx, root, forbidden, nullptr) == EBI_RT_NOT_OWNER);
+    uint64_t generation = 78;
+    if (receive) {
+        CHECK(ebi_rt_v1_resume(&generation, ctx) == EBI_RESUME_WAITING && generation == 78);
         CHECK(ebi_rt_v1_view_drop(ctx, root) == EBI_RT_NOT_OWNER);
-        CHECK(result == 37 && stats(ctx).roots == 1 && stats(ctx).pins == 0);
-        CHECK(info(ctx, root).generation == 0);
-        CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_OK);
-        auto moved = info(ctx, root);
-        CHECK(moved.generation == 1 && moved.offset == 1 && moved.size == 2);
-        uint64_t generation = 0;
-        if (receive) {
-            CHECK(ebi_rt_v1_resume(&generation, ctx) == EBI_RESUME_WAITING);
-            CHECK(ebi_rt_v1_view_drop(ctx, root) == EBI_RT_NOT_OWNER);
+    }
+    std::thread sender([&] {
+        rejectPrivate();
+        if (receive)
             CHECK(ebi_rt_v1_send_atom(ctx, "resume") == EBI_RT_OK);
-        }
-        CHECK(ebi_rt_v1_resume(&generation, ctx) == EBI_RT_OK);
-        CHECK(generation == 1);
+        CHECK(ebi_rt_v1_resume(&generation, ctx) == EBI_RESUME_NOT_OWNER && generation == 78);
+        ebi_rt_mailbox_stats mail{};
+        CHECK(ebi_rt_v1_mailbox_stats(&mail, ctx) == EBI_RT_OK);
+        CHECK(mail.pending && mail.saved_bytes == sizeof(root) && !mail.resumes && !mail.receives &&
+              mail.queued == uint64_t(receive));
     });
-    next.join();
+    sender.join();
+    CHECK(info(ctx, root).generation == 0);
+    CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_OK);
+    auto moved = info(ctx, root);
+    CHECK(moved.generation == 1 && moved.offset == 1 && moved.size == 2);
+    CHECK(ebi_rt_v1_resume(&generation, ctx) == EBI_RT_OK && generation == 1);
     CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_OK);
     CHECK(stats(ctx).roots == 0 && stats(ctx).objects == 0 && stats(ctx).reclaimed_objects == 1);
+}
+
+void concurrentStats() {
+    auto owner = context();
+    auto ctx = owner.get();
+    CHECK(stats(ctx).quota == UINT64_MAX);
+    auto root = create(ctx, payload);
+    uint32_t serial{};
+    CHECK(ebi_rt_v1_process_claim(&serial, ctx) == EBI_RT_OK);
+    std::latch start{2};
+    std::thread observer([&] {
+        start.arrive_and_wait();
+        for (unsigned i = 0; i < 20000; ++i) {
+            auto current = stats(ctx);
+            CHECK(current.roots == 1 && current.objects == 1 && !current.pins);
+        }
+    });
+    start.arrive_and_wait();
+    for (unsigned i = 0; i < 20000; ++i) {
+        CHECK(ebi_rt_v1_process_enter(ctx) == EBI_RT_OK);
+        if (!(i % 100))
+            CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_OK);
+        CHECK(ebi_rt_v1_process_leave(ctx) == EBI_RT_OK);
+    }
+    observer.join();
+    CHECK(info(ctx, root).generation == 200);
+    CHECK(ebi_rt_v1_view_drop(ctx, root) == EBI_RT_OK);
 }
 
 void race(bool exit) {
@@ -333,6 +380,10 @@ void race(bool exit) {
         [&] { CHECK(ebi_rt_v1_view_apply(&out, ctx, source, pin, &gate) == EBI_RT_CLOSED); });
     gate.inside.wait();
     CHECK(gate.address == pinned && stats(ctx).pins == 1);
+    uint32_t serial{};
+    void* slot{};
+    CHECK(ebi_rt_v1_process_claim(&serial, ctx) == EBI_RT_NOT_OWNER && !serial);
+    CHECK(ebi_rt_v1_stack_push(&slot, ctx, 1, 1, nullptr) == EBI_RT_NOT_OWNER && !slot);
     CHECK(ebi_rt_v1_sync_enter(ctx, 256, 32) == EBI_RT_NOT_OWNER);
     CHECK(ebi_rt_v1_view_drop(ctx, source) == EBI_RT_OK);
     CHECK(ebi_rt_v1_view_collect(ctx) == EBI_RT_OK);
@@ -374,6 +425,7 @@ int main() {
     stagedCollection();
     suspendedRoot(false);
     suspendedRoot(true);
+    concurrentStats();
     race(false);
     race(true);
     std::puts("PASS V1 byte roots, relocation across yield/receive, rollback, pinning and exit");

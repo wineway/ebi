@@ -230,6 +230,8 @@ struct Module {
     std::map<std::string,Loc> kinds;
     std::map<Key,Signature> callbacks;
     std::vector<Behaviour> behaviours;
+    // Explicit proof requests. These never supply an implementation.
+    std::map<std::pair<std::string, Key>, Loc> laws;
     std::vector<SpecializationRequest> specializations;
 };
 Module parse(const std::string& path, std::string_view source, bool header = false);

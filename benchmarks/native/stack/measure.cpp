@@ -120,9 +120,11 @@ auto context(const ebi_rt_stack_config& config) {
 struct Snapshot {
     ebi_rt_stack_stats stack{};
     ebi_rt_mailbox_stats mail{};
+    ebi_rt_frame_stats frame{};
 
     explicit Snapshot(Context* ctx) {
-        require(!ebi_rt_v1_stack_stats(&stack, ctx) && !ebi_rt_v1_mailbox_stats(&mail, ctx),
+        require(!ebi_rt_v1_stack_stats(&stack, ctx) && !ebi_rt_v1_mailbox_stats(&mail, ctx) &&
+                    !ebi_rt_v1_frame_stats(&frame, ctx),
                 "read counters");
     }
 
@@ -142,7 +144,9 @@ struct Snapshot {
                   << s.exit_reclaims << ',' << m.queued << ',' << m.pending << ',' << m.saved_bytes
                   << ',' << m.sends << ',' << m.receives << ',' << m.timeouts << ','
                   << m.suspensions << ',' << m.resumes << ',' << m.cancellations << ','
-                  << m.exit_discards << ']';
+                  << m.exit_discards << ',' << frame.frames << ',' << frame.used_bytes << ','
+                  << frame.peak_bytes << ',' << frame.pushes << ',' << frame.pops << ','
+                  << frame.grows << ',' << frame.allocations << ',' << frame.exit_reclaims << ']';
     }
 };
 
@@ -159,15 +163,16 @@ std::vector<Snapshot> inspectWait(const ebi_rt_stack_config& config, Input in, b
     for (unsigned sent : {0, 1}) {
         if (sent)
             require(!ebi_rt_v1_send_atom(ctx, "ready"), "send ready");
-        const auto& [s, m] = snapshots.emplace_back(ctx);
+        const auto& [s, m, f] = snapshots.emplace_back(ctx);
         require(s.frames == 1 && s.used_bytes == 2 && s.process_bytes == 2 &&
                     s.process_pushes == (native ? 1u : 2u) &&
                     s.process_pops + 1 == s.process_pushes && s.native_pushes == native &&
                     s.native_pops == native && !s.native_bytes && !s.sync_depth &&
                     !s.native_reserved && !s.work_reserved && s.sync_entries == native &&
                     s.sync_leaves == native && s.sync_fallbacks == !native && m.suspensions == 1 &&
-                    m.pending == 1 && m.saved_bytes && m.sends == sent && m.queued == sent &&
-                    !m.resumes && !m.receives,
+                    m.pending == 1 && !m.saved_bytes && m.sends == sent && m.queued == sent &&
+                    !m.resumes && !m.receives && f.frames == 1 && f.used_bytes &&
+                    f.used_bytes == f.peak_bytes && f.pushes == 1 && !f.pops,
                 "invalid parked result slot or mailbox");
     }
     require(!ebi_rt_v1_resume(&result, ctx) && result == 2 * (in.x + in.y) && first == UINT16_MAX,
@@ -209,7 +214,7 @@ void sample(const Batch& batch, bool worker, const char* name, Policy policy, Ph
         sum += answers[i].value;
     }
     Snapshot final(ctx);
-    const auto& [s, m] = final;
+    const auto& [s, m, f] = final;
     require(s.quota == config.quota && s.mode == config.mode &&
                 s.native_limit == config.native_limit && s.work_budget == config.work_budget &&
                 s.reserve == config.reserve,
@@ -221,6 +226,10 @@ void sample(const Batch& batch, bool worker, const char* name, Policy policy, Ph
                 s.process_allocations == s.process_releases,
             "stack quota or recovery");
     const auto waits = waiting ? count : 0;
+    require(!f.frames && !f.used_bytes && !f.exit_reclaims && f.pushes == waits &&
+                f.pops == waits && f.grows == waiting && f.allocations == waiting &&
+                bool(f.peak_bytes) == waiting,
+            "resident frame recovery or segment reuse");
     const auto calls = count + waits;
     const auto fallback = native       ? EBI_RT_FALLBACK_NONE
                           : preemptive ? EBI_RT_FALLBACK_PREEMPTIVE

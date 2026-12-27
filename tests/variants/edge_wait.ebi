@@ -1,0 +1,17 @@
+-module(edge_wait).
+-export([run/3]).
+
+-spec pick(byte(), ebi:i32()) -> {ok, ebi:i32()} | {error, missing}.
+pick(0, X) -> {ok, X};
+pick(_, _) -> {error, missing}.
+
+-spec wait(byte()) -> byte().
+wait(D) -> receive ready -> 1 div D end.
+
+%% Preserve the complete Result while an untagged child waits. If the
+%% child throws, propagate that exception even when R holds a user error.
+-spec run(byte(), ebi:i32(), byte()) -> {ok, ebi:i32()} | {error, missing}.
+run(F, X, D) ->
+    R = pick(F, X),
+    _ = wait(D),
+    maybe {ok, Y} ?= R, {ok, Y} end.

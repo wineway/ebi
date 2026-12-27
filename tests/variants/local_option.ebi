@@ -1,0 +1,24 @@
+-module(local_option).
+-export([option_ok/3, option_found/3, empty_first_ok/3, empty_first_found/3]).
+
+%% VM02. The discriminator, payload and empty-case value are independent.
+-spec option_ok(ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i32().
+option_ok(Flag, I, J) ->
+    R = case Flag of 0 -> none; _ -> {ok, I} end,
+    case R of {ok, X} -> X; none -> J end.
+
+-spec option_found(ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i32().
+option_found(Flag, I, J) ->
+    R = case Flag of 0 -> missing; _ -> {found, I} end,
+    case R of {found, X} -> X; missing -> J end.
+
+%% Reverse the arms of both the producer and the consumer.
+-spec empty_first_ok(ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i32().
+empty_first_ok(Flag, I, J) ->
+    R = case Flag =/= 0 of true -> {ok, I}; false -> none end,
+    case R of none -> J; {ok, X} -> X end.
+
+-spec empty_first_found(ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i32().
+empty_first_found(Flag, I, J) ->
+    R = case Flag =/= 0 of true -> {found, I}; false -> missing end,
+    case R of missing -> J; {found, X} -> X end.

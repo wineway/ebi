@@ -114,6 +114,23 @@ def selection():
     assert snapshot(default) == expected
     runtime = os.getenv("EBI_TEST_RUNTIME")
     if runtime in ("0", "1"):
+        # No allocation, slice construction or store is visible in this
+        # module. The checked parameter alone requires a handle context.
+        inspect = root / "inspectbyte.ebi"
+        inspect.write_text("-module(inspectbyte).\n-export_ebi([first/1]).\n"
+                           "-spec first(borrow_mut(slice(1,u8()))) -> u8().\n"
+                           "first(S) -> ebi_slice:get(S,0).\n")
+        if runtime == "0":
+            command("build", inspect, "-o", absent,
+                    error="native resources require EBI_ENABLE_RUNTIME=ON")
+            assert not absent.exists()
+        else:
+            views = root / "views"
+            command("build", inspect, "-o", views, "--no-inline", "-O0")
+            abi = json.loads((views / "inspectbyte.abi.json").read_bytes())
+            assert abi["abi"].endswith("+resources-v1")
+            assert "ebi_rt_v1_load_u8" in abi["runtime_imports"]
+            assert abi["entries"][0]["visibility"] == "internal"
         code = (REPO / "spec" / "06-regions.md").read_text().split("-module(points).", 1)[1]
         (root / "points.ebi").write_text("-module(points)." + code.split("```", 1)[0])
         if runtime == "0":

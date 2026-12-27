@@ -1,0 +1,23 @@
+-module(mail).
+-export([main/0]).
+-spec main() -> u32().
+main() -> probe(5).
+
+-spec probe(u32()) -> u32().
+probe(X) ->
+    {ok, Cell} = ebi_heap:alloc(X),
+    V = start(self()),
+    Saved = ebi_heap:take(Cell),
+    5 = Saved,
+    receive ready -> V end.
+
+-spec start(pid()) -> u32().
+start(P) ->
+    _C = spawn(fun() -> worker(P) end),
+    37.
+
+-spec worker(pid()) -> u32().
+worker(P) ->
+    true = erlang:yield(),
+    P ! ready,
+    0.

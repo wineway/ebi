@@ -22,7 +22,8 @@ enum ebi_rt_test_point {
     EBI_RT_TEST_CELL_LOAD,
     EBI_RT_TEST_CELL_STORE,
     EBI_RT_TEST_CELL_TAKE,
-    EBI_RT_TEST_INIT_BITS
+    EBI_RT_TEST_INIT_BITS,
+    EBI_RT_TEST_FRAME_GROW
 };
 
 /* Per-context backing allocation ordinal, independent of the handle table. */

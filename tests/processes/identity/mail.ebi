@@ -1,0 +1,27 @@
+-module(mail).
+-export([main/0]).
+
+%% No child is required for a stable PID. The locally defined self/0
+%% has an observable effect each time it is actually evaluated.
+-spec main() -> u32().
+main() ->
+    P = erlang:self(),
+    true = erlang:yield(),
+    P ! first,
+    self() ! last,
+    receive
+        first ->
+            receive
+                observed ->
+                    receive
+                        last -> 42;
+                        observed -> 93
+                    after 0 -> 94 end;
+                last -> 95
+            after 0 -> 96 end
+    after 0 -> 97 end.
+
+-spec self() -> pid().
+self() ->
+    erlang:self() ! observed,
+    erlang:self().

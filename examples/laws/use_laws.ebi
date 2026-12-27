@@ -1,0 +1,21 @@
+-module(use_laws).
+-export([positive/1, above/2]).
+
+-spec positive(i32()) -> boolean().
+positive(X) ->
+    Result = choice:map(fun is_positive/1, choice:pure(X)),
+    case Result of
+        {ok, Test} -> Test;
+        none -> false
+    end.
+
+-spec is_positive(i32()) -> boolean().
+is_positive(X) -> X > 0.
+
+-spec test(i32()) -> fun((i32()) -> boolean()).
+test(Threshold) -> fun(Value) -> Value > Threshold end.
+
+-spec above(i32(), i32()) -> outcome:result(boolean()).
+above(X, Threshold) ->
+    Check = outcome:pure(test(Threshold)),
+    outcome:ap(Check, outcome:pure(X)).

@@ -1,0 +1,29 @@
+-module(mail).
+-export([main/0]).
+
+%% The child must stay parked with all its resources when the root finishes.
+-spec main() -> u32().
+main() ->
+    P = self(),
+    _Child = spawn(fun() -> keeper(P,5,9) end),
+    receive
+        parked ->
+            true = erlang:yield(),
+            {ok,Done} = heap:zalloc(6),
+            ok = ebi_mem:free(Done),
+            81
+    after 250 -> 0 end.
+
+-spec keeper(pid(),u8(),u8()) -> u32().
+keeper(P,X,Y) ->
+    {ok,H} = heap:zalloc(4),
+    {ok,C} = ebi_heap:alloc(X),
+    Pair = stack:hint({X,Y}),
+    self() ! ignored,
+    P ! parked,
+    receive
+        wake ->
+            {A,B} = Pair,
+            ok = ebi_mem:free(H),
+            A + B + ebi_heap:take(C)
+    end.

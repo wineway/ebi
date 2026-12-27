@@ -1,0 +1,12 @@
+-module(option).
+-behaviour(applicative, [option/1]).
+-export_type([option/1]).
+-type option(A) :: none | {some,A}.
+-export_ebi([pure/1,ap/2]).
+
+-spec pure(A) -> option(A).
+pure(X) -> {some,X}.
+
+-spec ap(option(fun((A) -> B)), option(A)) -> option(B).
+ap({some,F},{some,X}) -> {some,F(X)};
+ap(_,_) -> none.

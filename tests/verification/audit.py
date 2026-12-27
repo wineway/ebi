@@ -67,6 +67,8 @@ def worker(tool, args):
             "admitted": ("Definition ef_plus_5fr__plus_5fzero__1",
                          "Axiom unchecked : False.\nDefinition ef_plus_5fr__plus_5fzero__1"),
             "global-axiom": ("  42.", "  42.\nAxiom stray : False."),
+            "tuple-equality": ("andb (Nat.eqb a b) (ebi_tuple_eqb u v)",
+                               "ebi_tuple_eqb u v"),
         }
         if fault in edits:
             before, after = edits[fault]
@@ -74,6 +76,35 @@ def worker(tool, args):
             code = original.replace(before, after)
             if fault == "admitted":
                 code = code.replace("  eq_refl.", "  False_rect _ unchecked.")
+            source.write_text(code)
+        if fault in {"law-true", "law-omitted"}:
+            marker = "Polymorphic Definition el_bind_5foption__option__1__left_identity"
+            start = original.index(marker)
+            end = original.index("Polymorphic Definition", start + len(marker))
+            altered = marker + " : True := I.\n" if fault == "law-true" else ""
+            source.write_text(original[:start] + altered + original[end:])
+        if fault.startswith("collection-"):
+            prefix = "Polymorphic Definition et_result__all__1__"
+            if fault == "collection-atom":
+                # All four laws are still provable with a different error
+                # carrier. The checked translation must keep the atom codes.
+                start = original.index(prefix + "mapped")
+                altered = original[start:].replace("positive", "nat")
+            else:
+                start = original.index(prefix + "first_error")
+                altered = (prefix + "first_error : True := I.\n"
+                           if fault == "collection-true" else "")
+            source.write_text(original[:start] + altered)
+        if fault == "law-carrier":
+            # All equations still hold for this *different* implementation.
+            # Only the independent replay of the frozen definitions binds
+            # the proof to the actual Option constructor and pattern arms.
+            code = original
+            for old, new in (("fun A => option A.", "fun A => sum positive A."),
+                             ("(Some x).", "(inr x)."), ("| Some y => (f y)", "| inr y => (f y)"),
+                             ("| None => None", "| inl reason => inl reason")):
+                assert code.count(old) == 1, old
+                code = code.replace(old, new)
             source.write_text(code)
         if fault == "weaken-contract":
             # Keep the declaration and the type of ebi_memory_reserve intact.
@@ -111,6 +142,15 @@ def worker(tool, args):
             output += "Closed under the global context\n"
         elif fault == "malformed-value":
             output = output.replace("EBI_MODEL 42", "EBI_MODEL 0x2a")
+        elif fault in {"wrong-witness", "lost-field", "missing-end"}:
+            prefix = "EBI_MODEL_BEGIN\nEBI_ITEM 2\nEBI_ITEM 3\nEBI_ITEM 3\n"
+            assert prefix in output and output.endswith("EBI_MODEL_DONE\n"), output
+            if fault == "wrong-witness":
+                output = output.replace(prefix, prefix.replace("EBI_ITEM 3", "EBI_ITEM 2", 1))
+            elif fault == "lost-field":
+                output = output.replace("EBI_ITEM 5\n", "")
+            else:
+                output = output.removesuffix("EBI_MODEL_DONE\n")
         elif fault == "replaced-vo":
             next(Path.cwd().glob("EbiModel_*.vo")).write_bytes(b"changed")
     print(output, end="")
@@ -146,13 +186,21 @@ def check(root, ebi, iris):
             raise AssertionError((p.returncode, p.stdout[-350:], p.stderr[-1200:]))
         print("PASS constant True hidden under the expected memory predicate")
         return
+    fixtures = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(fixtures))
+    from law_fixtures import instance
+    from monad_fixtures import MONAD
+    (root / "monad.ebi").write_text(MONAD)
+    (root / "bind_option.ebi").write_text(instance("option"))
     cases = {
         "TOOL": ("version-rocq", "version-rocqchk", "bad-timeout", "flood"),
         "TIMEOUT": ("closed-pipe", "held-pipe"),
         "AUDIT": ("missing-vo", "linked-vo", "corrupt-vo", "changed-file", "previous-vo",
                   "weakened", "extra-premise", "same-type", "different-op", "admitted",
-                  "truncated-audit", "added-axiom", "extra-report", "replaced-vo"),
-        "MODEL": ("malformed-value",),
+                  "truncated-audit", "added-axiom", "extra-report", "replaced-vo", "tuple-equality",
+                  "law-true", "law-omitted", "law-carrier",
+                  "collection-true", "collection-omitted", "collection-atom"),
+        "MODEL": ("malformed-value", "wrong-witness", "lost-field", "missing-end"),
         "CHECK": ("empty-context", "truncated-context", "exit-check", "global-axiom"),
     }
     for code, faults in cases.items():
@@ -162,12 +210,21 @@ def check(root, ebi, iris):
                                           else "0" if fault == "bad-timeout" else "240000")
             run = ["verify", source, "--model"] if code == "MODEL" else [
                 "build", source, "-o", batch, "--emit-rocq", batch / "Model.v"]
+            if fault in {"tuple-equality", "wrong-witness", "lost-field", "missing-end"}:
+                pair = Path(__file__).resolve().parents[2] / "examples/sigma.ebi"
+                run = ["verify", pair, "--model"]
+            if fault.startswith("law-"):
+                run = ["check", "bind_option.ebi", "--emit-interface", "-o", batch,
+                       "--emit-rocq", batch / "Model.v"]
+            if fault.startswith("collection-"):
+                run = ["check", fixtures.parent / "examples/tuples/result.ebi",
+                       "--emit-interface", "-o", batch, "--emit-rocq", batch / "Model.v"]
             p = subprocess.run([ebi, *run, "--prover", "rocq", "--dump-core", "--dump-runtime"],
                                cwd=root, env=env, text=True, capture_output=True, timeout=300)
             diagnostic = "E_ROCQ_" + code + ":"
             if (p.returncode != 1 or diagnostic not in p.stderr or "Traceback" in p.stderr
-                    or any(x in p.stdout for x in ("verified goal", "verified total", "rocq kernel",
-                                                   "runtime-core", "42\n"))
+                    or any(x in p.stdout for x in ("verified goal", "verified total", "verified law", "rocq kernel",
+                                                   "runtime-core", "42\n", "{3,[2,3,5]}"))
                     or {f.name: f.read_bytes() for f in batch.iterdir()} != previous):
                 raise AssertionError((fault, diagnostic, p.returncode, p.stdout[-300:], p.stderr[-900:]))
             if fault == "global-axiom" and "stray" not in p.stderr:

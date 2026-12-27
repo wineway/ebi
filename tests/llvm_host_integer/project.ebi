@@ -1,0 +1,25 @@
+-module(project).
+-include("general.hrl").
+-export([choose/0]).
+-total([lookup/2]).
+
+-spec lookup(ebi:vec(N, A), ebi:fin(N)) -> A.
+lookup([Head | _], 0) -> Head;
+lookup([_ | Rest], At) when At > 0 -> lookup(Rest, At - 1).
+
+-spec sample() -> u32().
+sample() ->
+    case ext:pos() of
+        10 -> 100;
+        20 -> 200;
+        30 -> 300;
+        _ -> 999
+    end.
+
+-spec choose() -> u32().
+choose() ->
+    case ext:pos() of
+        I when is_integer(I), I >= 0, I < 3 ->
+            lookup([sample(), sample(), sample()], I);
+        _ -> 500
+    end.

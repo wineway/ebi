@@ -1,0 +1,16 @@
+-module(result).
+-behaviour(applicative, [result/1]).
+-export_type([result/1]).
+-type result(A) :: {ok,A} | {error,atom()}.
+-export_ebi([pure/1,ap/2,all/1]).
+
+-spec pure(A) -> result(A).
+pure(X) -> {ok,X}.
+
+-spec ap(result(fun((A) -> B)), result(A)) -> result(B).
+ap({ok,F},{ok,X}) -> {ok,F(X)};
+ap({error,R},_) -> {error,R};
+ap({ok,_},{error,R}) -> {error,R}.
+
+-spec all(ebi:tuple_map(result,Ts)) -> result(Ts).
+all(Xs) -> ebi:tuple_all(Xs).

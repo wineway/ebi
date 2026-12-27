@@ -1,0 +1,19 @@
+-module(local_binding).
+-export([binding_ok/4, binding_found/4]).
+
+%% VM12. Each arm exports R separately from the integer expression result S.
+-spec binding_ok(ebi:i32(), ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i64().
+binding_ok(Flag, I, J, K) ->
+    S = case Flag of
+        0 -> R = none, J;
+        _ -> R = {ok, I}, K
+    end,
+    case R of {ok, X} -> X + S; none -> S end.
+
+-spec binding_found(ebi:i32(), ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i64().
+binding_found(Flag, I, J, K) ->
+    S = case Flag of
+        0 -> R = missing, J;
+        _ -> R = {found, I}, K
+    end,
+    case R of {found, X} -> X + S; missing -> S end.

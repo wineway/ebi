@@ -1,0 +1,3 @@
+-module(shape_behavior).
+-kind M :: type() -> type().
+-callback pure(A) -> M(A).

@@ -1,6 +1,113 @@
+#include "ebi/contracts.hpp"
 #include "emitter.hpp"
+#include "runtime_visit.hpp"
+
+#include <limits>
 
 namespace ebi::aot {
+namespace {
+// Keep the owner of an undelivered value, including a tagged payload.
+// SSA identities are local to the current segment, also after resumption.
+bool carries(const Value& value, const Owner& held) {
+    if (value.data == held.identity)
+        return true;
+    for (const auto& field : value.fields)
+        if (carries(field, held))
+            return true;
+    return false;
+}
+
+std::optional<Status> builtinError(std::string_view reason) {
+    if (reason == "badarith")
+        return BadArithmetic;
+    if (reason == "badarg")
+        return BadArgument;
+    if (reason == "system_limit")
+        return SystemLimit;
+    return {};
+}
+
+const std::string* caughtReason(const RuntimeClause& arm) {
+    if (!arm.guards.empty() || arm.patterns.size() != 1 || arm.patterns.front()->op != Op::Tuple)
+        return nullptr;
+    const auto& fields = arm.patterns.front()->args;
+    if (fields.size() != 3 || fields[0]->op != Op::Atom || fields[0]->text != "error" ||
+        fields[1]->op != Op::Atom || fields[2]->op != Op::Var || fields[2]->text != "_")
+        return nullptr;
+    return &fields[1]->text;
+}
+
+Status errorCode(const std::map<std::string, Status>& extra, const std::string& reason) {
+    if (auto code = builtinError(reason))
+        return *code;
+    return extra.at(reason);
+}
+} // namespace
+
+bool Emitter::isLiteralError(const RuntimeNode& node) {
+    return node->op == Op::Call && !node->target && node->text == "error" &&
+           (node->module.empty() || node->module == "erlang") && node->type &&
+           node->type->kind == K::Bottom && node->args.size() == 1 &&
+           node->args.front()->op == Op::Atom && !node->stack && !node->gc;
+}
+
+void Emitter::collectErrorAtoms() {
+    // Each output module can contain a different subset of the reachable
+    // functions. Number reasons from the complete checked batch before
+    // selecting bodies, independently of the ordinary Result atom table.
+    auto remember = [&](const std::string& reason) {
+        if (!builtinError(reason))
+            errorAtoms.try_emplace(reason);
+    };
+    for (const auto& module : program.modules)
+        for (const auto& fn : module.functions)
+            visitTerms(fn.clauses, [&](const RuntimeNode& node) {
+                if (isLiteralError(node))
+                    remember(node->args.front()->text);
+                if (node->op == Op::Catch)
+                    for (const auto& arm : node->clauses)
+                        if (auto* reason = caughtReason(arm))
+                            remember(*reason);
+            });
+    if (errorAtoms.size() > std::numeric_limits<int32_t>::max())
+        reject(owner.loc, "too many distinct literal exception reasons");
+    int32_t next{};
+    for (auto& [_, code] : errorAtoms)
+        code = static_cast<Status>(--next);
+}
+
+bool Emitter::literalError(const RuntimeNode& node) {
+    if (!isLiteralError(node))
+        return false;
+    const auto& reason = node->args.front()->text;
+    const auto code = errorCode(errorAtoms, reason);
+    operations.push_back(llvm::json::Object{{"function", current->function->getName().str()},
+                                            {"source", node->loc.str()},
+                                            {"value_id", node->valueId},
+                                            {"operation", "erlang:error"},
+                                            {"reason", reason},
+                                            {"status", static_cast<int32_t>(code)},
+                                            {"tail", node->tail},
+                                            {"type", show(node->type)}});
+    stop(b.getInt32(code));
+    return true;
+}
+
+bool supportsPendingBuffer(const FunctionContract& contract, bool tagged) {
+    // The checked buffer ABI delivers one handle, either directly or as
+    // the sole payload of {ok, B}. No alias or field selection is needed.
+    const Path payload = tagged ? Path{{1, 2, "ok"}} : Path{};
+    for (const auto& [_, plans] : contract.pendingCleanups) {
+        if (plans.size() != 1)
+            return false;
+        const auto& plan = plans.front();
+        if (plan.path != payload || !plan.exceptionOnly || plan.immediate ||
+            !plan.existing.empty() || !plan.forwarded.empty() || !plan.binding.empty())
+            return false;
+    }
+    return true;
+}
+
 void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
     const auto& parts = node->args;
     const auto& loc = node->loc;
@@ -47,22 +154,12 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
         scope.protectedDepth = owners.size();
         llvm::json::Array reasons;
         for (const auto& arm : handlers) {
-            auto unsupported = [&] {
-                reject(arm.loc, "catch requires a literal error:system_limit or error:badarith "
-                                "without guards or trace bindings");
-            };
-            if (!arm.guards.empty() || arm.patterns.size() != 1 || arm.patterns[0]->op != Op::Tuple)
-                unsupported();
-            const auto& fields = arm.patterns[0]->args;
-            if (fields.size() != 3 || fields[0]->op != Op::Atom || fields[0]->text != "error" ||
-                fields[1]->op != Op::Atom || fields[2]->op != Op::Var || fields[2]->text != "_")
-                unsupported();
-            const auto& name = fields[1]->text;
-            if (name != "system_limit" && name != "badarith")
-                unsupported();
-            Status status = name == "system_limit" ? SystemLimit : BadArithmetic;
-            if (scope.handlers.emplace(status, &arm).second)
-                reasons.push_back(name);
+            auto* name = caughtReason(arm);
+            if (!name)
+                reject(arm.loc,
+                       "catch requires a literal error:Atom without guards or trace bindings");
+            if (scope.handlers.emplace(errorCode(errorAtoms, *name), &arm).second)
+                reasons.push_back(*name);
         }
         // Stack slots and immutable byte roots cannot be transferred. Other
         // outer owners could have been consumed before the body failed.
@@ -121,7 +218,7 @@ void Emitter::handleError(AfterScope& scope, V* error) {
     };
     if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(error)) {
         for (auto [code, clause] : scope.handlers)
-            if (known->equalsInt(code)) {
+            if (known->equalsInt(static_cast<uint32_t>(code))) {
                 b.CreateBr(handler(code, *clause));
                 return;
             }
@@ -139,6 +236,35 @@ void Emitter::completeScope(const Value* result, V* error, const Loc& loc) {
     auto scope = std::move(afterScopes.back());
     afterScopes.pop_back();
     auto incoming = owners;
+    if (scope.handlers.empty()) {
+        // The body relinquishes its locals before entering after. On the
+        // way out of after, discard its own locals and cancel a pending
+        // delivery if cleanup failed. An outer owner can have moved in the
+        // meantime, so the original number of owners is not a boundary.
+        const Value* keep = result;
+        if (!scope.cleanup)
+            keep = !error && scope.result ? &*scope.result : nullptr;
+        const auto depth = afterScopes.size();
+        bool keepStack = false;
+        for (size_t i = owners.size(); i && owners[i - 1].afterDepth > depth; --i) {
+            auto& held = owners[i - 1];
+            bool live = keep && carries(*keep, held);
+            // A pending local value can still refer to a stack slot. Keep
+            // the stack below that slot intact until it can be popped.
+            if (held.kind == Value::StackSlot) {
+                keepStack |= live;
+                live = keepStack;
+            }
+            if (live) {
+                // Pending delivery occupies the vacated scope during after.
+                // On success the enclosing scope takes responsibility.
+                held.afterDepth = depth + (scope.cleanup ? 1 : 0);
+                continue;
+            }
+            release(held);
+            owners.erase(owners.begin() + (i - 1));
+        }
+    }
     if (!scope.handlers.empty()) {
         if (error)
             handleError(scope, error);

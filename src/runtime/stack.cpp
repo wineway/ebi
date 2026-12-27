@@ -150,17 +150,27 @@ bool physicalBounds(uintptr_t sp, [[maybe_unused]] uint64_t reserve,
 }
 
 constexpr auto maxSpan = static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max());
+constexpr size_t blockSize = 4096;
 } // namespace
 
-DataStack::DataStack() {
+DataStack::DataStack() : creator(workerId()) {
     state.quota = EBI_RT_STACK_DEFAULT_QUOTA;
     state.reserve = EBI_RT_STACK_MIN_RESERVE;
 }
 
-bool DataStack::otherWorker() const {
-    if (!protectedStack())
+bool DataStack::foreign() const {
+    return workerId() != creator;
+}
+
+bool DataStack::claim() {
+    if (assigned || foreign())
         return false;
-    if (workerId() != worker)
+    assigned = true;
+    return true;
+}
+
+bool DataStack::otherWorker() const {
+    if (assigned && foreign())
         return true;
     if (!state.sync_depth)
         return false;
@@ -170,27 +180,99 @@ bool DataStack::otherWorker() const {
 }
 
 int32_t DataStack::processEnter() {
-    if (protectedStack())
+    if (protectedStack() || foreign())
         return EBI_RT_NOT_OWNER;
-    if (!workerId())
-        return EBI_RT_SYSTEM_LIMIT;
-    worker = workerId();
+    assigned = true;
     running = true;
     return EBI_RT_OK;
 }
 
 int32_t DataStack::processLeave() {
-    if (otherWorker())
+    if (foreign() || otherWorker())
         return EBI_RT_NOT_OWNER;
     if (!running || state.sync_depth)
         return EBI_RT_BADARG;
     running = false;
-    worker = 0;
+    releaseEmptyBlock();
     return EBI_RT_OK;
 }
 
+// On success the new segment is empty. The same generated instructions
+// perform the actual push on both paths. A failed growth has no side effects.
+int32_t DataStack::grow(Size bytes, int32_t fault) {
+    static_assert(sizeof(Unit) == EBI_RT_FRAME_ALIGNMENT);
+    if (!bytes || bytes % sizeof(Unit))
+        return EBI_RT_BADARG;
+    if (bytes > maxSpan - cursor.stats.used_bytes)
+        return EBI_RT_SYSTEM_LIMIT;
+    if (active && (bytes <= static_cast<Size>(cursor.end - cursor.top) ||
+                   (cursor.base == cursor.top && cursor.frame)))
+        return EBI_RT_BADARG;
+    if (fault)
+        return fault;
+    // A larger first frame may replace an unused first segment. Never
+    // keep an empty segment between a child and the last live caller.
+    const size_t index = cursor.frame ? active : 0;
+    if (index == segments.size() || segments[index].size < bytes) {
+        const auto capacity = std::max<size_t>(blockSize, bytes);
+        try {
+            auto storage = std::make_unique_for_overwrite<Unit[]>(capacity / sizeof(Unit));
+            if (index == segments.size())
+                segments.emplace_back();
+            segments[index] = {std::move(storage), capacity, nullptr};
+        } catch (...) {
+            return EBI_RT_SYSTEM_LIMIT;
+        }
+        ++cursor.stats.allocations;
+    }
+    auto& next = segments[index];
+    next.previousTop = index ? cursor.top : nullptr;
+    cursor.top = cursor.base = next.base();
+    cursor.end = cursor.base + next.size;
+    active = index + 1;
+    ++cursor.stats.grows;
+    return EBI_RT_OK;
+}
+
+int32_t DataStack::shrink() {
+    if (active < 2 || cursor.base != cursor.top || !cursor.frame)
+        return EBI_RT_BADARG;
+    cursor.top = segments[--active].previousTop;
+    auto& prior = segments[active - 1];
+    cursor.base = prior.base();
+    cursor.end = cursor.base + prior.size;
+    return EBI_RT_OK;
+}
+
+bool DataStack::currentFrame(const void* frame, Size bytes) const {
+    if (!active || !frame || frame != cursor.frame || !cursor.stats.frames ||
+        bytes < sizeof(ebi_rt_frame_link) || bytes % EBI_RT_FRAME_ALIGNMENT)
+        return false;
+    // Bound the whole extent against the owning allocation before reading
+    // the link. An empty, newly grown segment has no resumable state.
+    const auto& current = segments[active - 1];
+    const auto address = reinterpret_cast<uintptr_t>(frame);
+    const auto offset = address - reinterpret_cast<uintptr_t>(current.base());
+    if (cursor.base != current.base() || cursor.end != current.base() + current.size ||
+        offset % EBI_RT_FRAME_ALIGNMENT || offset > current.size || bytes > current.size - offset ||
+        cursor.top != current.base() + offset + bytes)
+        return false;
+    ebi_rt_frame_link link;
+    std::memcpy(&link, frame, sizeof(link));
+    if (link.cursor != &cursor)
+        return false;
+    if (!offset && active == 1)
+        return !link.previous && cursor.stats.frames == 1;
+    const auto& prior = offset ? current : segments[active - 2];
+    const auto start = reinterpret_cast<uintptr_t>(prior.base());
+    const auto end = offset ? address : reinterpret_cast<uintptr_t>(current.previousTop);
+    const auto previous = reinterpret_cast<uintptr_t>(link.previous);
+    return cursor.stats.frames > 1 && previous >= start && previous < end &&
+           !(previous % EBI_RT_FRAME_ALIGNMENT);
+}
+
 int32_t DataStack::configure(const ebi_rt_stack_config& config) {
-    if (otherWorker())
+    if (foreign() || otherWorker())
         return EBI_RT_NOT_OWNER;
     if (state.sync_depth || config.quota < state.used_bytes ||
         config.mode > EBI_RT_MODE_NONPREEMPTIVE)
@@ -210,6 +292,8 @@ int32_t DataStack::fallback(ebi_rt_stack_fallback why, int32_t status) {
 }
 
 int32_t DataStack::enter(Size nativeBytes, Size work, bool idle, int32_t fault) {
+    if (foreign())
+        return EBI_RT_NOT_OWNER;
     state.last_native_request = nativeBytes;
     state.last_work_request = work;
     state.last_headroom = 0;
@@ -245,7 +329,7 @@ int32_t DataStack::enter(Size nativeBytes, Size work, bool idle, int32_t fault) 
 
     intervals[state.sync_depth++] = {
         state.frames, nativeBytes, work, 0, state.last_headroom - nativeBytes, bottom, end};
-    worker = workerId();
+    assigned = true;
     state.native_reserved += nativeBytes;
     state.work_reserved += work;
     ++state.sync_entries;
@@ -260,8 +344,7 @@ int32_t DataStack::leave() {
         return EBI_RT_BADARG;
     state.native_reserved -= interval().bytes;
     state.work_reserved -= interval().work;
-    if (!--state.sync_depth && !running)
-        worker = 0;
+    --state.sync_depth;
     ++state.sync_leaves;
     return EBI_RT_OK;
 }
@@ -286,7 +369,7 @@ bool DataStack::reserve(Frame& frame, size_t extent, size_t alignment) {
     };
     if (!blocks.empty() && take(blocks.back()))
         return true;
-    const auto capacity = std::max<size_t>(4096, extent + alignment - 1);
+    const auto capacity = std::max<size_t>(blockSize, extent + alignment - 1);
     try {
         Block block{std::make_unique_for_overwrite<std::byte[]>(capacity), capacity, 0};
         if (!take(block))
@@ -300,7 +383,7 @@ bool DataStack::reserve(Frame& frame, size_t extent, size_t alignment) {
 }
 
 int32_t DataStack::push(void** out, Size size, Size alignment, void* nativeSlot, int32_t fault) {
-    if (otherWorker())
+    if (foreign() || otherWorker())
         return EBI_RT_NOT_OWNER;
     if (!out || !std::has_single_bit(alignment) || (nativeSlot && !state.sync_depth))
         return EBI_RT_BADARG;
@@ -338,6 +421,7 @@ int32_t DataStack::push(void** out, Size size, Size alignment, void* nativeSlot,
         return limit();
     if (!nativeSlot && !reserve(frame, extent, alignment))
         return limit();
+    assigned = true;
 
     // From here to publication there are no calls which may fail.
     frames[state.frames++] = frame;
@@ -359,6 +443,13 @@ int32_t DataStack::push(void** out, Size size, Size alignment, void* nativeSlot,
     return EBI_RT_OK;
 }
 
+void DataStack::releaseEmptyBlock() {
+    if (!blocks.empty() && !blocks.back().cursor) {
+        blocks.pop_back();
+        ++state.process_releases;
+    }
+}
+
 void DataStack::removeFrame() {
     const auto& frame = frames[--state.frames];
     const auto charge = state.used_bytes - frame.before;
@@ -370,10 +461,11 @@ void DataStack::removeFrame() {
         state.process_bytes -= charge;
         ++state.process_pops;
         blocks.back().cursor = frame.cursor;
-        if (!frame.cursor) {
-            blocks.pop_back();
-            ++state.process_releases;
-        }
+        // Keep at most one small empty segment during the active turn.
+        // The popped descriptor is already unreachable, and the next
+        // reservation still performs the full logical quota check.
+        if (!frame.cursor && (!running || blocks.size() > 1 || blocks.back().size > blockSize))
+            releaseEmptyBlock();
     }
     state.used_bytes = frame.before;
 }
@@ -407,6 +499,15 @@ void DataStack::exit() {
     state.exit_reclaims += state.frames;
     while (state.frames)
         removeFrame();
+    releaseEmptyBlock();
+    auto stats = cursor.stats;
+    stats.pops += stats.frames;
+    stats.exit_reclaims += stats.frames;
+    stats.frames = stats.used_bytes = 0;
+    cursor = {};
+    cursor.stats = stats;
+    segments.clear();
+    active = 0;
 }
 
 void DataStack::abortResume() {
@@ -423,7 +524,6 @@ void DataStack::abortResume() {
         leave();
     }
     running = false;
-    worker = 0;
     exit();
 }
 } // namespace ebi::runtime

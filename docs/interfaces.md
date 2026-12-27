@@ -35,7 +35,7 @@ Both `check` and `build` accept `--emit-interface` and create `<entry-module>.eb
 
 **The file contains the complete source code for this compilation, including private definitions and all imported headers.** Make sure you can share this material before distributing it. Use a dedicated output directory to avoid mixing these artifacts with files left by earlier builds.
 
-[Rocq verification](../spec/09-proof-erasure.md) rechecks the source in the package. Neither v2 nor v3 currently carries memory proofs. The compiler refuses to publish when `--verify-memory` and `--emit-interface` are used together. The model path must not overwrite a loaded header, source file, or checked interface. It must also leave any `.ebii` retained from a previous batch intact.
+[Rocq verification](../spec/09-proof-erasure.md) rechecks the source in the package. Versions 2 and 3 carry no memory request. Version 4 adds a [mandatory replay request](#memory-replay) when publishing with `--verify-memory` or re-exporting another protected package. The model path must not overwrite a loaded header, source file, or checked interface. It must also leave any `.ebii` retained from a previous batch intact.
 
 The first line of a basic package is `EBI-INTERFACE 2`. The contract version is also 2. Decimal byte counts delimit the entry name, summary, and the filenames and contents under `DEFINITIONS`. The summary records the compiler and contract versions, logical word size, layout ABI, public functions and types, effects, resource permissions, result origins, callback restrictions, generic usage requirements, and proof dependencies. Each checked export and public explicit specialization has an `inferred` line. For example, `inferred "provider:get/0" now=∅ result.call={io} child=∅` means that I/O occurs only when the caller invokes the returned function. Strict comparison accounts for changes in immediate effects, callback dependencies, effects of returned functions, and child process effects. The summary omits diagnostic source locations and IDs assigned during the current analysis.
 
@@ -43,13 +43,47 @@ A batch that requires uninitialized storage, checked buffer inputs, [typed heap 
 
 `initialization-v1` lists each uninitialized allocation in order and identifies its heap or arena. `buffer-input-v1` lists the parameter positions where a checked export can accept a handle to a partially initialized buffer. You can pass a buffer that is still being filled to a checked helper using the new format. The compiler retraces the actual reads and writes. The runtime retains initialization information for the same handle generation. For older packages without this capability, the entire buffer must be readable after all arguments have been evaluated and before any ownership transfer. If the compiler cannot establish this statically, the runtime checks it before the transfer. The caller handles cleanup on failure. Repackaging an older module preserves this restriction.
 
-**Retaining a v3 package in the output directory.** If the build recompiles a module in that package, the compiler compares the actual `.ebi` bytes read by the frontend, the `.hrl` headers that the module includes directly or transitively, and copies supplied by imported packages before publication. Even changes to comments or whitespace cause a mismatch. Each copy must include all the headers it depends on. A missing dependency, ambiguous ownership, or conflicting contents block publication. Files with the same name in unrelated modules are unaffected. Regenerate the dependent interfaces and clients together to update them in a single batch. Rebuild in the same output directory. This check does not cover other directories or modules that are already loaded.
+**Retaining a v3, v4 or v5 package in the output directory.** If the build recompiles a module in that package, the compiler compares the actual `.ebi` bytes read by the frontend, the `.hrl` headers that the module includes directly or transitively, and copies supplied by imported packages before publication. Even changes to comments or whitespace cause a mismatch. Each copy must include all the headers it depends on. A missing dependency, ambiguous ownership, or conflicting contents block publication. Files with the same name in unrelated modules are unaffected. Regenerate the dependent interfaces and clients together to update them in a single batch. Rebuild in the same output directory. This check does not cover other directories or modules that are already loaded.
 
-Used alone, `--require-interface` checks public contracts. The rules for retaining v2 packages also check contract compatibility. Both allow changes confined to the implementation. The additional v3 file check keeps retained source copies consistent with rebuilt implementations in the same publication directory.
+For v2 and v3, `--require-interface` checks public contracts. The rules for retaining v2 packages also check contract compatibility. Both allow changes confined to the implementation. The additional v3 file check keeps retained source copies consistent with rebuilt implementations in the same publication directory.
 
 The loader first looks for `.ebi` files. If it finds none, it looks for `.ebii` files in the source and `-I` directories. Definitions inside a package do not trigger further disk searches. When two libraries share a filename, the loader can merge the files only if they are byte-for-byte identical. Different contents trigger `E_INTERFACE_BINDING` before merging, even if the public signatures match.
 
 The consumer reparses and checks all definitions, compares the summaries, and repeats any required Rocq verification. This supports checked private linking, specialization, and proof replay. Checked linking from binaries alone, source authentication, and proof caching across builds are currently unavailable. Use source from trusted providers.
+
+<a id="memory-replay"></a>
+
+## Replaying a checked memory contract
+
+Use the [full Rocq and Iris toolchain](rocq.md) to publish a checked definition and recheck it against the same source.
+
+```sh
+ebi=build/ri-iris/ebi
+"$ebi" check tests/rocq/local_size.ebi --verify-memory tests/rocq/local_size.memory \
+    --emit-interface -o build/reserve
+"$ebi" verify tests/rocq/local_size.ebi \
+    --require-interface build/reserve/local_size.ebii --dump-core
+```
+
+The second command reconstructs the request even without a manifest argument. Look for `rocq verified memory reserve-v1 local_size:reserve/1`. The compiler also checks the cleanup after erasure. Removing the proof tools makes the second command fail.
+
+For a single request, the first line of the package reads `EBI-INTERFACE 4`. The entry name and base summary keep their existing length framing. The next two lines read `PROOF-SEMANTICS 1` and `MEMORY-CONTRACT 1`. Three length-prefixed fields specify the base version (2 or 3), the canonical selection and the binding. The binding includes the operation's position within the function, theorem, word width and scope. The complete source closure follows under `DEFINITIONS`.
+
+Only ordinary or checked exports in the package can be selected. Importing the package from a library search directory, requiring it against source, or re-exporting it all require a fresh check. The compiler resolves new value numbers for the current batch. The [replay tests](../tests/rocq_memory_interfaces.py) demonstrate this by adding callers before the original definition. Identical requests share one verification. Distinct entries are verified together. The compiler rejects conflicting requirements for the same entry. The package cannot supply proof evidence or grant a native guarantee.
+
+A rebuild that retains a protected package must preserve the source and replay requirements for every overlapping module. A full rebuild can move the source operations and add new requirements. It must recheck all earlier template and function pairs. A failed check or attempted downgrade leaves the previous release intact.
+
+### Multiple memory contracts
+
+```sh
+"$ebi" check tests/rocq/write_at.ebi tests/rocq/read_at.ebi \
+    --verify-memory tests/rocq/write_at.memory --verify-memory tests/rocq/read_at.memory \
+    --emit-interface -o build/checked-ranges
+"$ebi" verify tests/rocq/write_at.ebi tests/rocq/read_at.ebi \
+    --require-interface build/checked-ranges/write_at.ebii --dump-core
+```
+
+With at least two distinct selections the package uses `EBI-INTERFACE 5`. The fields through the base version are unchanged. A framed decimal count and that many framed selection and binding pairs precede `DEFINITIONS`. The compiler sorts by the canonical manifest lines. In this example the kernel checks `ebi_memory_read_at_1` and `ebi_memory_write_at_2`. Reversing the two options yields the same declarations. The [batch regression](../tests/rocq_memory_batch.py) also checks mixed allocation and storage templates, multiple uses of one template and a shared dependency.
 
 ## Upgrading from v1
 
@@ -101,3 +135,18 @@ end
 The guard establishes a fact only about this evaluation. Aliases, checked functions that forward the value directly, and fixed field projections can preserve that evidence. If you replace `index([ok], I)` with `index([ok], ext:pos())`, the second call needs its own check. Trace the value's origin with `--dump-core` and see the [external value tests](../tests/origins.py).
 
 Values placed in tuples, lists, vectors, or maps must still satisfy the declared index bounds individually. For example, the list in `{ok,[N]}` has length one, but its element fails to satisfy `ebi:fin(N)`. In `#{key => I, K => J}`, if `K` might equal `key`, both values must meet the requirements for that field. Checking only `I` cannot guarantee which value a later read will return. See the [field projection tests](../tests/fin_projections.py) for more examples.
+
+<a id="host-integer"></a>
+
+### Supplying an integer from a native host
+
+With the [proof tools](rocq.md) available, build either original index guard with a synchronous external source.
+
+```sh
+build/ri-iris/ebi build tests/repair/cases/precise.ebi \
+    --host-integer ext:pos/0 --emit-llvm -o build/guard
+```
+
+The host defines `extern "C" uint32_t ebi_host_integer_v1_3_ext_pos_0(__int128 *out)`. Write a signed integer to the live slot on success and return zero. Any other return code causes `abi_mismatch` and leaves the caller's result unwritten. The adapter must return synchronously and cannot retain the slot or unwind through the call. The [native driver](../tests/llvm_host_integer/driver.cpp) exercises both success and failure.
+
+The object exposes `ebi_7_precise_main_0` with a 32-bit atom result. Look up the IDs for `ok` and `bad_index` in the object's `atoms` table. Even though the handwritten header says `0`, only an actual zero selects `ok`. See `host_calls` for the selected symbol and each source site. The compiler checks the external reference and reproduces the generated object and reports before publication. There is no general dynamic foreign-call ABI. This adapter is available for one zero-argument target in a context-free build.

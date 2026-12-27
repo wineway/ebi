@@ -1,0 +1,20 @@
+-module(family).
+-export([main/0]).
+
+-spec main() -> u32().
+main() ->
+    Parent = self(),
+    Child = spawn(fun() -> worker(Parent) end),
+    Child ! start,
+    receive
+        ready -> 42
+    end.
+
+-spec worker(pid()) -> u32().
+worker(Parent) ->
+    receive
+        start ->
+            erlang:yield(),
+            Parent ! ready,
+            0
+    end.

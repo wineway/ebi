@@ -1,0 +1,39 @@
+-module(sequences_errors).
+-export([ordered/1, empty/1, caught/1, same/1]).
+
+-spec fail_map(u8()) -> u8().
+fail_map(X) ->
+    case X =:= 2 of
+        true -> error(map_second);
+        false -> X
+    end.
+
+-spec fail_filter(u8()) -> boolean().
+fail_filter(_) -> error(filter_first).
+
+-spec ordered(array(2,u8())) -> u32().
+ordered(Data) ->
+    Mapped = ebi_array:map(fun fail_map/1, Data),
+    Kept = ebi_array:filter(fun fail_filter/1, Mapped),
+    ebi_vector:sum(Kept).
+
+-spec empty(array(0,u8())) -> u32().
+empty(Data) ->
+    ebi_vector:sum(ebi_array:filter(fun fail_filter/1, ebi_array:map(fun fail_map/1, Data))).
+
+-spec caught(array(2,u8())) -> u32().
+caught(Data) ->
+    try ordered(Data)
+    catch
+        error:filter_first -> 1;
+        error:map_second -> 2
+    end.
+
+%% The same spelling can denote an exception and a returned error tag.
+-spec same(u8()) -> {ok,u8()} | {error,bounds}.
+same(X) ->
+    case X of
+        0 -> erlang:error(bounds);
+        1 -> {error,bounds};
+        _ -> {ok,X}
+    end.

@@ -1,0 +1,39 @@
+-module(mail).
+-export([main/0]).
+
+%% Select ready past two older messages, then consume the rest in arrival order.
+-spec main() -> u32().
+main() -> start(42).
+
+-spec start(u32()) -> u32().
+start(N) ->
+    P = self(),
+    C = spawn(fun() -> worker(P,N) end),
+    self() ! old,
+    request = C ! request,
+    receive
+        ready ->
+            late = C ! late,
+            receive
+                last -> 91;
+                first -> 92;
+                old ->
+                    receive
+                        last -> 93;
+                        first ->
+                            receive last -> 73 after 0 -> 94 end
+                    after 0 -> 95 end
+            after 0 -> 96 end
+    after 250 -> 97 end.
+
+-spec worker(pid(),u32()) -> u32().
+worker(P,N) ->
+    receive
+        request ->
+            true = erlang:yield(),
+            case N of
+                42 -> P ! first, P ! ready, P ! last;
+                _ -> P ! wrong
+            end,
+            0
+    end.

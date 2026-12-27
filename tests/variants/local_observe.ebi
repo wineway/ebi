@@ -1,0 +1,54 @@
+-module(local_observe).
+-export([element_ok/1, element_found/1, tag_ok/1, tag_found/1, size_ok/1, size_found/1,
+         integer_ok/1, integer_found/1, strict_ok/1, strict_found/1, loose_ok/1,
+         loose_found/1, compare_ok/2, compare_found/2, other_tag_ok/1, other_tag_found/1]).
+
+%% VM10. Projection, type tests and equality observe the logical tuple.
+-spec element_ok(ebi:i32()) -> ebi:i32().
+element_ok(I) -> element(2, {ok, I}).
+
+-spec element_found(ebi:i32()) -> ebi:i32().
+element_found(I) -> element(2, {found, I}).
+
+-spec tag_ok(ebi:i32()) -> boolean().
+tag_ok(I) -> element(1, {ok, I}) =:= ok.
+
+-spec tag_found(ebi:i32()) -> boolean().
+tag_found(I) -> element(1, {found, I}) =:= found.
+
+-spec size_ok(ebi:i32()) -> ebi:i32().
+size_ok(I) -> tuple_size({ok, I}).
+
+-spec size_found(ebi:i32()) -> ebi:i32().
+size_found(I) -> tuple_size({found, I}).
+
+-spec integer_ok(ebi:i32()) -> boolean().
+integer_ok(I) -> is_integer({ok, I}).
+
+-spec integer_found(ebi:i32()) -> boolean().
+integer_found(I) -> is_integer({found, I}).
+
+-spec strict_ok(ebi:i32()) -> boolean().
+strict_ok(I) -> {ok, I} =:= I.
+
+-spec strict_found(ebi:i32()) -> boolean().
+strict_found(I) -> {found, I} =:= I.
+
+-spec loose_ok(ebi:i32()) -> boolean().
+loose_ok(I) -> {ok, I} == I.
+
+-spec loose_found(ebi:i32()) -> boolean().
+loose_found(I) -> {found, I} == I.
+
+-spec compare_ok(ebi:i32(), ebi:i32()) -> boolean().
+compare_ok(I, J) -> {ok, I} =:= {ok, J}.
+
+-spec compare_found(ebi:i32(), ebi:i32()) -> boolean().
+compare_found(I, J) -> {found, I} =:= {found, J}.
+
+%% Identical payloads and arities still leave the tags observable.
+-spec other_tag_ok(ebi:i32()) -> boolean().
+other_tag_ok(I) -> {ok, I} =:= {found, I}.
+
+-spec other_tag_found(ebi:i32()) -> boolean().
+other_tag_found(I) -> {found, I} =:= {ok, I}.

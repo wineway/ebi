@@ -1,0 +1,9 @@
+-module(result).
+-export_type([result/1]).
+-export_ebi([all/1]).
+-lawful(tuple_all, [all/1]).
+
+-type result(A) :: {ok, A} | {error, atom()}.
+
+-spec all(ebi:tuple_map(result, Ts)) -> result(Ts).
+all(Items) -> ebi:tuple_all(Items).

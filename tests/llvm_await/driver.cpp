@@ -1,3 +1,4 @@
+#include "../llvm_frames.hpp"
 #include "ebi_mailbox.h"
 
 #include <cstdio>
@@ -36,8 +37,7 @@ void check(bool valid, std::source_location where = std::source_location::curren
 struct Trial {
     const char* name;
     Context* ctx{};
-    uint64_t savedPeak{};
-    std::thread::id last{std::this_thread::get_id()};
+    uint64_t savedPeak{}, parkedPeak{};
 
     Trial(const char* label, uint64_t mode, uint64_t quota) : name(label) {
         check(ebi_rt_v1_context_create(&ctx, EBI_RT_ABI_V1, 0, 1024) == EBI_RT_OK);
@@ -51,7 +51,7 @@ struct Trial {
         ebi_rt_mailbox_stats m{};
         check(ebi_rt_v1_mailbox_stats(&m, ctx) == EBI_RT_OK);
         check(m.sends == m.receives + m.queued + m.exit_discards);
-        check(m.suspensions == m.resumes + m.pending + m.cancellations);
+        check(!m.saved_bytes && m.suspensions == m.resumes + m.pending + m.cancellations);
         return m;
     }
 
@@ -65,36 +65,40 @@ struct Trial {
         return s;
     }
 
-    void parked(uint64_t stage = 1) {
+    void parked(uint64_t stage = 1, uint64_t depth = 2) {
         auto m = mail();
-        check(m.pending && m.saved_bytes && m.suspensions == stage && m.resumes == stage - 1);
+        check(m.pending && !m.saved_bytes && m.suspensions == stage && m.resumes == stage - 1);
+        auto f = parkedFrames(ctx, depth);
+        if (f.used_bytes > parkedPeak)
+            parkedPeak = f.used_bytes;
         if (m.saved_bytes > savedPeak)
             savedPeak = m.saved_bytes;
     }
 
     void send(const char* atom) const { check(ebi_rt_v1_send_atom(ctx, atom) == EBI_RT_OK); }
 
-    // Alternate the caller and a worker at each suspension. Each segment
-    // must use the new result address even if it immediately parks again.
-    Status resume(const char* atom, void* out) {
-        send(atom);
-        Status result{-1};
-        auto run = [&] {
-            auto worker = std::this_thread::get_id();
-            check(worker != last);
-            last = worker;
-            result = ebi_rt_v1_resume(out, ctx);
-        };
-        if (last == std::this_thread::get_id())
-            std::thread(run).join();
-        else
-            run();
-        return result;
+    // A sender cannot run the waiting call chain. Each segment must use
+    // the new result address even if it immediately parks again.
+    template <class T>
+    Status resume(const char* atom, T* out) {
+        const auto before = mail();
+        const auto frames = frameStats(ctx);
+        const auto marker = *out;
+        std::thread([&] {
+            send(atom);
+            check(ebi_rt_v1_resume(out, ctx) == EBI_RESUME_NOT_OWNER);
+        }).join();
+        const auto queued = mail();
+        check(sameFrameStats(frames, frameStats(ctx)));
+        check(*out == marker && queued.resumes == before.resumes &&
+              queued.pending == before.pending && queued.queued == before.queued + 1);
+        return ebi_rt_v1_resume(out, ctx);
     }
 
     ~Trial() {
         auto m = mail();
         check(!m.pending && !m.saved_bytes && !m.timeouts);
+        const auto f = releasedFrames(ctx, m.cancellations ? 2 : 0);
         ebi_rt_stack_stats s{};
         check(ebi_rt_v1_stack_stats(&s, ctx) == EBI_RT_OK);
         check(!s.frames && !s.used_bytes && s.process_pushes == s.process_pops);
@@ -102,7 +106,9 @@ struct Trial {
         std::cout << name << ' ' << s.mode << ' ' << s.quota << ' ' << s.peak_bytes << ' '
                   << s.process_pushes << ' ' << s.process_pops << ' ' << s.limit_failures << ' '
                   << s.exit_reclaims << ' ' << m.receives << ' ' << m.suspensions << ' '
-                  << m.resumes << ' ' << m.cancellations << ' ' << savedPeak << '\n';
+                  << m.resumes << ' ' << m.cancellations << ' ' << savedPeak << ' ' << parkedPeak
+                  << ' ' << f.peak_bytes << ' ' << f.pushes << ' ' << f.pops << ' '
+                  << f.exit_reclaims << '\n';
         ebi_rt_v1_context_destroy(ctx);
     }
 };
@@ -116,7 +122,9 @@ void callerSlot(uint64_t mode) {
         // Outer and the caller's result slot survive. The helper's third
         // temporary must be gone before the tail callee even sees a message.
         t.stack(2, 3, 6);
+        auto frames = frameStats(t.ctx);
         check(ebi_rt_v1_resume(&next, t.ctx) == waiting && next == word);
+        check(sameFrameStats(frames, frameStats(t.ctx)));
         t.stack(2, 3, 6);
         check(t.resume("ready", &next) == ok && next == 0xa13636a1 && first == word);
         t.stack(0, 3, 6);
@@ -156,7 +164,12 @@ void unwind(uint64_t mode) {
     t.parked();
     t.stack(2, 3, 6);
     t.send("ready");
-    std::thread([&] { check(ebi_rt_v1_context_exit(t.ctx) == EBI_RT_OK); }).join();
+    auto frames = frameStats(t.ctx);
+    std::thread([&] { check(ebi_rt_v1_context_exit(t.ctx) == EBI_RT_NOT_OWNER); }).join();
+    check(sameFrameStats(frames, frameStats(t.ctx)));
+    t.parked();
+    t.stack(2, 3, 6);
+    check(ebi_rt_v1_context_exit(t.ctx) == EBI_RT_OK);
     check(ebi_rt_v1_resume(&next, t.ctx) == EBI_RESUME_CLOSED && next == word && first == word);
     check(t.stack(0, 3, 6).exit_reclaims == 2);
     check(t.mail().cancellations == 1 && t.mail().exit_discards == 1 && !t.mail().resumes);
@@ -167,9 +180,11 @@ void scalars(uint64_t mode) {
         Trial t("nested", mode, 0);
         uint16_t first = half, middle = half, last = half;
         check(ebi_8_awaiting_scalar_2(&first, t.ctx, 81, 9) == waiting);
-        t.parked();
+        t.parked(1, 3);
+        auto frames = frameStats(t.ctx);
         check(t.resume("step", &middle) == waiting && middle == half);
-        t.parked(2);
+        t.parked(2, 3);
+        check(sameFrameStats(frames, frameStats(t.ctx)));
         check(t.resume("finish", &last) == ok && last == 18 * 128 + 81);
         check(first == half && middle == half && t.mail().receives == 2);
     }
@@ -180,8 +195,11 @@ void scalars(uint64_t mode) {
         t.parked();
         check(t.resume("take", &second) == waiting && second == half);
         t.parked(2);
+        auto frames = frameStats(t.ctx);
+        check(frames.pushes == 3 && frames.pops == 1);
         check(t.resume("step", &third) == waiting && third == half);
         t.parked(3);
+        check(sameFrameStats(frames, frameStats(t.ctx)));
         check(t.resume("finish", &last) == ok && last == 0x040b);
         check(first == half && second == half && third == half);
         check(t.mail().resumes == 3 && t.mail().receives == 3);
@@ -190,7 +208,7 @@ void scalars(uint64_t mode) {
         Trial t("throw", mode, 0);
         uint16_t first = half, next = half;
         check(ebi_8_awaiting_scalar_2(&first, t.ctx, 37, 0) == waiting);
-        t.parked();
+        t.parked(1, 3);
         check(t.resume("divide", &next) == badarith && first == half && next == half);
         check(ebi_rt_v1_resume(&next, t.ctx) == EBI_RESUME_BADARG && next == half);
     }
@@ -198,7 +216,7 @@ void scalars(uint64_t mode) {
         Trial t(x ? "public" : "private", mode, 0);
         uint8_t first = 0xa5, next = 0xa5;
         check(ebi_8_awaiting_route_2(&first, t.ctx, x, 44) == waiting && first == 0xa5);
-        t.parked();
+        t.parked(1, 1);
         check(t.resume("take", &next) == ok && next == (x ? x : 44) && first == 0xa5);
     }
 }
@@ -208,7 +226,7 @@ void protectedCall(uint64_t mode) {
         Trial t(y ? "normal" : "catch", mode, 4);
         uint16_t first = half, next = half;
         check(ebi_8_awaiting_guarded_2(&first, t.ctx, 48, y) == waiting && first == half);
-        t.parked();
+        t.parked(1, 3);
         t.stack(2, 2, 4);
         check(t.resume("divide", &next) == ok && first == half && next == (y ? 68 : 0x3000));
         check(!t.stack(0, y ? 2 : 3, 4).limit_failures);

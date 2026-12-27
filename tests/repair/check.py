@@ -30,9 +30,9 @@ def evidence(core, model):
         if name not in names or (name.startswith("ebi_goal_") and
                                  (name != f"ebi_goal_{number}" or names[name] != loc)):
             raise AssertionError((number, loc, name))
-    for symbol in re.findall(r"^  rocq verified total .* by (\w+)$", core, re.M):
+    for symbol in re.findall(r"^  rocq verified (?:total|family) .* by (\w+)$", core, re.M):
         if symbol not in names:
-            raise AssertionError(f"unchecked total definition {symbol}")
+            raise AssertionError(f"unchecked definition {symbol}")
     return dict(verified)
 
 

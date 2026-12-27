@@ -1,0 +1,73 @@
+-module(bind_values).
+-export([plain/2, via_case/2, via_maybe/2, via_hkt/2, via_pure/2, plain_chain/2, chain/2]).
+
+-spec bind(M(A), fun((A) -> M(B))) -> M(B) when M :: monad().
+bind(R, F) -> M:bind(R, F).
+
+-spec nonzero(i32()) -> bind_option:option(boolean()).
+nonzero(I) -> {ok, I =/= 0}.
+
+-spec plain(i32(), i32()) -> i32().
+plain(0, _) -> -1;
+plain(_, 0) -> 0;
+plain(_, _) -> 1.
+
+-spec via_case(i32(), i32()) -> i32().
+via_case(Flag, I) ->
+    R = case Flag of 0 -> none; _ -> bind_option:pure(I) end,
+    Next = case R of {ok, X} -> nonzero(X); none -> none end,
+    case Next of none -> -1; {ok, false} -> 0; {ok, true} -> 1 end.
+
+-spec via_maybe(i32(), i32()) -> i32().
+via_maybe(Flag, I) ->
+    R = case Flag of 0 -> none; _ -> bind_option:pure(I) end,
+    Next = maybe {ok, X} ?= R, nonzero(X) end,
+    case Next of none -> -1; {ok, false} -> 0; {ok, true} -> 1 end.
+
+-spec via_hkt(i32(), i32()) -> i32().
+via_hkt(Flag, I) ->
+    R = case Flag of 0 -> none; _ -> bind_option:pure(I) end,
+    Next = bind(R, fun nonzero/1),
+    case Next of none -> -1; {ok, false} -> 0; {ok, true} -> 1 end.
+
+%% With inlining disabled these two instantiations need distinct private symbols.
+-spec via_pure(i32(), i32()) -> i32().
+via_pure(Flag, I) ->
+    {ok, X} = bind_option:pure(I),
+    {ok, B} = bind_option:pure(X =/= 0),
+    case Flag of
+        0 -> -1;
+        _ -> case B of false -> 0; true -> 1 end
+    end.
+
+-spec plain_chain(i32(), i32()) -> i32().
+plain_chain(0, _) -> -1;
+plain_chain(_, 11) -> -1;
+plain_chain(_, 22) -> -1;
+plain_chain(_, 33) -> -1;
+plain_chain(_, 0) -> 0;
+plain_chain(_, _) -> 1.
+
+-spec first(i32()) -> bind_option:option(i32()).
+first(11) -> none;
+first(I) -> {ok, I}.
+
+-spec second(i32()) -> bind_option:option(i32()).
+second(22) -> none;
+second(I) -> {ok, I}.
+
+-spec third(i32()) -> bind_option:option(boolean()).
+third(33) -> none;
+third(I) -> {ok, I =/= 0}.
+
+-spec chain(i32(), i32()) -> i32().
+chain(Flag, I) ->
+    R = case Flag of 0 -> none; _ -> bind_option:pure(I) end,
+    A = bind(R, fun first/1),
+    B = bind(A, fun second/1),
+    C = bind(B, fun third/1),
+    case C of none -> -1; {ok, false} -> 0; {ok, true} -> 1 end.
+
+%% This private generic still goes through source checking.
+-spec unused(fun((A) -> B), A) -> B.
+unused(F, X) -> F(X).

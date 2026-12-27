@@ -1,5 +1,6 @@
 // Exercise the AOT object through its published ABI, including fresh
-// result destinations after worker handoff.
+// result destinations after delivery from another thread.
+#include "../llvm_frames.hpp"
 #include "ebi_mailbox.h"
 
 #include <array>
@@ -32,8 +33,8 @@ Status ebi_9_protected_chain_2(Byte*, Context*, Byte, Byte);
 #ifdef EBI_AFTER_AUDIT
 // A second link observes every attempted cleanup, including idempotent
 // drops which would otherwise be invisible in the runtime's release count.
-// All calls still run against the actual library. The entry and workers
-// execute in order, with a join before the host reads any counters.
+// All calls still run against the actual library. Each sender joins
+// before the owner resumes the process or reads the counters.
 static struct {
     uint64_t frees, drops, pops;
     bool capture;
@@ -97,7 +98,7 @@ struct Trial {
     ebi_rt_mailbox_stats mail() const {
         ebi_rt_mailbox_stats m{};
         check(ebi_rt_v1_mailbox_stats(&m, ctx) == EBI_RT_OK);
-        check(m.suspensions == m.resumes + m.pending + m.cancellations);
+        check(!m.saved_bytes && m.suspensions == m.resumes + m.pending + m.cancellations);
         return m;
     }
 
@@ -118,22 +119,29 @@ struct Trial {
 
     void send(const char* atom) const { check(ebi_rt_v1_send_atom(ctx, atom) == EBI_RT_OK); }
 
-    Status migrate(void* out) const {
-        auto caller = std::this_thread::get_id();
-        Status code = -1;
-        std::thread worker([&] {
-            check(caller != std::this_thread::get_id());
-            code = ebi_rt_v1_resume(out, ctx);
+    template <typename T>
+    Status deliver(const char* atom, T* out) const {
+        const auto before = mail();
+        const auto resident = parkedFrames(ctx, 1);
+        const T untouched = *out;
+        std::thread sender([&] {
+            send(atom);
+            check(ebi_rt_v1_resume(out, ctx) == EBI_RESUME_NOT_OWNER);
         });
-        worker.join();
-        return code;
+        sender.join();
+        const auto queued = mail();
+        check(sameFrameStats(resident, frameStats(ctx)));
+        check(*out == untouched && queued.pending && queued.queued == before.queued + 1 &&
+              queued.saved_bytes == before.saved_bytes && queued.resumes == before.resumes);
+        return ebi_rt_v1_resume(out, ctx);
     }
 
     void parked(uint64_t frames, uint64_t bytes, uint64_t allocated = 1, uint64_t freed = 0) const {
         const auto m = mail();
         const auto s = stack();
         const auto r = heap();
-        check(m.pending == 1 && m.saved_bytes > 0 && m.resumes + 1 == m.suspensions);
+        check(m.pending == 1 && !m.saved_bytes && m.resumes + 1 == m.suspensions);
+        check(parkedFrames(ctx, 1).pushes == 1);
         check(s.frames == frames && s.process_bytes == 2 * frames && !s.native_pushes);
         check(r.allocations == allocated && r.explicit_frees == freed && !r.implicit_drops);
         check(r.charged_bytes == bytes && r.active_bytes == bytes && r.releases == freed);
@@ -144,6 +152,7 @@ struct Trial {
         const auto m = mail();
         const auto s = stack();
         const auto r = heap();
+        const auto f = releasedFrames(ctx, m.cancellations);
         check(!m.pending && !m.saved_bytes && !m.queued && m.sends == m.receives);
         check(!s.frames && !s.used_bytes && s.process_allocations == s.process_releases);
         check(!r.live_handles && !r.active_bytes && !r.active_blocks && !r.charged_bytes);
@@ -157,7 +166,8 @@ struct Trial {
                   << m.resumes << ' ' << m.cancellations << ' ' << s.peak_bytes << ' '
                   << s.process_pushes << ' ' << s.native_pushes << ' ' << s.limit_failures << ' '
                   << s.exit_reclaims << ' ' << r.allocations << ' ' << r.explicit_frees << ' '
-                  << r.implicit_drops << ' ' << r.exit_reclaims << '\n';
+                  << r.implicit_drops << ' ' << r.exit_reclaims << ' ' << f.peak_bytes << ' '
+                  << f.pushes << ' ' << f.pops << ' ' << f.exit_reclaims << '\n';
         ebi_rt_v1_context_destroy(ctx);
     }
 };
@@ -245,8 +255,7 @@ void oneWait(uint64_t mode, const char* name, WordEntry entry, Byte y, const cha
         t.parked(frames, 8);
         check(ebi_rt_v1_resume(&destination, t.ctx) == waiting && destination == initial);
         t.parked(frames, 8);
-        t.send(atom);
-        check(t.migrate(&destination) == expected && original == initial);
+        check(t.deliver(atom, &destination) == expected && original == initial);
         check(t.mail().suspensions == 1 && t.mail().resumes == 1);
     }
     check(destination == value && t.mail().receives == 1 && t.heap().explicit_frees == 1);
@@ -260,8 +269,7 @@ void pending(uint64_t mode, const char* name, Byte denominator, const char* mess
     Byte original = marker, destination = marker;
     check(ebi_9_protected_pending_2(&original, t.ctx, 84, denominator) == waiting);
     t.parked(0, 8);
-    t.send(message);
-    check(t.migrate(&destination) == expected);
+    check(t.deliver(message, &destination) == expected);
     check(original == marker && destination == value);
     check(t.heap().explicit_frees == 1 && t.mail().receives == 1 && t.mail().resumes == 1);
 }
@@ -272,8 +280,10 @@ void twoWaits(uint64_t mode, const char* name, bool nested, Byte y, bool cancel 
     auto entry = nested ? ebi_9_protected_chain_2 : ebi_9_protected_stages_2;
     check(entry(&original, t.ctx, 84, y) == waiting);
     t.parked(!nested, 8, nested ? 2 : 1);
-    t.send(nested ? "inner" : "body");
-    check(t.migrate(&middle) == waiting && original == marker && middle == marker);
+    const auto frame = frameStats(t.ctx);
+    check(t.deliver(nested ? "inner" : "body", &middle) == waiting);
+    check(sameFrameStats(frame, frameStats(t.ctx)));
+    check(original == marker && middle == marker);
     // The outer after cannot run until the inner after has finished.
     if (nested)
         t.parked(0, 3, 2, 1);
@@ -286,8 +296,7 @@ void twoWaits(uint64_t mode, const char* name, bool nested, Byte y, bool cancel 
         check(t.mail().cancellations == 1 && t.heap().exit_reclaims == 1);
         check(t.stack().exit_reclaims == static_cast<unsigned>(!nested));
     } else {
-        t.send(nested ? "outer" : "cleanup");
-        check(ebi_rt_v1_resume(&destination, t.ctx) == (y ? ok : badarith));
+        check(t.deliver(nested ? "outer" : "cleanup", &destination) == (y ? ok : badarith));
         check(destination == (y ? 84 / y : marker));
         check(t.heap().explicit_frees == (nested ? 2u : 1u) && t.mail().resumes == 2);
     }

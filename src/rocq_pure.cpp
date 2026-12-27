@@ -1,5 +1,11 @@
 #include "ebi/rocq.hpp"
 
+#include "ebi/callbacks.hpp"
+#include "rocq_families.hpp"
+#include "rocq_payload.hpp"
+#include "rocq_tuples.hpp"
+#include "rocq_vectors.hpp"
+
 #include <algorithm>
 
 namespace ebi::rocq {
@@ -25,6 +31,21 @@ std::string encode(std::string_view name) {
 std::string functionName(const Function& f) {
     return "ef_" + encode(f.module) + "__" + encode(f.key.first) + "__" +
            std::to_string(f.key.second);
+}
+
+std::string familyName(const Alias& family) {
+    return "ei_" + encode(family.module) + "__" + encode(family.key.first) + "__" +
+           std::to_string(family.key.second);
+}
+
+// Start with a one bit to distinguish even empty and zero-prefixed
+// spellings. Atoms in both indexed families and finite domains use this
+// representation in Gallina, independent of their native module IDs.
+std::string atomCode(std::string_view text) {
+    mpz_class code = 1;
+    for (unsigned char byte : text)
+        code = (code << 8) + byte;
+    return code.get_str() + "%positive";
 }
 
 namespace {
@@ -97,6 +118,12 @@ bool nat(const Ty& t) {
 bool naturalTerm(const Ty& t) {
     return nat(t) || (t && t->kind == K::Union && !t->args.empty() &&
                       std::ranges::all_of(t->args, naturalTerm));
+}
+// A plain arrow cannot express a restricted domain or a dependent result.
+// Keep such functions outside this model until they carry their own proofs.
+bool naturalCallback(const Ty& t) {
+    return t && t->kind == K::Fun && (t->args.size() == 1 || t->args.size() == 2) &&
+           std::ranges::all_of(t->args, [](const Ty& part) { return equal(part, natural()); });
 }
 bool signedInteger(const Ty& t) {
     return t && simpleInt(t) && !nat(t);
@@ -185,8 +212,14 @@ class Emitter {
     std::string checkIndex(const Node& e, const std::string& formula,
                            const std::string& diagnostic = "E_INDEX_EVIDENCE") {
         auto [it, added] = checkedIndices.try_emplace({e->valueId, formula});
-        if (added)
-            it->second = local("ltac:(ebi_auto)", e->loc, diagnostic, formula);
+        if (added) {
+            // A closed atom application can hide the divisor or a subtraction
+            // operand behind a dependent match. Reduce it only in the proof.
+            auto tactic = e->op == Op::BinaryOp && payloadExpression(e)
+                              ? "ltac:(try ebi_auto; cbn; lia)"
+                              : "ltac:(ebi_auto)";
+            it->second = local(tactic, e->loc, diagnostic, formula);
+        }
         return it->second;
     }
 
@@ -349,6 +382,8 @@ class Emitter {
             return "nat";
         if (simpleInt(t))
             return "Z";
+        if (ctx.function && naturalCallback(t))
+            return t->args.size() == 1 ? "(unit -> nat)" : "(nat -> nat)";
         if (t->kind == K::Vector) {
             // Diagnose an unsupported element type before inspecting its extent,
             // regardless of the host compiler's operand evaluation order.
@@ -426,6 +461,8 @@ class Emitter {
     }
 
     std::string application(const Function& f, std::vector<std::string> args, const Expr* call) {
+        if (vectorDefinition(f))
+            return vectorApplication(f, args);
         Context actual{call ? call->loc : f.loc};
         auto checks = constraints(f, args, actual);
         orderBinders(f, args);
@@ -484,7 +521,7 @@ class Emitter {
     std::string expression(const Node& e, const Context& ctx, const Ty& expected = {},
                            bool overZ = false) {
         auto term = operand(e, ctx);
-        if (naturalTerm(e->type) && e->valueId)
+        if ((naturalTerm(e->type) || naturalCallback(e->type)) && e->valueId)
             operands.emplace("value#" + std::to_string(e->valueId), term);
         auto [first, last] = linked[ctx.function].equal_range(e->valueId);
         for (auto it = first; it != last; ++it) {
@@ -590,10 +627,47 @@ class Emitter {
         return name;
     }
 
+    std::string callback(const Node& e, const Context& ctx) {
+        if (e->op == Op::Ref) {
+            const auto* f = e->target;
+            if (!f || f->external || f->mode != Mode::Total || !doc.definitions.contains(f) ||
+                !naturalCallback(e->type) || e->origin ||
+                !equal(e->type, function(f->sig->inputs, f->sig->output)))
+                unsupported(e->loc, "callback requires a verified named total function");
+            auto name = functionName(*f);
+            return f->sig->inputs.empty() ? paren("fun (_ : unit) => " + name) : name;
+        }
+        const auto& source = e->args.front();
+        const auto& contract = ctx.function->callbacks;
+        auto verified = [&](const auto& site) {
+            return site.call == e->loc && site.effect == CallbackEffect::Total;
+        };
+        // A formal parameter needs a checked requirement at this call. For
+        // a bound reference the supplying function records concrete evidence.
+        if (!contract || !contract->pure || e->origin || source->origin ||
+            !naturalCallback(source->type) || source->type->args.size() != e->args.size() ||
+            (!std::ranges::any_of(contract->requirements, verified) &&
+             !std::ranges::any_of(contract->evidence, verified)))
+            unsupported(e->loc, "callback application requires checked total evidence");
+        auto target = expression(source, ctx);
+        auto argument = e->args.size() == 1 ? "tt" : expression(e->args[1], ctx);
+        // Keep each evaluation in its own definition, including repeated
+        // applications. Dependent goals refer to this term by Core value ID.
+        return local(paren(target + " " + argument), e->loc, "E_PROOF", "nat");
+    }
+
     std::string operand(const Node& e, const Context& ctx) {
         switch (e->op) {
+        case Op::Ref:
+        case Op::Apply:
+            return callback(e, ctx);
         case Op::Case:
-            if (e->text == "maybe" || e->text == "?=")
+            // A wildcard discards the value, but the subject still runs.
+            // The ordinary conditional path preserves its original proof sites.
+            if (e->text == "maybe" || e->text == "?=" ||
+                (e->clauses.size() == 1 && e->clauses[0].patterns.size() == 1 &&
+                 e->clauses[0].patterns[0]->op == Op::Var &&
+                 e->clauses[0].patterns[0]->text == "_"))
                 return conditional(e, ctx);
             break;
         case Op::Var:
@@ -648,6 +722,8 @@ class Emitter {
                     checkRecursion(e, ctx);
                 else if (!doc.definitions.contains(e->target))
                     unsupported(e->loc, "unchecked call to " + e->target->name());
+                if (payloadConsumer(*e->target))
+                    return payloadApplication(unit, e, doc);
                 std::vector<std::string> args;
                 for (size_t i = 0; i < e->args.size(); ++i) {
                     const auto& arg = e->args[i];
@@ -815,6 +891,7 @@ class Emitter {
 public:
     Emitter(const VerificationUnit& input, Document& output) : unit(input), doc(output) {}
     void generate(const Options& opts) {
+        emitFamilies(unit, doc);
         std::map<std::string, std::vector<const Obligation*>> premises;
         for (const auto& o : unit.obligations) {
             if (o.definition)
@@ -826,7 +903,36 @@ public:
             if (auto it = premises.find(f->name()); it != premises.end())
                 for (auto o : it->second)
                     goal(*o);
-            if (f->pure())
+            if (!f->pure())
+                continue;
+            if (tupleComparison(*f)) {
+                operands.clear();
+                checkedIndices.clear();
+                conditionalResult = false;
+                emitTupleComparison(unit, *f, doc, [&](const Node& operand) {
+                    return expression(operand, Context{f->loc, f});
+                });
+            } else if (auto emit = familyDefinition(*f)    ? emitFamilyDefinition
+                                   : payloadDefinition(*f) ? emitPayloadDefinition
+                                   : vectorDefinition(*f)  ? emitVectorDefinition
+                                                           : nullptr) {
+                operands.clear();
+                checkedIndices.clear();
+                conditionalResult = false;
+                auto scope = [f](const VectorLocals& symbols, const Loc& loc) {
+                    Context ctx{loc, f};
+                    ctx.symbols = symbols;
+                    return ctx;
+                };
+                emit(unit, *f, doc,
+                     {[&](const Ty& t, const VectorLocals& symbols, const Loc& loc) {
+                          return index(t, scope(symbols, loc));
+                      },
+                      [&](const Relation& r, const VectorLocals& symbols, const Loc& loc) {
+                          return relation(r, scope(symbols, loc));
+                      },
+                      [&](const Node& e) { return expression(e, Context{e->loc, f}); }});
+            } else
                 definition(*f);
         }
         for (const auto& o : unit.obligations)
@@ -843,6 +949,17 @@ public:
             it->second.erased())
             throw Error("--model requires an exported -total runtime entry of arity zero");
         auto& f = it->second;
+        if (tupleComparison(f)) {
+            doc.booleanModel = true;
+            doc.model = functionName(f);
+            return;
+        }
+        if (f.sig->output->kind == K::Vector || f.sig->output->kind == K::Product ||
+            f.sig->output->kind == K::Sigma) {
+            doc.compositeModel = f.sig->output;
+            doc.model = functionName(f);
+            return;
+        }
         doc.signedModel = signedInteger(f.sig->output);
         if (!nat(f.sig->output) && !doc.signedModel)
             unsupported(f.loc, "--model requires a natural or integer result");

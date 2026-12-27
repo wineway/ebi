@@ -1,0 +1,21 @@
+-module(mail).
+-export([main/0]).
+
+%% Copy values in their actual parameter order, including the PID and a literal.
+-spec main() -> u32().
+main() -> start(-31,true,2.5).
+
+-spec start(i32(),boolean(),f64()) -> u32().
+start(N,B,F) ->
+    P = self(),
+    _C = spawn(fun() -> check(P,N,B,F,7) end),
+    receive exact -> 42; wrong -> 0 after 250 -> 1 end.
+
+-spec check(pid(),i32(),boolean(),f64(),u32()) -> u32().
+check(P,-31,true,F,7) ->
+    case F =:= 2.5 of
+        true -> P ! exact;
+        false -> P ! wrong
+    end,
+    0;
+check(P,_,_,_,_) -> P ! wrong, 1.

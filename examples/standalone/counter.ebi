@@ -1,0 +1,18 @@
+-module(counter).
+-export([main/0]).
+
+-spec main() -> u32().
+main() -> wait_for_read(42).
+
+-spec wait_for_read(u32()) -> u32().
+wait_for_read(Value) ->
+    {ok,Cell} = ebi_heap:alloc(Value),
+    self() ! later,
+    self() ! read,
+    erlang:yield(),
+    receive
+        read -> ebi_heap:take(Cell)
+    after 50 ->
+        ok = ebi_heap:free(Cell),
+        0
+    end.

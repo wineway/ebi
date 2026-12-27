@@ -1,0 +1,36 @@
+-module(launch).
+-export([main/0]).
+
+%% Completion allocates a second buffer only after the waiting child returns.
+-spec main() -> u32().
+main() ->
+    V = keep(31,7),
+    {ok,Done} = heap:zalloc(1),
+    ok = ebi_mem:free(Done),
+    V.
+
+-spec keep(byte(),byte()) -> u32().
+keep(X,Y) ->
+    {ok,H} = heap:zalloc(5),
+    ok = ebi_mem:write(H,1,<<2,4>>),
+    P = stack:hint({X,Y}),
+    self() ! old,
+    self() ! pick,
+    self() ! spare,
+    true = erlang:yield(),
+    receive
+        pick ->
+            true = erlang:yield(),
+            receive
+                spare -> 900;
+                old ->
+                    receive
+                        missing -> 911
+                    after 25 ->
+                        {A,B} = P,
+                        ok = ebi_mem:free(H),
+                        A * 256 + B
+                    end
+            end
+    after 0 -> 777
+    end.

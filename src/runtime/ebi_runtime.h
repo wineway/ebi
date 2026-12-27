@@ -57,8 +57,8 @@ int32_t ebi_rt_v1_context_create(ebi_rt_context** out, uint32_t version, uint64_
 int32_t ebi_rt_v1_set_quota(ebi_rt_context* ctx, uint64_t quota);
 int32_t ebi_rt_v1_stats(ebi_rt_stats* out, ebi_rt_context* ctx);
 int32_t ebi_rt_v1_context_exit(ebi_rt_context* ctx);
-/* Join native users before destroying the context object. Exit itself may
- * overlap an in-flight byte operation and is idempotent. */
+/* Exit and destroy on the creating worker. Join native users before
+ * destruction. Exit itself may overlap a pinned operation and is idempotent. */
 void ebi_rt_v1_context_destroy(ebi_rt_context* ctx);
 
 /* V1 data stack. Its logical quota is independent of the buffer quota.
@@ -128,11 +128,54 @@ typedef struct ebi_rt_stack_stats {
 
 int32_t ebi_rt_v1_stack_configure(ebi_rt_context* ctx, const ebi_rt_stack_config* config);
 int32_t ebi_rt_v1_stack_stats(ebi_rt_stack_stats* out, ebi_rt_context* ctx);
+/* A group driver claims each fresh process once, on its creating worker.
+ * The non-reusable context serial identifies that claim. No output on error. */
+int32_t ebi_rt_v1_process_claim(uint32_t* serial, ebi_rt_context* ctx);
 /* Protect a public entry or one resumed segment from concurrent execution
- * and asynchronous retirement of its process stack. Leave before parking.
- * An active sync interval must be released first. */
+ * and premature retirement of its process stack. Leave before parking.
+ * Leave ends the interval and preserves lifetime ownership. An active sync
+ * interval must be released first. Only the creating worker may enter. */
 int32_t ebi_rt_v1_process_enter(ebi_rt_context* ctx);
 int32_t ebi_rt_v1_process_leave(ebi_rt_context* ctx);
+
+/* Resident activation storage belongs to the process data stack. Its
+ * physical space is separate from the logical user stack quota. A snapshot
+ * is available on the owner and to observers between process intervals. */
+typedef struct ebi_rt_frame_stats {
+    uint64_t frames;
+    uint64_t used_bytes;
+    uint64_t peak_bytes;
+    uint64_t pushes;
+    uint64_t pops;
+    uint64_t grows;
+    uint64_t allocations;
+    uint64_t exit_reclaims;
+} ebi_rt_frame_stats;
+int32_t ebi_rt_v1_frame_stats(ebi_rt_frame_stats* out, ebi_rt_context* ctx);
+
+/* Private V1 compiler ABI. Only checked code on the active owner may
+ * advance this cursor. Entries are 16-aligned and lengths include the
+ * link prefix. Grow before a push that would exceed end. On pop, restore
+ * frame from the link and shrink if top == base with an older frame.
+ * The cursor and its links must never escape to Ebi values or messages. */
+#define EBI_RT_FRAME_ALIGNMENT 16u
+#define EBI_RT_FRAME_CALL_BYTES 64u
+#define EBI_RT_FRAME_RESULT_BYTES 16u
+typedef struct ebi_rt_frame_cursor {
+    uint8_t* top;
+    uint8_t* end;
+    uint8_t* base;
+    uint8_t* frame;
+    ebi_rt_frame_stats stats;
+} ebi_rt_frame_cursor;
+typedef struct ebi_rt_frame_link {
+    ebi_rt_frame_cursor* cursor;
+    uint8_t* previous;
+} ebi_rt_frame_link;
+ebi_rt_frame_cursor* ebi_rt_v1_frame_cursor(ebi_rt_context* ctx);
+int32_t ebi_rt_v1_frame_grow(ebi_rt_context* ctx, uint64_t bytes);
+int32_t ebi_rt_v1_frame_shrink(ebi_rt_context* ctx);
+
 /* NULL native_slot selects process storage. The checked caller supplies a
  * live, aligned native object only inside a granted interval. Pop is LIFO. */
 int32_t ebi_rt_v1_stack_push(void** out, ebi_rt_context* ctx, uint64_t size, uint64_t alignment,
@@ -175,17 +218,16 @@ typedef struct ebi_rt_cell_stats {
 } ebi_rt_cell_stats;
 
 int32_t ebi_rt_v1_cell_stats(ebi_rt_cell_stats* out, ebi_rt_context* ctx);
-int32_t ebi_rt_v1_cell_alloc(ebi_rt_handle* out, ebi_rt_context* ctx,
-                              const ebi_rt_cell_type* type, const uint32_t* fields);
+int32_t ebi_rt_v1_cell_alloc(ebi_rt_handle* out, ebi_rt_context* ctx, const ebi_rt_cell_type* type,
+                             const uint32_t* fields);
 int32_t ebi_rt_v1_cell_load(uint32_t* out, ebi_rt_context* ctx, ebi_rt_handle cell,
-                             const ebi_rt_cell_type* type);
-int32_t ebi_rt_v1_cell_store(ebi_rt_context* ctx, ebi_rt_handle cell,
-                              const ebi_rt_cell_type* type, const uint32_t* fields);
+                            const ebi_rt_cell_type* type);
+int32_t ebi_rt_v1_cell_store(ebi_rt_context* ctx, ebi_rt_handle cell, const ebi_rt_cell_type* type,
+                             const uint32_t* fields);
 /* A failed snapshot after take accepts the owner still consumes the cell. */
 int32_t ebi_rt_v1_cell_take(uint32_t* out, ebi_rt_context* ctx, ebi_rt_handle cell,
-                             const ebi_rt_cell_type* type);
-int32_t ebi_rt_v1_cell_free(ebi_rt_context* ctx, ebi_rt_handle cell,
-                             const ebi_rt_cell_type* type);
+                            const ebi_rt_cell_type* type);
+int32_t ebi_rt_v1_cell_free(ebi_rt_context* ctx, ebi_rt_handle cell, const ebi_rt_cell_type* type);
 
 /* alloc and arena_alloc always return zeroed bytes. The _uninit variants
  * initially permit only empty reads. Only successful writes and copies into

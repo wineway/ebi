@@ -1,0 +1,102 @@
+-module(sequences).
+-export([selected/1, bounded/1, single/1, empty/1, captures/3, raised/1,
+         shared/1, retained/2, squared/2, repeated/1, local/2, rounded/1, signed/1,
+         filled/2, copied/2, named_copy/2, copy63/2, copy64/2]).
+-check({[selected/1, bounded/1, single/1, empty/1, captures/3, raised/1], [pure]}).
+
+-spec square(u8()) -> 0..65025.
+square(X) -> X * X.
+
+-spec above_nine(u16()) -> boolean().
+above_nine(X) -> X > 9.
+
+-spec selected(array(4,u8())) -> u32().
+selected(Data) ->
+    Squared = ebi_array:map(fun square/1, Data),
+    Large = ebi_array:filter(fun above_nine/1, Squared),
+    ebi_vector:sum(Large).
+
+-spec bounded(array(4096,u8())) -> u32().
+bounded(Data) ->
+    ebi_vector:sum(ebi_array:filter(fun above_nine/1, ebi_array:map(fun square/1, Data))).
+
+-spec single(array(1,u8())) -> u32().
+single(Data) ->
+    ebi_vector:sum(ebi_array:filter(fun above_nine/1, ebi_array:map(fun square/1, Data))).
+
+-spec empty(array(0,u8())) -> u32().
+empty(Data) ->
+    ebi_vector:sum(ebi_array:filter(fun above_nine/1, ebi_array:map(fun square/1, Data))).
+
+-spec captures(array(4,u8()), u8(), u16()) -> u32().
+captures(Data, Delta, Cut) ->
+    Raised = ebi_array:map(fun(X) -> X + Delta end, Data),
+    Kept = ebi_array:filter(fun(X) -> X > Cut end, Raised),
+    ebi_vector:sum(Kept).
+
+-spec raised(array(4,u8())) -> u32().
+raised(Data) ->
+    Raised = ebi_array:map(fun(X) -> X + 1 end, Data),
+    Kept = ebi_array:filter(fun(X) -> X > 3 end, Raised),
+    ebi_vector:sum(Kept).
+
+%% The original map and the retained prefix are both needed more than once.
+-spec shared(array(4,u8())) -> u32().
+shared(Data) ->
+    Squared = ebi_array:map(fun square/1, Data),
+    Kept = ebi_array:filter(fun above_nine/1, Squared),
+    Sum = ebi_vector:sum(Kept),
+    N = ebi_vector:length(Kept),
+    N * 1000000 + Sum + ebi_array:get(Squared, 0).
+
+-spec retained(array(4,u8()), integer()) -> {ok,u16()} | {error,bounds}.
+retained(Data, I) ->
+    Squared = ebi_array:map(fun square/1, Data),
+    Kept = ebi_array:filter(fun above_nine/1, Squared),
+    ebi_vector:at(Kept, I).
+
+-spec squared(array(4,u8()), integer()) -> {ok,u16()} | {error,bounds}.
+squared(Data, I) -> ebi_array:at(ebi_array:map(fun square/1, Data), I).
+
+-spec repeated(u8()) -> u32().
+repeated(X) ->
+    Data = ebi_array:fill(5, X),
+    ebi_vector:sum(ebi_array:filter(fun above_nine/1, Data)).
+
+-spec local(u8(), u8()) -> u32().
+local(X, Y) ->
+    Data = ebi_array:from_tuple({X, 3, Y, 4}),
+    ebi_vector:sum(ebi_array:filter(fun above_nine/1, ebi_array:map(fun square/1, Data))).
+
+-spec rounded(array(3,f32())) -> f32().
+rounded(Data) -> ebi_vector:sum(ebi_array:filter(fun(_) -> true end, Data)).
+
+-spec signed(array(3,i64())) -> i128().
+signed(Data) -> ebi_vector:sum(ebi_array:filter(fun(_) -> true end, Data)).
+
+%% These larger temporary arrays exercise the native object import policy
+%% when the optimizer recognizes a bulk fill or a copy.
+-spec filled(u8(), integer()) -> {ok,u8()} | {error,bounds}.
+filled(X, I) ->
+    Data = ebi_array:fill(4096, X),
+    ebi_array:at(Data, I).
+
+-spec copied(array(4096,u8()), integer()) -> {ok,u8()} | {error,bounds}.
+copied(Data, I) ->
+    Copy = ebi_array:map(fun(X) -> X end, Data),
+    ebi_array:at(Copy, I).
+
+-spec ident(u8()) -> u8().
+ident(X) -> X.
+
+-spec named_copy(array(4096,u8()), integer()) -> {ok,u8()} | {error,bounds}.
+named_copy(Data, I) ->
+    Copy = ebi_array:map(fun ident/1, Data),
+    ebi_array:at(Copy, I).
+
+%% Cover both sides of the 64-byte bulk store threshold.
+-spec copy63(array(63,u8()), integer()) -> {ok,u8()} | {error,bounds}.
+copy63(Data, I) -> ebi_array:at(ebi_array:map(fun(X) -> X end, Data), I).
+
+-spec copy64(array(64,u8()), integer()) -> {ok,u8()} | {error,bounds}.
+copy64(Data, I) -> ebi_array:at(ebi_array:map(fun(X) -> X end, Data), I).

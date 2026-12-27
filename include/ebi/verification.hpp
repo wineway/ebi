@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ebi/driver.hpp"
+#include "ebi/rocq_laws.hpp"
 
 namespace ebi {
 // Capture checked Core and its original proof sites before normalization.
@@ -13,7 +14,8 @@ struct VerificationUnit {
     std::vector<const Alias*> inductives;
     const unsigned wordBits;
     const std::string layout;
-    std::shared_ptr<const rocq::MemoryPlan> memory;
+    MemoryPlans memory;
+    std::vector<rocq::LawPlan> laws;
 
     VerificationUnit(const Program& program, const Options& options);
     bool pure() const;

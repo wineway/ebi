@@ -1,0 +1,19 @@
+-module(launch).
+-export([main/0]).
+
+%% The saved exception must survive the suspension in the after clause.
+-spec main() -> u32().
+main() -> divide(84,0).
+
+-spec divide(byte(),byte()) -> u32().
+divide(X,D) ->
+    {ok,H} = heap:zalloc(3),
+    P = stack:hint({X,D}),
+    try
+        erlang:yield(),
+        {A,B} = P,
+        A div B
+    after
+        true = erlang:yield(),
+        ebi_mem:free(H)
+    end.

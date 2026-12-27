@@ -1,0 +1,21 @@
+-module(feed).
+-include("ext.hrl").
+-export([choose/0, both/0]).
+-spec choose() -> atom().
+choose() ->
+    case ext:pos() of
+        I when is_integer(I), I >= 0, I < 1 -> ok;
+        _ -> bad_index
+    end.
+-spec both() -> atom().
+both() ->
+    X = ext:pos(),
+    Y = ext:pos(),
+    case X of
+        A when is_integer(A), A < 0 ->
+            case Y of
+                B when is_integer(B), B > 0 -> correct;
+                _ -> bad_order
+            end;
+        _ -> bad_first
+    end.

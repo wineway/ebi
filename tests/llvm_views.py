@@ -70,5 +70,5 @@ with TemporaryDirectory(prefix="checked-", dir=destination) as folder:
 report = {"schema": "ebi.native-views.v1", "gc": GC, "source": str(MODULE.relative_to(ROOT)),
           "source_sha256": hashlib.sha256(MODULE.read_bytes()).hexdigest(), "results": results}
 (destination / "views.json").write_text(json.dumps(report, indent=2) + "\n")
-mode = "registered roots, relocation and worker handoff" if GC else "direct borrowed slices"
+mode = "registered roots, relocation and owner checks" if GC else "direct borrowed slices"
 print(f"PASS checked Ebi header parsing with {mode} at O0/O3")

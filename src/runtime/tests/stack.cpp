@@ -1,3 +1,4 @@
+#include "ebi_mailbox.h"
 #include "ebi_runtime_test.h"
 
 #include <algorithm>
@@ -176,8 +177,9 @@ void chunked() {
         p, EBI_RT_TEST_READ,
         [](void* raw) {
             auto& owner = *static_cast<Owner*>(raw);
-            std::thread cancel([&] { OK(ebi_rt_v1_context_exit(owner)); });
+            std::thread cancel([&] { CHECK(ebi_rt_v1_context_exit(owner) == EBI_RT_NOT_OWNER); });
             cancel.join();
+            OK(ebi_rt_v1_context_exit(owner));
             CHECK(owner.stats().frames == 1 && !owner.stats().process_releases);
         },
         &p));
@@ -194,18 +196,37 @@ void chunked() {
     record("chunked_stack_exit", p);
 }
 
-void migration() {
+void ownership() {
     Owner p;
-    uint8_t* slot = nullptr;
+    uint32_t serial{UINT32_MAX};
     CHECK(ebi_rt_v1_process_leave(p) == EBI_RT_BADARG);
-    std::thread first([&] {
-        OK(ebi_rt_v1_process_enter(p));
+    CHECK(ebi_rt_v1_process_claim(nullptr, p) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_resume(&serial, p) == EBI_RESUME_BADARG && serial == UINT32_MAX);
+    ebi_rt_binary snapshot{};
+    CHECK(ebi_rt_v1_stack_read(&snapshot, p, &serial, 0, 1) == EBI_RT_BADARG);
+    CHECK(!snapshot.data && !snapshot.size);
+    OK(ebi_rt_test_fail_next(p, EBI_RT_TEST_STACK_PUSH, EBI_RT_TRAP));
+    std::thread foreign([&] {
+        CHECK(ebi_rt_v1_process_claim(&serial, p) == EBI_RT_NOT_OWNER && serial == UINT32_MAX);
         CHECK(ebi_rt_v1_process_enter(p) == EBI_RT_NOT_OWNER);
-        slot = p.push(1, 1);
-        *slot = 17;
-        OK(ebi_rt_v1_process_leave(p));
+        CHECK(ebi_rt_v1_sync_enter(p, 1, 1) == EBI_RT_NOT_OWNER);
+        void* slot{};
+        CHECK(ebi_rt_v1_stack_push(&slot, p, 1, 1, nullptr) == EBI_RT_NOT_OWNER && !slot);
+        CHECK(ebi_rt_v1_context_exit(p) == EBI_RT_NOT_OWNER);
+        ebi_rt_v1_context_destroy(p);
     });
-    first.join();
+    foreign.join();
+    void* failed{};
+    CHECK(ebi_rt_v1_stack_push(&failed, p, 1, 1, nullptr) == EBI_RT_TRAP && !failed);
+    OK(ebi_rt_v1_process_claim(&serial, p));
+    CHECK(serial && serial != UINT32_MAX);
+    uint32_t other{};
+    CHECK(ebi_rt_v1_process_claim(&other, p) == EBI_RT_NOT_OWNER && !other);
+    OK(ebi_rt_v1_process_enter(p));
+    CHECK(ebi_rt_v1_process_enter(p) == EBI_RT_NOT_OWNER);
+    auto* slot = p.push(1, 1);
+    *slot = 17;
+    OK(ebi_rt_v1_process_leave(p));
     OK(ebi_rt_v1_process_enter(p));
     CHECK(p.stats().last_process_address == reinterpret_cast<uintptr_t>(slot));
     auto* nested = p.push(8192, 64);
@@ -219,14 +240,25 @@ void migration() {
     });
     intruder.join();
     OK(ebi_rt_v1_process_leave(p));
-    std::thread second([&] {
-        OK(ebi_rt_v1_process_enter(p));
-        CHECK(*slot == 18);
-        p.pop(slot);
-        OK(ebi_rt_v1_process_leave(p));
-    });
-    second.join();
-    record("migrated_process_slot", p);
+    // Repeatedly create and retire workers to exercise pthread ID reuse.
+    for (unsigned i = 0; i < 16; ++i) {
+        std::thread idle([&] {
+            CHECK(ebi_rt_v1_process_enter(p) == EBI_RT_NOT_OWNER);
+            CHECK(ebi_rt_v1_process_leave(p) == EBI_RT_NOT_OWNER);
+            CHECK(ebi_rt_v1_stack_pop(p, slot) == EBI_RT_NOT_OWNER);
+            CHECK(ebi_rt_v1_context_exit(p) == EBI_RT_NOT_OWNER);
+            Owner local;
+            OK(ebi_rt_v1_process_claim(&other, local));
+            CHECK(other > serial);
+        });
+        idle.join();
+        serial = other;
+    }
+    OK(ebi_rt_v1_process_enter(p));
+    CHECK(*slot == 18);
+    p.pop(slot);
+    OK(ebi_rt_v1_process_leave(p));
+    record("fixed_owner_process_slot", p);
 }
 
 void refusal() {
@@ -437,6 +469,31 @@ void reuse(bool native, unsigned count) {
     record(native ? "native_slot_reuse" : "process_slot_reuse", p);
 }
 
+void shortCalls() {
+    Owner p;
+    p.configure(2);
+    OK(ebi_rt_v1_process_enter(p));
+    for (unsigned i = 0; i < 100000; ++i) {
+        auto* slot = p.push(2, 1);
+        *slot = static_cast<uint8_t>(i);
+        p.pop(slot);
+    }
+    auto stats = p.stats();
+    CHECK(!stats.used_bytes && !stats.frames && stats.peak_bytes == 2 &&
+          stats.process_pushes == 100000 && stats.process_pops == 100000 &&
+          stats.process_allocations == 1 && !stats.process_releases);
+    auto* prior = reinterpret_cast<void*>(stats.last_process_address);
+    CHECK(ebi_rt_v1_stack_write(p, prior, 0, nullptr, 0) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_stack_pop(p, prior) == EBI_RT_BADARG);
+    p.configure(1);
+    void* result{};
+    CHECK(ebi_rt_v1_stack_push(&result, p, 2, 1, nullptr) == EBI_RT_SYSTEM_LIMIT);
+    CHECK(!result && !p.stats().used_bytes && p.stats().limit_failures == 1);
+    OK(ebi_rt_v1_process_leave(p));
+    CHECK(p.stats().process_releases == 1);
+    record("reuse_empty_block_during_turn", p);
+}
+
 void cancellation(bool native, bool protectedEntry) {
     Owner p;
     if (protectedEntry)
@@ -449,8 +506,9 @@ void cancellation(bool native, bool protectedEntry) {
         OK(ebi_rt_v1_sync_enter(p, 4096, 64));
         p.push(1, 1, &value);
     }
-    std::thread cancel([&] { OK(ebi_rt_v1_context_exit(p)); });
+    std::thread cancel([&] { CHECK(ebi_rt_v1_context_exit(p) == EBI_RT_NOT_OWNER); });
     cancel.join();
+    OK(ebi_rt_v1_context_exit(p));
     void* out = nullptr;
     CHECK(ebi_rt_v1_stack_push(&out, p, 1, 1, nullptr) == EBI_RT_CLOSED);
     CHECK(ebi_rt_v1_process_enter(p) == EBI_RT_CLOSED);
@@ -480,9 +538,10 @@ int main(int argc, char** argv) {
     process();
     buffers();
     chunked();
-    migration();
+    ownership();
     refusal();
     busy();
+    shortCalls();
     rollback(false);
     cancellation(false, false);
     cancellation(false, true);

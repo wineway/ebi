@@ -73,6 +73,16 @@ Comparisons and serialization must never read uninitialized padding. The `packed
 
 Compute the tag, payload, and alignment separately for each algebraic data type instance. Scan and destroy only fields owned by the active variant. The type `option(u32())` must distinguish `none` from `{some,0}`. Using 0 to represent the empty variant requires a proof that the payload is nonzero. Without that evidence, keep an explicit tag. Validate external inputs before use. Preserve the tags specified by C layouts and protocols. Recursive objects must have finite size.
 
+<a id="variants"></a>
+
+### Tagged tuples and alternatives
+
+A closed set of alternatives distinguishes a bare atom from a tuple with a literal atom in its first position. Keep the tag, arity and field types of every alternative. Resolve a particular constructor in the context of its consumer. A shared tag and arity alone cannot identify an alternative when the payload domains overlap. Honor explicit record layouts and placement requirements independently.
+
+A single known tuple such as `{ok,I}` may carry just `I` in a register. Its logical arity remains two, `element(1,{ok,I})` returns `ok`, and `is_integer({ok,I})` is false even if `I` is an integer. Preserve these observations for any tag. A control-flow join must preserve the selected value and each exported binding. Only a path that establishes the active alternative may read its fields.
+
+The representation of `none | {ok,1..255}` may reserve zero for `none`. In `none | {ok,u8()}`, all 256 byte values are legal payloads. The implementation must distinguish 257 cases. Across boundaries, require a [compatible representation](11-runtime-interop.md#variant-abi) or an explicit conversion that preserves all logical values.
+
 <a id="cell-layout"></a>
 
 ## Layout of typed heap objects
@@ -110,6 +120,12 @@ pair() -> ebi_array:from_tuple({1, 2}).
 ```
 
 For a noncopyable element, an operation can lend a reference constrained by its origin or take ownership of the container to extract the element. Writes require an exclusive writable borrow.
+
+### Writable byte slices
+
+`ebi_slice:checked_sub_mut/3` selects a byte range of a writable independent buffer, an arena buffer or a writable byte slice. Establish a fresh exclusive loan on success. Each range is half open. First check the offset against the parent length, then the count against the remaining length. A valid empty view at the end permits no element access. The entire visible range must already be initialized. A subview can never expose bytes outside its parent. All ordinary `sub/3` and `checked_sub/3` operations yield read-only views.
+
+`ebi_slice:put/3` accepts only an exclusive byte view, an integer index and a `u8()` value. Check the relative index before forming the backing position. Use the same byte storage and ownership as the source. The operation changes no other byte and allocates no new backing store. Negative or unrepresentable positions and indices at or beyond the length report `{error,bounds}`. See [permissions](05-ownership.md#exclusive-slice-loans).
 
 ### Invariance of writable locations
 

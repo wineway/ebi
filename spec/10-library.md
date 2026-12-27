@@ -162,7 +162,9 @@ encode_binary(Data) ->
 | `ebi_array:get(A,I)` | Fetch an element if the subscript is statically valid and the element is copyable. V2.2 constrains the subscript with `fin(N)` |
 | `ebi_array:at(A,I)` | Check dynamically and return `{ok,Value}` or `{error,bounds}` |
 | `ebi_slice:sub(Data,O,L)` | Create a view over a proven range of elements without copying the payload. Allow an empty range at the end |
-| `ebi_slice:checked_sub(Data,O,L)` | Check dynamically and return `{ok,Slice}` or `{error,bounds}` |
+| `ebi_slice:checked_sub(Data,O,L)` | Check dynamically and return `{ok,Slice}` or `{error,bounds}`. The view is read-only even if the source permits writes |
+| `ebi_slice:checked_sub_mut(Data,O,L)` | Borrow an exclusive range of initialized bytes from a writable buffer or writable byte view. Return `{ok,Slice}` or `{error,bounds}` |
+| `ebi_slice:put(S,I,Byte)` | Write a single `u8()` at the zero-based relative index of an exclusive byte slice. Return `ok` or `{error,bounds}` without modifying any byte on failure |
 | `ebi:tuple_all(Xs)` | Accept a tuple of resolved unary Result values. Return all successful values in field order or the leftmost error |
 | `ebi:tuple_sequence(Xs)` | Use the resolved Applicative. For empty input, call `pure({})`. Otherwise combine the fields in position order |
 
@@ -198,3 +200,9 @@ The table lists the minimum planned operations. Each operation still needs a ful
 | `ebi_simd`, `ebi_io` | Baseline scalar fallbacks, vector implementations, bulk I/O, short reads and writes, cancellation, and buffer liveness contracts |
 
 Ordinary library entry points must check the costs of callbacks and conversions across external boundaries for each operation. Native loops must never bypass allocation or bulk processing contracts by calling back through host wrappers for each element. Explicit vector types, `ebi_atomic`, and custom allocators are outside the V1 interfaces defined in this chapter.
+
+### Native execution of numeric sequences
+
+The native implementation may use private scratch storage with a statically checked capacity for intermediate numeric arrays and filter results. The storage remains local to the invocation. A filter appends accepted elements in order and only its initialized prefix is accessible. Validate physical element formats, storage bounds and result lifetimes. Reject unsupported escapes, suspension, recursive reuse or unbounded temporary layouts before publishing an object. Keep explicit resource allocation and failure observable.
+
+The baseline completes each stage before starting the next. The compiler may combine a direct or single-use chain of `map`, `filter` and `sum` when the actual callback bodies, bindings and numeric domains establish that interleaving is unobservable. A declaration of purity alone is insufficient. Respect every floating-point rounding point and propagate the earliest exception. The build option `--no-sequence-fusion` preserves the staged implementation for comparison, independently of inlining and loop versioning. Report the selected operations and any retained intermediate storage.

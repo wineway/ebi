@@ -1,5 +1,6 @@
 #include "../runtime/ebi_runtime.h"
 #include "emitter.hpp"
+#include "runtime_visit.hpp"
 
 #include <algorithm>
 
@@ -76,6 +77,62 @@ Value Emitter::arithmetic(const std::string& op, const Value& lhs, const Value& 
 V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, const Loc& loc) {
     bool eq = op == "=:=" || op == "==";
     bool ne = op == "=/=" || op == "/=";
+    if (variantLayouts && (eq || ne)) {
+        auto logical = [](const Value& x) {
+            return x.kind == Value::Variant || x.kind == Value::Result;
+        };
+        if (logical(lhs) || logical(rhs)) {
+            const auto& item = logical(lhs) ? lhs : rhs;
+            const auto& other = logical(lhs) ? rhs : lhs;
+            if (item.kind == Value::Result &&
+                (item.fields.empty() || llvm::isa<llvm::ConstantInt>(item.data)))
+                return compare(op, logicalTuple(item, loc), other, loc);
+            // Compare only the active alternative. In particular, a failed
+            // Result does not compare a synthetic or stale success payload.
+            auto* done = block("compare.join");
+            auto* before = b.GetInsertBlock();
+            b.SetInsertPoint(done);
+            auto* value = b.CreatePHI(b.getInt1Ty(), 2, "compare.equal");
+            auto arm = [&](Block* entry, const Value& option) {
+                b.SetInsertPoint(entry);
+                auto* result = compare(op, option, other, loc);
+                value->addIncoming(result, b.GetInsertBlock());
+                b.CreateBr(done);
+            };
+            b.SetInsertPoint(before);
+            if (item.kind == Value::Result) {
+                auto* success = block("compare.ok");
+                auto* failure = block("compare.error");
+                b.CreateCondBr(b.CreateIsNull(item.data), success, failure);
+                arm(success, {Value::Aggregate, nullptr, false, nullptr, {},
+                              {atomValue("ok"), item.fields.front()}});
+                arm(failure, {Value::Aggregate, nullptr, false, nullptr, {},
+                              {atomValue("error"), {Value::Atom, item.data}}});
+            } else {
+                auto* invalid = block("compare.invalid");
+                auto* dispatch = b.CreateSwitch(item.data, invalid, item.fields.size());
+                failBlock(invalid, b.getInt32(NoMatch));
+                for (size_t i = 0; i < item.fields.size(); ++i) {
+                    auto* entry = block("compare.arm");
+                    dispatch->addCase(b.getInt32(i), entry);
+                    arm(entry, item.fields[i]);
+                }
+            }
+            b.SetInsertPoint(done);
+            return value;
+        }
+        if (lhs.kind == Value::Aggregate && rhs.kind == Value::Aggregate) {
+            if (lhs.fields.size() != rhs.fields.size())
+                return b.getInt1(ne);
+            V* same = b.getTrue();
+            for (size_t i = 0; i < lhs.fields.size(); ++i) {
+                auto* field = compare(op == "=:=" || op == "=/=" ? "=:=" : "==",
+                                      lhs.fields[i], rhs.fields[i], loc);
+                same = b.CreateAnd(same, field);
+            }
+            return eq ? same : b.CreateNot(same);
+        }
+    }
     if (lhs.kind != rhs.kind) {
         auto numeric = [](const Value& x) {
             return x.kind == Value::Int || x.kind == Value::Float;
@@ -84,7 +141,7 @@ V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, c
             return b.getInt1(ne);
         reject(loc, "unsupported mixed comparison");
     }
-    if (lhs.kind == Value::Bool || lhs.kind == Value::Atom) {
+    if (lhs.kind == Value::Bool || lhs.kind == Value::Atom || lhs.kind == Value::Process) {
         if (eq)
             return b.CreateICmpEQ(lhs.data, rhs.data);
         if (ne)
@@ -135,6 +192,35 @@ V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, c
 Value Emitter::operation(const RuntimeNode& node, Env& env) {
     auto& op = node->text;
     auto& loc = node->loc;
+    if (node->op == Op::BinaryOp && op == "!") {
+        const auto& destination = node->args.at(0);
+        const auto& message = node->args.at(1);
+        // Only the unshadowed primitive denotes this process. A function
+        // named self can have its own effects and return a different pid.
+        const bool self = selfPrimitive(*destination);
+        if (!runtimeContext || failedGuard || (!self && !processes))
+            reject(destination->loc, "native send requires self() as the destination");
+        if (message->op != Op::Atom || message->text.find('\0') != std::string::npos)
+            reject(message->loc, "native send requires a literal atom without NUL");
+        auto* spelling = b.CreateGlobalString(message->text, "mail.atom");
+        V* status{};
+        if (self) {
+            status = runtimeCall("send_atom", {runtimeContext, spelling});
+        } else {
+            auto pid = expression(destination, env);
+            if (pid.kind != Value::Process)
+                reject(destination->loc, "native process send requires a PID");
+            status = runtimeCall("send_pid", {runtimeContext, pid.data, spelling});
+            processCalls.push_back(llvm::json::Object{{"operation", "send"},
+                                                       {"source", loc.str()},
+                                                       {"value_id", node->valueId},
+                                                       {"atom", message->text}});
+        }
+        auto* error = b.CreateSelect(b.CreateIsNull(status), b.getInt32(Success),
+                                     processError(status));
+        propagate(error, false);
+        return atomValue(message->text);
+    }
     auto lhs = expression(node->args[0], env);
     if (node->op == Op::Unary) {
         if (op == "+")
@@ -211,30 +297,45 @@ Value Emitter::cast(const RuntimeNode& node, const Value& value) {
     reject(node->loc, "unsupported checked conversion");
 }
 
-Value Emitter::bufferSlice(const RuntimeNode& node, const Value& data, V* valid, V* index,
-                           V* size) {
+Value Emitter::bufferSlice(const RuntimeNode& node, const Value& data, V* valid, V* index, V* size,
+                           V* storedByte) {
     // The runtime checks the allocation (including its generation and the
     // initialization of every byte). A subview must also fit its parent,
     // even where the backing buffer has more initialized data available.
-    auto* absolute = data.offset ? b.CreateAdd(data.offset, index) : index;
+    // Only a subview needs its absolute offset after the call. Its index
+    // was already guarded against overflow by the parent bounds check.
+    auto* start = size && data.offset ? b.CreateAdd(data.offset, index) : index;
     auto* byte = size ? nullptr : temporary(b.getInt8Ty());
-    if (byte)
+    if (byte && !storedByte)
         b.CreateStore(b.getInt8(0), byte);
     auto* before = b.GetInsertBlock();
     auto* invoke = block("slice.call");
     auto* done = block("slice.result");
     b.CreateCondBr(valid, invoke, done);
     b.SetInsertPoint(invoke);
-    auto* raw = size ? runtimeCall("check_range", {runtimeContext, data.data, absolute, size})
-                     : runtimeCall("load_u8", {byte, runtimeContext, data.data, absolute});
+    V* raw;
+    if (size) {
+        raw = runtimeCall("check_range", {runtimeContext, data.data, start, size});
+    } else {
+        // Never form a backing position from an invalid relative index.
+        auto* absolute = b.CreateAdd(data.offset, index);
+        if (storedByte) {
+            b.CreateStore(storedByte, byte);
+            raw = runtimeCall("write", {runtimeContext, data.data, absolute, byte, b.getInt64(1)});
+        } else
+            raw = runtimeCall("load_u8", {byte, runtimeContext, data.data, absolute});
+    }
     b.CreateBr(done);
     b.SetInsertPoint(done);
     auto* code = b.CreatePHI(b.getInt32Ty(), 2);
     code->addIncoming(b.getInt32(EBI_RT_BOUNDS), before);
     code->addIncoming(raw, invoke);
-    const bool checked = node->text == "checked_sub" || node->text == "at";
+    if (storedByte)
+        return {Value::Command, resourceStatus(code, false, true)};
+    const bool writable = node->text == "checked_sub_mut";
+    const bool checked = writable || node->text == "checked_sub" || node->text == "at";
     auto* status = resourceStatus(code, false, checked);
-    auto result = size ? Value::bufferView(data.data, absolute, size)
+    auto result = size ? Value::bufferView(data.data, start, size, writable)
                        : Value{Value::Int, b.CreateLoad(b.getInt8Ty(), byte)};
     return checked ? Value::ok(status, result) : result;
 }
@@ -242,12 +343,19 @@ Value Emitter::bufferSlice(const RuntimeNode& node, const Value& data, V* valid,
 Value Emitter::collection(const RuntimeNode& node, const Values& args) {
     const auto& data = args.at(0);
     const auto& name = node->text;
-    const bool root = data.kind == Value::Buffer && name == "checked_sub";
+    const bool writable = name == "checked_sub_mut";
+    const bool store = name == "put";
+    const bool sub = writable || name == "checked_sub" || name == "sub";
+    const bool root = data.kind == Value::Buffer && (name == "checked_sub" || writable);
     if (!root && data.kind != Value::BufferView && data.kind != Value::View)
         reject(node->loc, "requires a live input view for " + node->module + ":" + name);
+    if ((store || writable) &&
+        (node->module != "ebi_slice" || (!root && data.kind != Value::BufferView) ||
+         !data.writableBytes || args.size() != 3 || failedGuard))
+        reject(node->loc, "requires an exclusive checked byte view for " + name);
     if (name == "length")
         return {Value::Int, data.length};
-    if (name != "at" && name != "get" && name != "checked_sub" && name != "sub")
+    if (name != "at" && name != "get" && !sub && !store)
         reject(node->loc, "unsupported view operation " + name);
     auto& offset = args.at(1);
     auto inRange = [&](const Value& n, V* length, bool allowEnd) {
@@ -257,13 +365,13 @@ Value Emitter::collection(const RuntimeNode& node, const Values& args) {
         auto* valid = compare(allowEnd ? "=<" : "<", n, {Value::Int, length}, node->loc);
         return b.CreateAnd(nonnegative, valid);
     };
-    bool sub = args.size() == 3;
     // A buffer's actual extent is private to the runtime. Check that the
     // interval is representable first, before narrowing either operand.
     auto* extent = root ? b.getInt64(UINT64_MAX) : data.length;
     V* valid = inRange(offset, extent, sub);
     auto* index = extend(offset, 64);
     V* size{};
+    V* storedByte{};
     if (sub) {
         auto& count = args.at(2);
         // Do not subtract an invalid offset or form an out-of-bounds pointer.
@@ -271,14 +379,19 @@ Value Emitter::collection(const RuntimeNode& node, const Values& args) {
         valid = b.CreateAnd(valid, inRange(count, b.CreateSub(extent, safe), true));
         index = b.CreateSelect(valid, index, b.getInt64(0));
         size = b.CreateSelect(valid, extend(count, 64), b.getInt64(0));
+    } else if (store) {
+        const auto& byte = args.at(2);
+        require(fits(byte, range(0, 255), node->loc), BadArgument);
+        storedByte = extend(byte, 8);
     }
     if (root || data.kind == Value::BufferView)
-        return bufferSlice(node, data, valid, index, size);
+        return bufferSlice(node, data, valid, index, size, storedByte);
     auto& element = data.type->args.back();
     auto* cell = storage(element, node->loc);
     if (sub) {
         auto* ptr = b.CreateGEP(cell, data.data, index);
         auto slice = Value{Value::View, ptr, false, size, ty(K::Name, "slice", {element}, "ebi")};
+        slice.localSequence = data.localSequence;
         if (name == "sub") {
             require(valid, BadArgument);
             return slice;

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 
+from llvm_frames import validate_frames
 from llvm_host import Host
 
 host = Host(sys.argv[1:])
@@ -49,6 +50,11 @@ for opt in ("O0", "O3"):
     run(ebi, "build", src / "rounds.ebi", "--backend", "llvm", "-" + opt, "--emit-llvm",
         "--opt-report", "--allocation-report", "-o", dest)
     abi = json.loads((dest / "rounds.abi.json").read_text())
+    frames = validate_frames(abi, (dest / "rounds.before.ll").read_text())
+    for kind in ("allocation", "opt"):
+        report = json.loads((dest / f"rounds.{kind}.json").read_text())
+        for key in ("yields", "receives", "invokes"):
+            assert report[key] == abi[key], (kind, key)
     tails = [i for i in abi["invokes"] if i["tail"]]
     assert {i["target"] for i in tails} == {f"ebi_6_rounds_{f}_3" for f in
                                            ("run", "rotate", "step", "next", "turn", "relay")}
@@ -56,6 +62,9 @@ for opt in ("O0", "O3"):
     assert len(tails) == 6 and all("callback" not in i for i in tails)
     assert sum(".yield." in i["function"] for i in tails) == 4
     assert len(abi["yields"]) == 5 and len(abi["receives"]) == 1
+    assert sorted(s["live_bytes"] for s in abi["yields"]) == [1, 12, 12, 12, 12]
+    assert sorted(s["live_bytes"] for s in abi["invokes"] if not s["tail"]) == [1, 14, 14]
+    assert abi["receives"][0]["live_bytes"] == 6
     assert len(abi["stack_selection"]) == 6
     for choice in abi["stack_selection"]:
         assert not choice["no_suspend"] and choice["strategy"] == "process", choice
@@ -64,7 +73,8 @@ for opt in ("O0", "O3"):
     exe = out / ("run-" + opt)
     host.link(exe, out / "driver.o", dest / "rounds.o")
     keys = ("mode", "slot", "mutual", "rounds", "result", "saved_bytes", "timeouts",
-            "resumes", "pushes", "peak")
+            "resumes", "pushes", "peak", "parked_bytes", "frame_peak_bytes",
+            "frame_pushes", "frame_pops", "frame_grows", "frame_allocations")
     rows = [dict(zip(keys, map(int, row.split()), strict=True))
             for row in run(exe).splitlines()]
     assert len(rows) == 24
@@ -74,7 +84,20 @@ for opt in ("O0", "O3"):
                 group = [r for r in rows
                          if (r["mode"], r["slot"], r["mutual"]) == (mode, slot, mutual)]
                 assert {r["rounds"] for r in group} == {1, 10000, 100000}
-                assert len({r["saved_bytes"] for r in group}) == 1
+                child = (("run", "step"), ("rotate", "turn"))[slot][mutual]
+                caller = ("slot", "pair")[mutual]
+                parent = frames[f"ebi_6_rounds_{caller}_3"] if slot else 0
+                turn = frames[f"ebi_6_rounds_{child}_3"]
+                relay = frames["ebi_6_rounds_relay_3"] if slot and mutual else 0
+                for row in group:
+                    assert row["saved_bytes"] == 0 and row["parked_bytes"] == parent + turn, row
+                    assert row["frame_peak_bytes"] == parent + max(turn, relay), row
+                    # Count the final zero-round activation, the optional caller
+                    # and one additional relay for every immediate timeout.
+                    calls = row["rounds"] + 1 + slot + row["timeouts"]
+                    assert row["frame_pushes"] == row["frame_pops"] == calls, row
+                # At 100,000 turns the process still reuses its initial segment.
+                assert len({r["frame_allocations"] for r in group}) == 1, group
     reports[opt] = rows
 assert reports["O0"] == reports["O3"]
 (out / "reschedule.json").write_text(json.dumps(reports, indent=2) + "\n")

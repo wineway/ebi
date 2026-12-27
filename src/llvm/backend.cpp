@@ -3,8 +3,12 @@
 #include "lower.hpp"
 #include "stack_contracts.hpp"
 #include "stack_variants.hpp"
+#ifdef EBI_NATIVE_BINDINGS
+#include "standalone.hpp"
+#endif
 #include "transfers.hpp"
 #include "updates.hpp"
+#include "variant_fusion.hpp"
 
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/InstIterator.h>
@@ -33,7 +37,10 @@ struct PreparedModule {
 
 struct Plan final : TargetPlan {
     unsigned level{2};
+    LoweringOptions lowering;
+    std::optional<HostInteger> host;
     bool ir{}, assembly{}, layout{}, allocation{}, optimization{}, versionLoops{true}, stack{}, cells{};
+    bool standalone{};
     std::string cpu{"x86-64"};
     std::string features;
     std::string runtime, linkInputs;
@@ -71,7 +78,9 @@ void check(const llvm::Module& module, const Loc& loc) {
         fail(loc, "E_LLVM_IR: LLVM rejected generated IR\n" + details);
 }
 
-void optimize(llvm::Module& module, llvm::TargetMachine& machine, unsigned level) {
+void optimize(llvm::Module& module, llvm::TargetMachine& machine, unsigned level,
+              llvm::json::Object& report, const Loc& loc) {
+    report["variant_fusion"] = llvm::json::Array{};
     if (!level)
         return;
     llvm::LoopAnalysisManager loops;
@@ -84,6 +93,11 @@ void optimize(llvm::Module& module, llvm::TargetMachine& machine, unsigned level
     passes.registerFunctionAnalyses(functions);
     passes.registerLoopAnalyses(loops);
     passes.crossRegisterProxies(loops, functions, scc, modules);
+    auto fusion = fuseVariants(module, functions);
+    if (!fusion.empty()) {
+        check(module, loc);
+        report["variant_fusion"] = std::move(fusion);
+    }
     const llvm::OptimizationLevel levels[] = {
         llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1, llvm::OptimizationLevel::O2,
         llvm::OptimizationLevel::O3};
@@ -101,7 +115,7 @@ void writeIr(const llvm::Module& module, const fs::path& path) {
 // Only these companions can be retired by a later build of the same
 // module. Never interpret a path read from an old report as a filename.
 constexpr const char* companions[] = {".before.ll",       ".ll",       ".s",  ".layout.json",
-                                      ".allocation.json", ".opt.json", ".so", ".link.json"};
+                                      ".allocation.json", ".opt.json", ".so", ".run", ".link.json"};
 
 std::string fileDigest(const fs::path& file) {
     return digest(readFile(file));
@@ -146,7 +160,8 @@ void requireWholeBatches(const RuntimeProgram& program, const fs::path& dir) {
         auto* root = value->getAsObject();
         if (!root)
             continue;
-        if (link && (root->getString("stage") != "linked ELF" ||
+        const bool standalone = link && root->getString("stage") == "standalone ELF";
+        if (link && !standalone && (root->getString("stage") != "linked ELF" ||
                      (root->getInteger("schema") == 1 && !root->get("members"))))
             continue;
         std::string_view suffix = link ? ".link.json" : ".abi.json";
@@ -157,8 +172,8 @@ void requireWholeBatches(const RuntimeProgram& program, const fs::path& dir) {
             // A linked object with no group must own the single-module image.
             // An absent or damaged marker on a secondary object is ambiguous.
             auto* inventory = root->getObject("companion_sha256");
-            const bool owns =
-                inventory && inventory->getString(".so") && inventory->getString(".link.json");
+            const bool owns = inventory && inventory->getString(".link.json") &&
+                              (inventory->getString(".so") || inventory->getString(".run"));
             if (touched &&
                 (root->get("linked_batch") || (root->get("link_inputs_sha256") && !owns)))
                 throw Error("E_OUTPUT_COLLISION: cannot identify linked batch in " + file);
@@ -183,8 +198,9 @@ void requireWholeBatches(const RuntimeProgram& program, const fs::path& dir) {
         if (!touched)
             continue;
         // No path read from a manifest is used to select a file for removal.
-        if (!members || members->size() != group.size() || group.size() < 2 || filename != name ||
-            (link && root->getInteger("schema") != 2) || !group.contains(owner) ||
+        if (!members || members->size() != group.size() || group.size() < (standalone ? 1u : 2u) ||
+            filename != name || (link && root->getInteger("schema") != (standalone ? 3 : 2)) ||
+            !group.contains(owner) ||
             !group.contains(name) || !std::ranges::includes(replacing, group))
             throw Error("E_OUTPUT_COLLISION: rebuild all members of the linked batch in " + file);
     }
@@ -249,7 +265,7 @@ FrameSizes inspectFrames(const fs::path& path) {
 }
 
 void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, const fs::path& path,
-                  bool probe, bool contextual) {
+                  bool probe, bool contextual, const HostInteger* host) {
     auto file = llvm::object::ObjectFile::createObjectFile(path.string());
     if (!file)
         fail(source.loc, "E_LLVM_ARTIFACT: " + llvm::toString(file.takeError()));
@@ -280,7 +296,8 @@ void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, co
             static const std::set<std::string> helpers{
                 "__divti3",    "__udivti3",     "__modti3",    "__umodti3",
                 "__floattisf", "__floatuntisf", "__floattidf", "__floatuntidf"};
-            if (!helpers.contains(name->str()) && !(contextual && runtimeSymbol(*name)))
+            if (!helpers.contains(name->str()) && !(contextual && runtimeSymbol(*name)) &&
+                !(host && *name == host->symbol))
                 fail(source.loc, "E_LLVM_ARTIFACT: unsupported external symbol " + name->str());
         } else if (*flags & llvm::object::SymbolRef::SF_Hidden) {
             if (!hidden.erase(name->str()))
@@ -311,6 +328,10 @@ public:
                           "ebi-v1",
                           {"controlled-entry", "checked-local", "strict-float"}};
 #ifdef EBI_WITH_RUNTIME
+#ifdef EBI_NATIVE_BINDINGS
+        if (!probe)
+            target.capabilities.insert("standalone-v1");
+#endif
         target.capabilities.insert("resources-v1");
         target.capabilities.insert("raw-buffers-v1");
         target.capabilities.insert("data-stack-v1");
@@ -351,13 +372,23 @@ public:
                  "E_LLVM_UNSUPPORTED: native resources require EBI_ENABLE_RUNTIME=ON");
 #endif
         auto link = options.nativeOptions.find("--link-runtime");
-        if (link != options.nativeOptions.end() && (probe || plan->stack || needsMailbox(program) ||
-                                                    options.nativeOptions.contains("--cpu")))
+        plan->standalone = options.nativeOptions.contains("--standalone");
+        if (plan->standalone) {
+            if (!target.capabilities.contains("standalone-v1") ||
+                link == options.nativeOptions.end() || options.nativeOptions.contains("--cpu") ||
+                options.nativeOptions.contains("--host-integer") || requiresUpdateBinding(program))
+                throw Error("E_LINK_UNSUPPORTED: --standalone requires --link-runtime on native "
+                            "baseline Linux x86-64 without host imports or mandatory updates");
+#ifdef EBI_NATIVE_BINDINGS
+            validateStandaloneEntry(program);
+#endif
+        } else if (link != options.nativeOptions.end() &&
+                   (probe || plan->stack || needsMailbox(program) || options.nativeOptions.contains("--cpu")))
             throw Error("E_LINK_UNSUPPORTED: use a heap/update batch, baseline CPU and "
                         "no native stack or mailbox");
         bool seenLevel = false;
         for (const auto& [flag, value] : options.nativeOptions) {
-            if (flag == "--link-runtime")
+            if (flag == "--link-runtime" || flag == "--standalone")
                 continue;
             if (flag == "--emit-llvm")
                 plan->ir = true;
@@ -371,6 +402,19 @@ public:
                 plan->optimization = true;
             else if (flag == "--no-loop-versioning")
                 plan->versionLoops = false;
+            else if (flag == "--no-sequence-fusion")
+                plan->lowering.sequenceFusion = false;
+            else if (flag == "--no-variant-layout")
+                plan->lowering.layout = false;
+            else if (flag == "--no-monad-normalization")
+                plan->lowering.normalize = false;
+            else if (flag == "--no-inline")
+                plan->lowering.allowInline = false;
+            else if (flag == "--host-integer") {
+                if (probe || needsContext(program) || link != options.nativeOptions.end())
+                    throw Error("E_LLVM_OPTION: --host-integer requires a context-free object build");
+                plan->host = hostInteger(value);
+            }
             else if (flag == "--cpu" && value == "native") {
                 auto host = llvm::Triple(llvm::sys::getDefaultTargetTriple());
                 if (host.getArch() != llvm::Triple::x86_64 || !host.isOSLinux())
@@ -432,7 +476,7 @@ public:
             add(".o");
             add(".abi.json");
             if (link != options.nativeOptions.end() && module.name == program.entry) {
-                add(".so");
+                add(plan->standalone ? ".run" : ".so");
                 add(".link.json");
             }
             if (plan->ir) {
@@ -450,13 +494,18 @@ public:
         }
         // Reject unsupported runtime shapes before staging any artifacts.
         auto machine = makeMachine(*plan);
+        bool usedHost{};
         for (const auto& source : program.modules) {
             auto context = std::make_unique<llvm::LLVMContext>();
             auto ir = std::make_unique<llvm::Module>(source.name, *context);
             ir->setTargetTriple(machine->getTargetTriple());
             ir->setDataLayout(machine->createDataLayout());
             auto report =
-                translate(program, source, *ir, probe, plan->versionLoops && plan->level >= 2);
+                translate(program, source, *ir, probe, plan->versionLoops && plan->level >= 2,
+                          plan->lowering, plan->host ? &*plan->host : nullptr);
+            if (plan->host)
+                if (auto* adapter = ir->getFunction(plan->host->symbol))
+                    usedHost |= adapter->isDeclaration() && !adapter->use_empty();
             check(*ir, source.loc);
             if (program.needsMemory)
                 plan->cells |= auditCells(program, *ir, false);
@@ -465,8 +514,10 @@ public:
             plan->prepared.emplace(
                 source.name, PreparedModule{std::move(context), std::move(ir), std::move(report)});
         }
+        if (plan->host && !usedHost)
+            throw Error("E_LLVM_OPTION: --host-integer must select a used external call");
         if (link != options.nativeOptions.end()) {
-            if (!plan->cells && updateReport(program).empty())
+            if (!plan->standalone && !plan->cells && updateReport(program).empty())
                 throw Error("E_LINK_UNSUPPORTED: --link-runtime requires cell operations or "
                             "a checked resource update");
             plan->runtime = runtimeArchive(link->second);
@@ -501,13 +552,15 @@ public:
                 protectProcessEntries(module);
             if (needsMailbox(program))
                 report["mailbox_abi"] = "ebi-atom-receive-v1";
+            if (module.getFunction("ebi_rt_v1_frame_cursor"))
+                report["frame_abi"] = "ebi-resident-frame-v1";
             if (plan.stack)
                 prepareStackContracts(program, module);
             check(module, source.loc);
             auto before = countSites(module);
             if (plan.ir)
                 writeIr(module, staging / (source.name + ".before.ll"));
-            optimize(module, *machine, plan.level);
+            optimize(module, *machine, plan.level, report, source.loc);
             check(module, source.loc);
             auto path = staging / (source.name + ".o");
             // Codegen mutates its input. Keep the IR intact while binding
@@ -541,6 +594,8 @@ public:
             }
             report["target"] = triple;
             report["abi"] = plan.target.abi + (needsContext(program) ? "+resources-v1" : "");
+            if (plan.host && !report.getArray("host_calls")->empty())
+                report["abi"] = report.getString("abi")->str() + "+host-integer-v1";
             if (auto* create = module.getFunction("ebi_rt_v1_view_create");
                 create && !create->use_empty())
                 report["abi"] = report.getString("abi")->str() + "+movable-bytes-v1";
@@ -575,6 +630,8 @@ public:
                     for (auto key : {"mailbox_abi", "receives", "yields", "invokes"})
                         extra[key] = report[key];
                 }
+                if (report.get("frame_abi"))
+                    extra["frame_abi"] = report["frame_abi"];
                 if (plan.stack) {
                     extra["stack_abi"] = report["stack_abi"];
                     extra["stack_sites"] = report["stack_sites"];
@@ -613,6 +670,11 @@ public:
                         {"unit", "static LLVM IR sites"},
                         {"before", std::move(before)},
                         {"loop_versions", report["loop_versions"]},
+                        {"sequence_fusion", report["sequence_fusion"]},
+                        {"sequence_loops", report["sequence_loops"]},
+                        {"variant_fusion", report["variant_fusion"]},
+                        {"variant_costs", report["variant_costs"]},
+                        {"binds", report["binds"]},
                         {"after", std::move(after)},
                         {"operations", report["operations"]},
                         {"reason", plan.level ? "LLVM default per-module pipeline with strict FP"
@@ -625,7 +687,24 @@ public:
         if (plan.runtime.empty())
             return;
         auto path = staging / (program.entry + ".link.json");
-        auto image = linkImage(program, staging, plan.runtime, plan.level);
+        llvm::json::Object image;
+#ifdef EBI_NATIVE_BINDINGS
+        if (plan.standalone) {
+            const auto& entry = plan.prepared.at(program.entry);
+            llvm::LLVMContext context;
+            llvm::Module adapter("ebi.start", context);
+            adapter.setTargetTriple(machine->getTargetTriple());
+            adapter.setDataLayout(machine->createDataLayout());
+            auto metadata = prepareStandaloneEntry(program, adapter, entry.report);
+            check(adapter, program.modules.front().loc);
+            TempDir temporary;
+            auto object = temporary.path() / "adapter.o";
+            generate(adapter, *machine, object, llvm::CodeGenFileType::ObjectFile);
+            image = linkStandalone(program, staging, plan.runtime, plan.level, plan.linkInputs,
+                                   readFile(object), std::move(metadata));
+        } else
+#endif
+            image = linkImage(program, staging, plan.runtime, plan.level);
         if (requiresUpdateBinding(program))
             reportLinkedUpdates(program, image, plan.linkInputs);
         writeReport(path, std::move(image));
@@ -651,15 +730,15 @@ public:
                         const fs::path& staging, ArtifactStage stage) const override {
         if (stage != ArtifactStage::Compile && stage != ArtifactStage::Object)
             throw Error("E_LLVM_ARTIFACT: the controlled ABI verifies relocatable objects only");
+        const auto& plan = dynamic_cast<const Plan&>(targetPlan);
         for (const auto& module : program.modules)
             verifyObject(program, module, staging / (module.name + ".o"), probe,
-                         needsContext(program));
+                         needsContext(program), plan.host ? &*plan.host : nullptr);
         // Reproduce the entire object from the immutable pre-optimization
         // input. This covers descriptors, strings, code, symbol visibility and
         // relocation addends. Never take the submitted reports as evidence.
-        const auto& plan = dynamic_cast<const Plan&>(targetPlan);
         bool batch = stage == ArtifactStage::Compile;
-        if (!plan.cells && !(batch && !updateReport(program).empty()))
+        if (!plan.standalone && !plan.cells && !plan.host && !(batch && !updateReport(program).empty()))
             return;
         TempDir reference;
         emit(program, targetPlan, reference.path());
@@ -668,16 +747,19 @@ public:
             if (!object && !batch)
                 continue;
             auto file = staging / path;
-            if (!fs::is_regular_file(fs::symlink_status(file)) ||
+            auto status = fs::symlink_status(file);
+            if (!fs::is_regular_file(status) ||
+                (path.extension() == ".run" && status.permissions() != fs::perms(0755)) ||
                 readFile(file) != readFile(reference.path() / path)) {
                 std::string code = !plan.runtime.empty() ? "E_LINK_ARTIFACT: "
+                                   : plan.host           ? "E_LLVM_ARTIFACT: "
                                    : plan.cells          ? "E_CELL_ARTIFACT: "
                                                          : "E_UPDATE_ARTIFACT: ";
                 throw Error(code + "missing or inconsistent checked artifact " + path.string());
             }
         }
         // Loading is limited to the private, independently emitted reference.
-        if (batch && !plan.runtime.empty())
+        if (batch && !plan.runtime.empty() && !plan.standalone)
             verifyImage(program, reference.path());
     }
 
@@ -693,7 +775,10 @@ public:
             std::vector<const char*> old;
             for (auto suffix : companions) {
                 fs::path file = module.name + suffix;
-                if (std::ranges::find(plan.artifacts, file) == plan.artifacts.end() &&
+                // An executable is also a possible user-supplied program.
+                // Establish ownership before either replacement or removal.
+                if ((file.extension() == ".run" ||
+                     std::ranges::find(plan.artifacts, file) == plan.artifacts.end()) &&
                     fs::exists(fs::symlink_status(dir / file)))
                     old.push_back(suffix);
             }
@@ -702,6 +787,7 @@ public:
             if (!fs::is_regular_file(status)) {
                 if (!fs::exists(status) &&
                     !fs::exists(fs::symlink_status(dir / (module.name + ".o"))) &&
+                    !fs::exists(fs::symlink_status(dir / (module.name + ".run"))) &&
                     !fs::exists(fs::symlink_status(dir / (module.name + ".link.json"))))
                     continue;
                 throw Error("E_OUTPUT_COLLISION: missing or invalid inventory " + abi.string());
@@ -716,12 +802,15 @@ public:
             auto* inventory = root ? root->getObject("companion_sha256") : nullptr;
             for (auto suffix : old) {
                 fs::path file = module.name + suffix;
+                auto actual = fs::symlink_status(dir / file);
                 if (!inventory || root->getString("module") != llvm::StringRef(module.name) ||
-                    !fs::is_regular_file(fs::symlink_status(dir / file)) ||
+                    !fs::is_regular_file(actual) ||
+                    (file.extension() == ".run" && actual.permissions() != fs::perms(0755)) ||
                     inventory->getString(suffix) != llvm::StringRef(fileDigest(dir / file)))
                     throw Error("E_OUTPUT_COLLISION: cannot retire unrecognized or modified file " +
                                 (dir / file).string());
-                retired.push_back(file);
+                if (std::ranges::find(plan.artifacts, file) == plan.artifacts.end())
+                    retired.push_back(file);
             }
         }
         return retired;

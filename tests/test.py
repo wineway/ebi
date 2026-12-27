@@ -39,17 +39,15 @@ ARITHMETIC = {
     "plus_r": "((ebi_add k_N 0) = k_N)",
     "plus_auto": "((ebi_add 0 k_N) = k_N)",
 }
-# These sources need proof translations outside the current language fragment.
-# The reference file checks their mathematical obligations independently.
-UNSUPPORTED = {
-    "identity": ("R01", "value type fun(() -> non_neg_integer())"),
-    "unary_ok": ("R01", "value type fun((non_neg_integer()) -> non_neg_integer())"),
-    "shape": ("R02", "value type true | false", "{1, 2, 3}", "{1, {2, 3}}"),
-    "shape_one": ("R02", "value type true | false", "{1}", "1"),
-    "shape_double": ("R02", "value type true | false", "{{1}}", "{1}"),
-    "shape_equal": ("R02", "value type true | false", "{1, {2, 3}}", "{1, {2, 3}}"),
-    "guarded": ("R03", "guarded clause in guarded:index/2"),
-    "precise": ("R03", "guarded clause in precise:index/2"),
+# Check the original total definitions against both the Rocq evaluation
+# and the executable entry. The guarded cases use an explicit host adapter.
+MODELS = {
+    "identity": ("R01", "0"),
+    "unary_ok": ("R01", "0"),
+    "shape": ("R02", "false", "{1, 2, 3}", "{1, {2, 3}}"),
+    "shape_one": ("R02", "false", "{1}", "1"),
+    "shape_double": ("R02", "false", "{{1}}", "{1}"),
+    "shape_equal": ("R02", "true", "{1, {2, 3}}", "{1, {2, 3}}"),
 }
 
 
@@ -64,15 +62,17 @@ def positions(path, token):
             yield f"{path.name}:{number}:{match.start() + 1}"
 
 
-def scalar_entry(s, module, value):
+def scalar_entry(s, module, value, boolean=False):
     """Link the generated native object and check the caller-owned result slot."""
     directory = s.work / "out"
     abi = json.loads((directory / f"{module}.abi.json").read_text())
     entry, = (e for e in abi["entries"] if e["function"] == f"{module}:main/0")
     payload = entry["payload"]
     require(entry["symbol"] == f"ebi_{len(module)}_{module}_main_0" and not entry["parameters"]
-            and entry["visibility"] == "external" and payload["bytes"] == 16, entry)
+            and entry["visibility"] == "external" and payload["bytes"] == (1 if boolean else 16), entry)
     integer = "__int128" if payload["type"] == "integer()" else "unsigned __int128"
+    if boolean:
+        integer = "uint8_t"
     actual = run_scalar(s.work, [directory / f"{module}.o"], f"""
 #include <cstdint>
 #include <cstdio>
@@ -142,25 +142,44 @@ def dependent(s):
             if group == "R01":
                 require(ir.count("apply :: non_neg_integer()") == 2, ir)
 
-    for name, (group, diagnostic, *shapes) in UNSUPPORTED.items():
-        headers = [CASES / "ext.hrl", CASES / "general.hrl"] if group == "R03" else []
-        with s.case(name, diagnostic, fixture(name), *headers):
+    for name, (group, expected, *shapes) in MODELS.items():
+        with s.case(name, expected, fixture(name)):
             s.record["group"] = group
             path = name + ".ebi"
-            error = s.run(s.ebi, "build", path, "-o", "out", "--dump-core", status=1)
-            require(f"{path}:" in error and "E_ROCQ_UNSUPPORTED: " + diagnostic in error, error)
-            require(not artifacts(s.work) and "rocq verified" not in error, error)
+            result = s.run(s.ebi, "verify", path, "--model", "--emit-rocq", "model.v",
+                           "--dump-core")
+            require(result.splitlines()[0] == expected, result)
+            model = (s.work / "model.v").read_text()
+            goals = evidence(result, model)
+            output = s.run(s.ebi, "build", path, "--dump-core", "--dump-runtime",
+                           "--emit-rocq", "generated.v", "-o", "out")
+            require((s.work / "generated.v").read_text() == model, output)
+            require(evidence(output, model) == goals, output)
+            ir = output.split("runtime-core entry=")[-1]
             if group == "R01":
-                require(f"in definition {name}:diff/1" in error and "0 = unknown" in error, error)
-            if group == "R02":
-                # Ordinary tuples must retain their exact arity and nesting in Runtime IR.
-                text = fixture(name).read_text().replace("-total([main/0]).", "")
-                s.input(path, text)
-                ir = s.run(s.ebi, "check", path, "--dump-runtime")
+                require(len(goals) >= 2 and ir.count("apply :: non_neg_integer()") == 2, output)
+                scalar_entry(s, name, 0)
+            else:
                 operands = re.findall(r"^        arg\[[01]\] .+? :: (.+?) value=", ir, re.M)
                 require("binary_op =:=" in ir and operands == shapes, ir)
-            if group == "R03":
-                require(re.search(r"\[external(\d+) >= 0\] \[external\1 < 1\].*external\1 < 1", error), error)
+                scalar_entry(s, name, int(expected == "true"), boolean=True)
+
+    for name in ("guarded", "precise"):
+        from llvm_host_integer import HOST, exercise
+        with s.case(name, "guarded index", fixture(name), CASES / "ext.hrl", CASES / "general.hrl"):
+            s.record["group"] = "R03"
+            output = s.run(s.ebi, "verify", name + ".ebi", "--dump-core",
+                           "--dump-runtime", "--emit-rocq", "generated.v")
+            require(evidence(output, (s.work / "generated.v").read_text()), output)
+            require(re.search(r"\[external(\d+) >= 0\] \[external\1 < 1\].*external\1 < 1",
+                              output), output)
+            require(f"rocq verified total {name}:index/2" in output, output)
+            release = s.run(s.ebi, "build", name + ".ebi", "-o", "out", *HOST, "-O2",
+                            "--emit-llvm", "--emit-rocq", "out/Model.v", "--dump-core")
+            model = (s.work / "out/Model.v").read_text()
+            require(model == (s.work / "generated.v").read_text() and evidence(release, model), release)
+            exercise(s.work, s.work / "out", name)
+            s.record["actual"] = "0 -> ok, 1 -> bad_index"
 
     for name, original in ARITHMETIC.items():
         with s.case(name, "42", fixture(name)):
@@ -196,17 +215,32 @@ def examples(s):
             core = s.run(s.ebi, "verify", name + ".ebi", "--model", "--dump-core",
                          "--emit-rocq", "generated.v")
             require(core.splitlines()[0] == "42" and evidence(core, (s.work / "generated.v").read_text()), core)
-    for name, reason in {
-        "client": "pattern matching or recursion in vectors:zip/2",
-        "families": "inductive definitions",
-        "payload": "pattern matching or recursion in payload:payload/1",
-        "sigma": "value type A",
-        "vectors": "pattern matching or recursion in vectors:append/2",
-    }.items():
-        extra = [EXAMPLES / "vectors.ebi"] if name == "client" else []
-        with s.case(name, reason, EXAMPLES / (name + ".ebi"), *extra):
-            error = s.run(s.ebi, "verify", name + ".ebi", "--model", status=1)
-            require("E_ROCQ_UNSUPPORTED: " + reason in error, error)
+    with s.case("vectors", "[{1,3},{2,2},{3,1}]", EXAMPLES / "vectors.ebi"):
+        core = s.run(s.ebi, "verify", "vectors.ebi", "--model", "--dump-core",
+                     "--emit-rocq", "generated.v")
+        require(core.splitlines()[0] == "[{1,3},{2,2},{3,1}]", core)
+        require(len(evidence(core, (s.work / "generated.v").read_text())) == 27, core)
+    with s.case("client", "checked dependency", EXAMPLES / "client.ebi", EXAMPLES / "vectors.ebi"):
+        core = s.run(s.ebi, "verify", "client.ebi", "--dump-core", "--emit-rocq", "generated.v")
+        require(evidence(core, (s.work / "generated.v").read_text()), core)
+        error = s.run(s.ebi, "verify", "client.ebi", "--model", status=1)
+        require("--model requires an exported -total runtime entry" in error, error)
+    with s.case("sigma", "{3,[2,3,5]}", EXAMPLES / "sigma.ebi"):
+        core = s.run(s.ebi, "verify", "sigma.ebi", "--model", "--dump-core",
+                     "--emit-rocq", "generated.v")
+        require(core.splitlines()[0] == "{3,[2,3,5]}" and "rocq verified total sigma:pack/1" in core,
+                core)
+        require(evidence(core, (s.work / "generated.v").read_text()), core)
+    for name, answer, symbols in [
+        ("families", "2", ("family families:chain/2", "total families:count/1")),
+        ("payload", "1", ("total payload:payload/1", "total payload:initial/1")),
+    ]:
+        with s.case(name, answer, EXAMPLES / (name + ".ebi")):
+            core = s.run(s.ebi, "verify", name + ".ebi", "--model", "--dump-core",
+                         "--emit-rocq", "generated.v")
+            require(core.splitlines()[0] == answer and all("rocq verified " + symbol in core
+                                                          for symbol in symbols), core)
+            evidence(core, (s.work / "generated.v").read_text())
 
 
 def repair(s):

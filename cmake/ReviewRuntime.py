@@ -20,7 +20,7 @@ RANLIB = "/usr/bin/llvm-ranlib-21"
 FLAGS = "-O3 -DNDEBUG -std=gnu++20 -fPIC -Wall -Wextra -Wpedantic -Wshadow".split()
 # Bind the complete review, including the set of required files. A partial
 # manifest must not silently remove a tool or header from the check.
-REVIEW = "cb618f7f863708da973ab90ae228aaa9478548e62c5ba3c2e264247b00da589b"
+REVIEW = "0e8f66b9f33dc3bab50a99d9dd774726208d6be35c193815bd339438b8e5da87"
 
 
 class Unreviewed(Exception):

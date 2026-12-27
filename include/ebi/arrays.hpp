@@ -5,6 +5,7 @@
 namespace ebi {
 // Resolved container types are ebi:array(N, T), ebi:slice(T) and ebi:slice(N, T).
 bool arrayContainer(const Ty& type);
+bool writableSlice(const Ty& type);
 bool needsArrays(const Ty& type);
 bool containsSlice(const Ty& type);
 bool arraySubtype(const Ty& source, const Ty& target);

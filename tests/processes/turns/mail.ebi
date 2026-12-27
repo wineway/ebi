@@ -1,0 +1,47 @@
+-module(mail).
+-export([main/0]).
+
+%% Each turn goes to the next runnable member. The grandchild outlives its
+%% parent, whose exception cannot unwind the root or retract earlier sends.
+-spec main() -> u32().
+main() ->
+    P = self(),
+    _Child = spawn(fun() -> child(P) end),
+    erlang:yield(),
+    erlang:yield(),
+    erlang:yield(),
+    erlang:yield(),
+    receive
+        child -> 1;
+        grandchild ->
+            receive
+                grandchild -> 2;
+                child ->
+                    receive
+                        child -> 3;
+                        grandchild ->
+                            receive
+                                grandchild -> 4;
+                                child -> receive grandchild -> 79 after 0 -> 5 end
+                            after 0 -> 6 end
+                    after 0 -> 7 end
+            after 0 -> 8 end
+    after 0 -> 9 end.
+
+-spec child(pid()) -> u32().
+child(P) ->
+    _Grand = spawn(fun() -> grandchild(P) end),
+    erlang:yield(),
+    P ! child,
+    erlang:yield(),
+    P ! child,
+    erlang:error(badarg).
+
+-spec grandchild(pid()) -> u32().
+grandchild(P) ->
+    P ! grandchild,
+    erlang:yield(),
+    P ! grandchild,
+    erlang:yield(),
+    P ! grandchild,
+    4.

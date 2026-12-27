@@ -1,6 +1,6 @@
 # Verifying Ebi programs with Rocq
 
-Ebi uses Rocq to verify [source propositions and total function definitions](proofs.md). To verify memory operations, select one Iris contract with `--verify-memory`. LLVM generates native objects and ABI reports. For ordinary programs with no outstanding proof obligations, the compiler skips the proof tools unless you request a model or memory contract. Running a compiled program requires no proof tools.
+Ebi uses Rocq to verify [source propositions and total function definitions](proofs.md). To verify memory operations, pass `--verify-memory FILE` for each Iris contract. LLVM generates native objects and ABI reports. For ordinary programs with no outstanding proof obligations, the compiler skips the proof tools unless you request a model or memory contract. Running a compiled program requires no proof tools.
 
 This page covers [tests you can rerun](#testing) and the [first verification results](#first-results). The RI0–RI9 work packages track the full scope and remaining work. See the [implementation status](status.md) for current coverage.
 
@@ -53,9 +53,48 @@ The first command prints `42` on the first line. Each `rocq kernel` entry lists 
 
 Natural number addition reduces on its second argument. Automatic proofs can use proven lemmas corresponding to the standard library. Reflexivity supplies only a proof of definitional equality. Unions of finite index types retain the full disjunction both in definitions and at call sites. Index subtraction requires a premise establishing a nonnegative result. Signed integer subtraction can produce negative values.
 
-The [pure proof regression tests](../tests/rocq_pure.py) cover arithmetic, explicit proofs, projections from dependent return values, and structural recursion on natural numbers in [properties](../examples/properties.ebi). By default, `--model` evaluates `main/0` in the first source module. Use `--entry NAME` to select another entry point. The entry point must be an exported total function that survives erasure and takes no arguments. Its result must be a natural number or a signed integer. The tests expect `42` from `properties:main/0`, `49` from the composition case, and `-2` from `5001-5003`.
+The [pure proof regression tests](../tests/rocq_pure.py) cover arithmetic, explicit proofs, projections from dependent return values, and structural recursion on natural numbers in [properties](../examples/properties.ebi). By default, `--model` evaluates `main/0` in the first source module. Use `--entry NAME` to select another entry point. The entry point must be an exported total function that survives erasure and takes no arguments. The model decoder checks the structure of each supported result, including tuple arity and dependent lengths. The tests expect `42` from `properties:main/0`, `49` from the composition case, and `-2` from `5001-5003`.
 
-RI4 does not yet cover full dependent pattern matching, vector recursion, general tuples, or callbacks. For example, `append/2` in [vectors](../examples/vectors.ebi) currently triggers `E_ROCQ_UNSUPPORTED`. The compiler issues no evidence of successful verification for these inputs.
+<a id="model-examples"></a>
+
+### Model examples
+
+Run `"$EBI" verify examples/vectors.ebi --model` and change the filename to try these examples.
+
+| Source | Value | What the proof checks |
+|---|---|---|
+| [arithmetic](../examples/arithmetic.ebi) | `42` | Natural arithmetic and erasure |
+| [properties](../examples/properties.ebi) | `42` | Definitions and structural recursion |
+| [vectors](../examples/vectors.ebi) | `[{1,3},{2,2},{3,1}]` | Append, finite indices, equal-length zip and pair boundaries |
+| [sigma](../examples/sigma.ebi) | `{3,[2,3,5]}` | The length in the first field constrains the second field |
+| [payload](../examples/payload.ebi) | `1` | A finite atom determines the payload type |
+| [families](../examples/families.ebi) | `2` | A two-constructor indexed chain and its structurally recursive count |
+
+[Total callback applications](../tests/rocq/callback_model.ebi) evaluate to `19`. The translation accepts named natural-valued callbacks of arity zero or one and retains the application at each source site. Tuple equality distinguishes a singleton tuple from its element and preserves nested field boundaries. The [checked package tests](../tests/rocq_dependent_interfaces.py) repeat translation and kernel checking with only the packaged definitions available.
+
+Model evaluation requires a supported total entry. General dependent pattern matching and arbitrary recursive families remain outside this subset. A successful model can still lack a native representation. For example, LLVM rejects a general dependent-pair result at the ABI boundary.
+
+<a id="interface-laws"></a>
+
+## Verifying Option and Result laws
+
+The [Choice](../examples/laws/choice.ebi) and [Outcome](../examples/laws/outcome.ebi) modules implement [the same Monad interface](../examples/laws/monad.ebi). Each opts in with a declaration such as `-lawful(monad, [option/1]).`. A plain behavior declaration alone does not request a proof.
+
+```sh
+out=build/checked-laws
+"$EBI" build examples/laws/use_laws.ebi -O2 -o "$out" \
+    --dump-core --dump-runtime --emit-llvm --emit-interface --emit-rocq "$out/Laws.v"
+c++ -std=c++20 examples/laws/main.cpp "$out"/*.o -o "$out/demo"
+"$out/demo"
+```
+
+For each instance, the model defines the type constructor, `pure`, `bind`, and the derived `map` and `ap`. It proves two functor laws, five applicative laws, three monad laws and two equations for the derived operations. This build checks 34 declarations in total. Inspect `Laws.v` to see how the two distinct failure branches are translated. Changing `pure(Value) -> {ok, Value}` to `pure(_) -> none` in Choice violates the left identity law and blocks publication.
+
+The [client](../examples/laws/use_laws.ebi) maps a named predicate and applies a [captured predicate](variants.md#local-callbacks-with-captures). The host checks 30 results. The [proofs](../spec/09-proof-erasure.md#interface-laws) quantify over pure total callbacks. They grant no permission to reorder or drop effects. Checked interfaces record the request and consumers repeat verification from source.
+
+## Verifying collection over any finite tuple
+
+The [worked example](tuple-expansion.md#proving-collection-for-arbitrary-lengths) uses `-lawful(tuple_all, [all/1]).` to check an actual generic function. The four laws quantify over values and heterogeneous type sequences. They cover field count, both directions of success and the exact first error. A single module may request this proof and the Monad laws together.
 
 ## Checking binding versions and conditional matches
 
@@ -91,18 +130,17 @@ The counterexample allocates `n`, so it triggers `E_MEMORY_PROOF` at line 6, col
 
 - The [model](../src/rocq/Reserve.v) covers one process, one local allocation, straight-line natural number arithmetic, success and failure branches, and cleanup on scope exit. Its inputs include the quota, other live objects, the size limit, and underlying failures. On success, both the returned amount and the actual capacity must equal `N+1`. The generation and identity must match, and exactly one release must restore the quota. The operation must succeed whenever the controlled conditions permit it. Failure must leave the original state intact and create no new owner.
 - The Iris adequacy theorem and a separate termination proof apply to this step model. After erasure, the compiler separately checks the operations, branches, exception edges, and actual cleanup plan in Runtime IR. The [source tests](../tests/rocq_reserve.py) check the contract and publication rollback. The [native host](../tests/rocq/reserve.cpp) exercises quotas, faults, and data preservation. A formal refinement proof for the actual allocator remains open.
-- `--verify-memory` accepts one manifest per invocation. Selecting the wrong operation site triggers `E_MEMORY_MANIFEST`. Control flow outside the template triggers `E_MEMORY_UNSUPPORTED`. The existing [v2 and v3 interfaces](interfaces.md) cannot carry this guarantee, so you cannot combine the option with `--emit-interface`.
+- Each `--verify-memory FILE` reads a single selection. Repeat the option to verify several entries in the same model. Selecting the wrong operation site triggers `E_MEMORY_MANIFEST`. Control flow outside the template triggers `E_MEMORY_UNSUPPORTED`. Combining the option with `--emit-interface` selects a [v4 or v5 package](interfaces.md#memory-replay). Each consumer checks all the requirements again.
 
-## Typed objects and buffer writes
+## Typed objects, buffer writes and snapshots
 
 The [runnable example](heap-updates.md) includes four more manifests. Each selects one checked entry point. Their source locations point to object allocation, whole-value replacement in an incoming object, a buffer write, and buffer allocation, respectively.
 
 ```sh
-for proof in swap replace write encode
-do
-    "$EBI" verify examples/heap/heap_demo.ebi --prover rocq \
-        --verify-memory "examples/heap/$proof.memory" --dump-core --dump-runtime
-done
+"$EBI" verify examples/heap/heap_demo.ebi --prover rocq \
+    --verify-memory examples/heap/swap.memory --verify-memory examples/heap/replace.memory \
+    --verify-memory examples/heap/write.memory --verify-memory examples/heap/encode.memory \
+    --dump-core --dump-runtime
 ```
 
 The [source and erasure checks](../src/rocq_storage.cpp) build a checked plan from the actual operations, bindings, transfers, cleanup, and branches. The [step semantics](../src/rocq/Storage.v) check normal and error results, strong normalization, final state, and events. The locations in the table refer to [heap_demo.ebi](../examples/heap/heap_demo.ebi).
@@ -118,9 +156,40 @@ The [source and erasure checks](../src/rocq_storage.cpp) build a checked plan fr
 
 Newly allocated storage must be disjoint from other live objects. For `cell-replace-v1` and `write-v1`, which operate on incoming objects, separation on entry is a prerequisite for establishing separation after execution. The report records this premise as `separation=if-disjoint-at-entry`.
 
-The [examples and counterexamples](../tests/rocq/StorageCases.v) cover a witness to success with sufficient quota, the wrong generation, the wrong owner, replacement of storage under the same handle, and missing cleanup on a match failure. The four templates cover one process, one owner, and a restricted sequence of operations. The `memory scope` markers `quota=logical` and `runtime=unbound` limit the proof to source semantics and logical quotas. Fields are represented as logical values. The [native object and shared library link checks](heap-updates.md#linked) run separately. General borrowing, transfers across suspension points, and full exception semantics remain planned for RI6.
+The [examples and counterexamples](../tests/rocq/StorageCases.v) cover a witness to success with sufficient quota, the wrong generation, the wrong owner, replacement of storage under the same handle, and missing cleanup on a match failure. The storage templates cover one process, one owner and a restricted sequence of operations. The `memory scope` markers `quota=logical` and `runtime=unbound` limit the proof to source semantics and logical quotas. Fields are represented as logical values. The [native object and shared library link checks](heap-updates.md#linked) run separately. General borrowing, transfers across suspension points, and full exception semantics remain planned for RI6.
 
 <a id="audit"></a>
+
+<a id="dynamic-ranges"></a>
+
+### Dynamic writes and independent snapshots
+
+```sh
+for name in write_at read_at write_mut slice_put
+do
+    "$EBI" verify "tests/rocq/$name.ebi" --verify-memory "tests/rocq/$name.memory" \
+        --dump-core --dump-runtime --emit-rocq "build/$name.v"
+done
+```
+
+[`write-at-v1`](../tests/rocq/write_at.ebi) binds the owner, unsigned 64-bit offset and data to three distinct arguments. Success commits the requested bytes and returns the same owner. The failure path drops the incoming owner once. The proof covers the full offset domain, including an empty write at the end of the buffer.
+
+[`read-at-v1`](../tests/rocq/read_at.ebi) borrows a buffer and takes an unsigned offset and length. The [permission model](../src/rocq/ReadPermissions.v) allows readers to split and rejoin shares while agreeing on the owner, generation and data. Reuniting all the read shares does not grant write or release authority. The operation checks bounds before initialization and initialization before obtaining a snapshot. Every exit preserves the borrowed owner. A successful snapshot remains independent of later writes and release.
+
+[`write-mut-v1`](../tests/rocq/write_mut.ebi) lends a `borrow_mut(buffer())` to a writer. The caller keeps the sole right to release the object. No read share or second writer can coexist with an active writer. A successful write returns `ok`, commits once and initializes exactly the written range. Bounds errors return `{error,bounds}` before the store. Store faults propagate as exceptions. Both failures return the unchanged permissions and contents. The [composed proof](../tests/rocq/StorageCases.v) uses the returned permissions to borrow the updated buffer for a read.
+
+[`slice-put-v1`](../tests/rocq/slice_put.ebi) selects `checked_sub_mut(B,O,N)` at `6:10`. On success, `put(S,I,V)` at `7:19` writes a byte. The proof checks the whole window before the relative index. For a five-byte input, selecting `O=1,N=3` and writing at `I=2` changes byte 3. Index 3 fails even though byte 4 exists. A missing byte inside the window fails before either store. All other bytes, the initialization mask, and the caller's disposal right stay unchanged. The [source and package tests](../tests/rocq_slice_contract.py) recover both operation sites and all six bindings after importing the module.
+
+The native suites for [owned writes](../tests/rocq_write_at.py), [snapshots](../tests/rocq_read_at.py), [borrowed writes](../tests/rocq_write_mut.py) and [exclusive views](../tests/rocq_slice_put.py) exercise ordinary and checked entries at O0–O3. The source proofs retain `runtime=unbound`. The constant-offset update checks for `in_place` and `no_copy` still apply separately.
+
+### Checking `try/after` cleanup
+
+```sh
+"$EBI" verify tests/rocq/cell_after.ebi --verify-memory tests/rocq/cell_after.memory \
+    --dump-core --dump-runtime --emit-rocq build/cell_after.v
+```
+
+[`cell-after-v1`](../tests/rocq/cell_after.ebi) allocates a four-byte cell containing `X` and evaluates `try ebi_heap:load(C) div N after ebi_heap:free(C) end`. Allocation failure never enters the protected expression. Once the cell exists, a load fault takes precedence over division by zero. The result or error waits for the explicit free, which restores the available quota. The [proof](../src/rocq/Storage.v) checks the intermediate steps, the unsigned quotient bound, the identity of the released object and the caller's remaining objects. This contract assumes that freeing a valid owned cell succeeds. Additional handlers and cleanup across suspension points are outside this template.
 
 ## Verification and publication
 
@@ -169,7 +238,7 @@ ctest --preset iris -R '^(iris_llvm_reserve|iris_storage|iris_cell_replace|rocq_
 
 - The [capacity and cleanup tests](../tests/rocq_native.py) generate LLVM objects for both the positive example and the counterexample at `-O3`. The positive example requires an Iris contract. The first run of the counterexample checks only the numeric specification. With a quota of 8 bytes and 1 byte already holding `42`, `reserve(7)` in the positive example should return `enomem`. The counterexample allocates only 7 bytes but reports 8. The host links separately against the production and test runtimes to check the number of bytes zeroed, release counts, result slots, live data, and retries after faults. Adding the contract to the counterexample must prevent overwriting any file in the batch. In the pure proof configuration, `reserve_runtime` reruns the host checks using only the numeric specification.
 - The [storage operation tests](../tests/rocq_storage.py) compare source evidence, operation sites, objects, and ABI reports from one batch. Configurations that support native linking also check the object, runtime, and shared library hashes and the call sites. Both `encode-v1` cases allocate their own buffers. Native checks for these cases stop at the object and ABI.
-- The [proof erasure tests](../tests/rocq_erasure.py) check the order and count of two receives with preemptive scheduling enabled and disabled. The three input sets should produce `1`, `0`, and the timeout value `99`. Another case has LLVM reject a program containing `self/0` after its proof succeeds, confirming that the previous batch's model, object, and ABI report remain intact.
+- The [proof erasure tests](../tests/rocq_erasure.py) check two receives in order, with preemption enabled and disabled. They produce `1`, `0` and the timeout result `99`. An unsupported indirect recipient causes rollback after a successful proof. The [direct send test](../tests/llvm_self_send.py) executes `self() ! Atom` and the two calls in the original effectful callback.
 - The [batch publication tests](../tests/rocq_publication.py) cover path conflicts between the model and source files or existing artifacts, tool failures, proof failures, and successful updates of the model, object, ABI report, and checked interface together.
 
 <a id="first-results"></a>

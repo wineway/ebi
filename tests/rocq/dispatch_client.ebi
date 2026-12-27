@@ -1,0 +1,5 @@
+-module(dispatch_client).
+-export([main/0]).
+-total([main/0]).
+-spec main() -> non_neg_integer().
+main() -> dispatch:checked() + dispatch:ordinary().

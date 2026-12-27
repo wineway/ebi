@@ -2,7 +2,6 @@
 
 #include <cstdio>
 #include <memory>
-#include <thread>
 
 extern "C" int32_t ebi_9_cooperate_main_0(uint8_t*, ebi_rt_context*);
 
@@ -19,8 +18,8 @@ int main() {
         if (status != EBI_RESUME_WAITING || result != UINT8_MAX ||
             ebi_rt_v1_pending_kind(&kind, ctx) != EBI_RT_OK || kind != EBI_RT_PENDING_YIELD)
             return 1;
-        std::thread worker([&] { status = ebi_rt_v1_resume(&result, ctx); });
-        worker.join();
+        // The scheduler runs each turn on the system fiber that created the process.
+        status = ebi_rt_v1_resume(&result, ctx);
     }
     ebi_rt_mailbox_stats stats{};
     if (status != 0 || result != 7 || ebi_rt_v1_mailbox_stats(&stats, ctx) != EBI_RT_OK ||

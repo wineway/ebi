@@ -1,0 +1,88 @@
+-module(mutable_views).
+-ebi([arena]).
+-export([owned/4, regional/4, nested/4, extent/2, paired/1, recover/1]).
+-export_ebi([change/3]).
+
+%% Only [1,4) and [5,7) have been initialized.
+-spec owned(integer(), integer(), integer(), u8()) -> ok | {error, bounds}.
+owned(O, N, I, V) ->
+    {ok, B} = heap:alloc(8),
+    ok = ebi_mem:write(B, 1, <<10, 20, 30>>),
+    ok = ebi_mem:write(B, 5, <<40, 50>>),
+    case ebi_slice:checked_sub_mut(B, O, N) of
+        {ok, S} -> ebi_slice:put(S, I, V);
+        {error, bounds} -> {error, bounds}
+    end.
+
+%% B starts three bytes into the arena. Its indices must still be relative to B.
+-spec regional(integer(), integer(), integer(), u8()) -> ok | {error, atom()}.
+regional(O, N, I, V) ->
+    arena 11 of A ->
+        {ok, _} = arena:zalloc(A, 3),
+        {ok, B} = arena:alloc(A, 8),
+        ok = ebi_mem:write(B, 1, <<10, 20, 30>>),
+        ok = ebi_mem:write(B, 5, <<40, 50>>),
+        {ok, End} = ebi_slice:checked_sub_mut(B, 8, 0),
+        0 = ebi_slice:length(End),
+        {error, bounds} = ebi_slice:put(End, 0, V),
+        case ebi_slice:checked_sub_mut(B, O, N) of
+            {ok, S} -> ebi_slice:put(S, I, V);
+            {error, bounds} -> {error, bounds}
+        end
+    end.
+
+%% The backing buffer extends past S on both sides.
+-spec nested(integer(), integer(), integer(), u8()) -> ok | {error, bounds}.
+nested(O, N, I, V) ->
+    {ok, B} = heap:zalloc(8),
+    {ok, S} = ebi_slice:checked_sub_mut(B, 2, 3),
+    case ebi_slice:checked_sub_mut(S, O, N) of
+        {ok, T} -> change(T, I, V);
+        {error, bounds} -> {error, bounds}
+    end.
+
+-spec change(borrow_mut(slice(u8())), integer(), u8()) -> ok | {error, bounds}.
+change(S, I, V) -> ebi_slice:put(S, I, V).
+
+-spec extent(integer(), integer()) -> {ok, usize()} | {error, bounds}.
+extent(O, N) ->
+    {ok, B} = heap:alloc(8),
+    ok = ebi_mem:write(B, 1, <<10, 20, 30>>),
+    case ebi_slice:checked_sub_mut(B, O, N) of
+        {ok, S} -> {ok, ebi_slice:length(S)};
+        {error, bounds} -> {error, bounds}
+    end.
+
+-spec stamp(borrow_mut(slice(3, u8())), u8()) -> ok | {error, bounds}.
+stamp(S, V) -> ebi_slice:put(S, 2, V).
+
+%% Interleave two adjacent loans, then read through a shared subview and
+%% restore write access to their parent after the last use of the subview.
+-spec paired(u8()) -> u8().
+paired(V) ->
+    {ok, B} = heap:zalloc(8),
+    {ok, S} = ebi_slice:checked_sub_mut(B, 1, 6),
+    {ok, L} = ebi_slice:checked_sub_mut(S, 0, 3),
+    {ok, R} = ebi_slice:checked_sub_mut(S, 3, 3),
+    {ok, E} = ebi_slice:checked_sub_mut(S, 6, 0),
+    0 = ebi_slice:length(E),
+    {error, bounds} = ebi_slice:put(E, 0, 255),
+    Alias = L,
+    ok = stamp(Alias, V),
+    ok = ebi_slice:put(R, 0, 29),
+    T = ebi_slice:sub(S, 1, 3),
+    Byte = ebi_slice:get(T, 1),
+    ok = ebi_slice:put(S, 1, Byte),
+    ebi_slice:get(S, 1).
+
+%% A failed check creates no child loan. Access to S is also valid after
+%% the successful branch finishes using its child.
+-spec recover(integer()) -> u8().
+recover(O) ->
+    {ok, B} = heap:zalloc(8),
+    {ok, S} = ebi_slice:checked_sub_mut(B, 3, 3),
+    ok = case ebi_slice:checked_sub_mut(S, O, 1) of
+        {ok, T} -> ebi_slice:put(T, 0, 12);
+        {error, bounds} -> ebi_slice:put(S, 0, 34)
+    end,
+    ebi_slice:get(S, 0).

@@ -21,9 +21,12 @@ void help() {
   --llvm-target NAME    Select an LLVM target (default linux-x86_64)
   -O0|-O1|-O2|-O3       LLVM optimization level (default -O2)
   --cpu native          Use the local CPU for a matching LLVM target
+  --host-integer M:F/0  Bind a synchronous external integer source for this build
   --emit-llvm           Save IR before and after optimization
-  --link-runtime FILE   Link a heap/update batch with this build's native runtime
-                        and verify the shared image before publication
+  --link-runtime FILE   Link with this build's native runtime. By default this
+                        creates a checked heap/update shared image.
+  --standalone          With --link-runtime, publish an executable for the
+                        entry module's public main/0 (scalar result)
   --verify-only         Recheck the existing linked batch in DIR without publishing.
                         Repeat the original build and --link-runtime options.
                         --emit-interface and in-batch --emit-rocq compare files.
@@ -32,6 +35,10 @@ void help() {
   --layout-report | --opt-report
                         Save the corresponding LLVM report(s)
   --no-loop-versioning  Keep the checked loop for LLVM comparisons
+  --no-sequence-fusion  Run mapping, filtering and reduction in separate stages
+  --no-variant-layout   Disable private and local variant layouts
+  --no-monad-normalization  Keep the original control flow for binds
+  --no-inline           Keep ordinary native calls out of line
   --dump-core           Print typed Core and source locations
   --dump-runtime        Print runtime Core after proof erasure
   --no-partial-specialization
@@ -41,8 +48,11 @@ void help() {
   --prover rocq         Check proof obligations with Rocq (default)
   --emit-rocq FILE      Save the Rocq translation in a .v file
   --verify-memory FILE  Require one Iris contract (reserve-v1, cell-swap-v1,
-                        cell-replace-v1, write-v1 or encode-v1). Cannot be
-                        combined with --emit-interface.
+                        cell-replace-v1, write-v1, write-at-v1, read-at-v1,
+                        write-mut-v1, slice-put-v1, cell-after-v1 or encode-v1).
+                        Repeat for multiple entries. --emit-interface
+                        records every request for mandatory
+                        replay when importing or requiring the package.
   --model               Evaluate the verified entry (verify only)
   --entry NAME          Choose the exported zero-argument model entry (default main)
 
@@ -77,7 +87,7 @@ Options parseArgs(int argc, char** argv) {
             return argv[i];
         };
         if ((s == "--backend" || s == "--llvm-target" || s == "--entry" || s == "--prover" ||
-             s == "--emit-rocq" || s == "--verify-memory" || s == "--verify-only") &&
+             s == "--emit-rocq" || s == "--verify-only" || s == "--standalone") &&
             !singleOptions.insert(s).second)
             throw Error("duplicate option " + s);
         if (s == "-o")
@@ -93,10 +103,14 @@ Options parseArgs(int argc, char** argv) {
         } else if (s == "--llvm-target")
             opts.llvmTarget = value();
         else if (s == "--emit-llvm" || s == "--emit-asm" || s == "--profile-generate" ||
-                 s == "--no-loop-versioning" || s == "--opt-report" || s == "--layout-report" ||
+                 s == "--no-loop-versioning" || s == "--no-sequence-fusion" ||
+                 s == "--no-variant-layout" || s == "--standalone" ||
+                 s == "--no-monad-normalization" || s == "--no-inline" ||
+                 s == "--opt-report" || s == "--layout-report" ||
                  s == "--allocation-report" || s == "-O0" || s == "-O1" || s == "-O2" || s == "-O3")
             opts.nativeOptions.emplace(s, "");
-        else if (s == "--cpu" || s == "--lto" || s == "--profile-use" || s == "--link-runtime") {
+        else if (s == "--cpu" || s == "--lto" || s == "--profile-use" || s == "--link-runtime" ||
+                 s == "--host-integer") {
             if (!opts.nativeOptions.emplace(s, value()).second)
                 throw Error("duplicate option " + s);
         } else if (s == "--entry")
@@ -108,7 +122,7 @@ Options parseArgs(int argc, char** argv) {
         } else if (s == "--emit-rocq")
             opts.rocqFile = value();
         else if (s == "--verify-memory")
-            opts.memoryFile = value();
+            opts.memoryFiles.emplace_back(value());
         else if (s == "--emit-interface")
             opts.emitInterface = true;
         else if (s == "--verify-only")
@@ -205,7 +219,7 @@ int main(int argc, char** argv) try {
     }();
     bool emit = options.action == "build" || options.emitInterface;
     // Memory contracts also cover the actual cleanup edges after erasure.
-    const auto runtime = emit || options.dumpRuntime || !options.memoryFile.empty()
+    const auto runtime = emit || options.dumpRuntime || !checked.memoryPlans().empty()
                              ? std::optional{lower(checked)}
                              : std::nullopt;
     // Keep the model on the first line when it accompanies Core or IR dumps.
@@ -222,9 +236,14 @@ int main(int argc, char** argv) try {
         options.linkInputs = checked.linkInputs(options);
         int result =
             build(*runtime, options, library ? &*library : nullptr, &program.packages->sources);
-        if (options.verifyOnly && !result)
-            std::cout << "verified linked batch " << runtime->entry
-                      << " (read-only, sealed image loaded, future_loads=unbound)\n";
+        if (options.verifyOnly && !result) {
+            if (options.nativeOptions.contains("--standalone"))
+                std::cout << "verified standalone batch " << runtime->entry
+                          << " (read-only, private dependencies checked, future_loads=unbound)\n";
+            else
+                std::cout << "verified linked batch " << runtime->entry
+                          << " (read-only, sealed image loaded, future_loads=unbound)\n";
+        }
         return result;
     }
     if (options.action == "verify" && !options.model)

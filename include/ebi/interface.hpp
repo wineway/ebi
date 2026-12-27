@@ -5,6 +5,18 @@
 namespace ebi {
 class Verified;
 struct RuntimeProgram;
+namespace rocq {
+struct MemoryPlan;
+}
+using MemoryPlans = std::vector<std::shared_ptr<const rocq::MemoryPlan>>;
+
+// A replay request selects obligations. Only verification of the actual
+// definitions can produce evidence for lowering.
+struct MemoryRequest {
+    std::string selection, binding;
+    bool operator==(const MemoryRequest&) const = default;
+};
+MemoryRequest memoryRequest(const rocq::MemoryPlan& plan);
 
 // Portable libraries carry definitions for private linking, specialization
 // and proof replay. The summary is an assertion to validate, never authority
@@ -19,6 +31,7 @@ struct ImportedInterface {
     std::string entry, summary;
     std::set<std::string> modules;
     bool storage{};
+    std::vector<MemoryRequest> memory;
 };
 // A portable package flattens header names. Loose builds can load different
 // headers with the same basename, so keep the resolved edges until publication.
@@ -41,6 +54,7 @@ struct InterfaceState {
     // a different caller's scope when comparing library contracts.
     std::map<std::pair<std::string, Key>, Ty> publicTypes;
     std::vector<ImportedInterface> imports;
+    MemoryPlans replay;
     // Older packages cannot receive partially initialized arguments.
     // Remember this per module when flattening a library into a new one.
     std::set<std::string> legacyBufferInputs;
@@ -59,5 +73,5 @@ std::string dumpInterfaces(const Program& program);
 InterfaceFile emitInterface(const Verified& program);
 std::string exportedContracts(const Program& program, const Module& module);
 void verifyRetainedInterface(const RuntimeProgram& program, const fs::path& path,
-                             const InterfaceSources& sources);
+                             const InterfaceSources& sources, bool replacing = false);
 } // namespace ebi

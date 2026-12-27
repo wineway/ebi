@@ -1,0 +1,16 @@
+-module(launch).
+-export([main/0]).
+
+%% Both the yield and the receive hold a root to the same movable object.
+-spec main() -> u32().
+main() ->
+    B = gc:hint(<<9,0,7,3>>),
+    true = erlang:yield(),
+    {ok,H} = heap:zalloc(4),
+    ok = ebi_mem:write(H,0,B),
+    receive
+        missing -> 911
+    after 25 ->
+        ok = ebi_mem:free(H),
+        case byte_size(B) of 4 -> 73; _ -> 0 end
+    end.

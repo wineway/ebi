@@ -1,0 +1,25 @@
+-module(family_cases).
+-export([measure/1, empty/0, one/0, many/0, symbols/0, cross/0]).
+-inductive([strand/2]).
+-type strand(E, L) :: ebi:ctor({next, E, strand(E, K)}, strand(E, ebi:add(K, 1)))
+                    | ebi:ctor(stop, strand(E, 0)).
+
+-total([measure/1, empty/0, one/0, many/0, symbols/0, cross/0]).
+-spec measure(strand(T, M)) -> ebi:nat(M).
+measure({next, _, R}) -> measure(R) + 1;
+measure(stop) -> 0.
+
+-spec empty() -> ebi:nat(0).
+empty() -> measure(stop).
+
+-spec one() -> ebi:nat(1).
+one() -> measure({next, -37, stop}).
+
+-spec many() -> ebi:nat(4).
+many() -> measure({next, 0, {next, -5, {next, 107, {next, 8, stop}}}}).
+
+-spec symbols() -> ebi:nat(2).
+symbols() -> measure({next, orange, {next, plum, stop}}).
+
+-spec cross() -> ebi:nat(1).
+cross() -> families:count({link, 2, nil}).

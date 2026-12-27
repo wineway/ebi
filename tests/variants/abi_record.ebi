@@ -1,0 +1,11 @@
+-module(abi_record).
+-export([read/1]).
+-record(packet, {small :: ebi:u8(), wide :: ebi:i32()}).
+-layout(packet, native).
+
+%% An explicit record keeps its declared field order across a private call.
+-spec read(#packet{}) -> ebi:i64().
+read(P) -> sum(P).
+
+-spec sum(#packet{}) -> ebi:i64().
+sum(#packet{small = B, wide = I}) -> I + B.

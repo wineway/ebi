@@ -152,21 +152,36 @@ def main():
     shadowed = shadowed.replace("use(_) ->", "use(_,_) ->")
     # Keep the original family, callback and unrecoverable-index examples
     # isolated so a failure in one translation cannot mask another.
-    for name, module, source, loc in [
-        ("indexed", "indexed", INDEXED, "6:7"),
-        ("callbacks", "callbacks", CALLBACKS, "4:7"),
-        ("families", "families", (ROOT.parent / "examples/families.ebi").read_text(), "5:7"),
-        ("private", "latent", LATENT.replace("-export(", "-export_ebi("), "4:7"),
-        ("unrecoverable", "latent", LATENT, "4:7"),
-        ("constructor_scope", "latent", shadowed, "4:7"),
+    for name, module, source, loc, alias in [
+        ("indexed", "indexed", INDEXED, "8:7", "slot/1"),
+        ("private", "latent", LATENT.replace("-export(", "-export_ebi("), "4:7", "phantom/1"),
+        ("unrecoverable", "latent", LATENT, "4:7", "phantom/1"),
+        ("constructor_scope", "latent", shadowed, "4:7", "phantom/1"),
     ]:
         with s.case(name, "E_ROCQ_UNSUPPORTED"):
             filename = f"{module}.ebi"
             s.input(filename, source)
             error = s.run(args.ebi, "build", filename, "-o", "out", status=1)
-            require(f"{filename}:{loc}: error: E_ROCQ_UNSUPPORTED: inductive definitions" in error,
-                    error)
+            require(f"{filename}:{loc}: error: E_ROCQ_UNSUPPORTED: "
+                    f"expected a linear indexed family {alias}" in error, error)
             require(not artifacts(s.work), "unsupported family published native artifacts")
+
+    # The linear family has kernel evidence. Its dependent fields still
+    # cannot be validated at a native entry, including inside a callback.
+    for module, source, loc, entry in [
+        ("callbacks", CALLBACKS, "8:13", "bound/1"),
+        ("families", (ROOT.parent / "examples/families.ebi").read_text(), "9:13", "count/1"),
+    ]:
+        with s.case(module, "E_EXPORT"):
+            filename = f"{module}.ebi"
+            s.input(filename, source)
+            error = s.run(args.ebi, "build", filename, "--emit-rocq", "generated.v",
+                          "--dump-core", "-o", "out", status=1)
+            require(f"{filename}:{loc}: error: E_EXPORT: LLVM cannot validate dependent fields" in error
+                    and f"at {module}:{entry}" in error, error)
+            require("rocq verified family " + module + ":chain/2 by ei_" in error, error)
+            require(evidence(error, (s.work / "generated.v").read_text()), error)
+            require(not artifacts(s.work), "unsupported ABI published native artifacts")
     return s.save()
 
 

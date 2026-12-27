@@ -1,0 +1,21 @@
+-module(choice).
+-behaviour(applicative, [choice/1]).
+-export_type([choice/1]).
+-type choice(A) :: {keep,A} | {fail,atom()}.
+-export_ebi([pure/1,ap/2]).
+
+-spec mark(u32()) -> ok.
+mark(N) ->
+    {ok,B} = heap:zalloc(N),
+    ebi_mem:free(B).
+
+-spec pure(A) -> choice(A).
+pure(X) -> mark(5), {keep,X}.
+
+%% A later failure replaces an earlier one. Every branch is observable.
+-spec ap(choice(fun((A) -> B)), choice(A)) -> choice(B).
+ap(_,{fail,abort}) -> mark(9), erlang:error(badarith);
+ap(_,{fail,bad}) -> mark(4), erlang:error(badarg);
+ap(_,{fail,R}) -> mark(7), {fail,R};
+ap({fail,R},_) -> mark(8), {fail,R};
+ap({keep,F},{keep,X}) -> mark(6), {keep,F(X)}.

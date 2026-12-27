@@ -19,6 +19,8 @@ This chapter draws on `approved-plan.md`, section 2 (lines 108–180, 218–234,
 
 A dependent function (Π) allows the result type to vary with the input value. A dependent pair (Σ) packages a value with data whose type depends on that value. Matching the first component must narrow the type of the second using the same binding. The compiler may erase proofs, types, and indices used only statically. It must retain all fields needed at runtime.
 
+A vector model may represent `vec(N, A)` by a list of elements of type `A` paired with evidence that its length is `N`. Recursion on the tail must establish the new length. Indexing requires a proof for the same vector and the same index. Eliminate an empty-vector lookup by contradiction from its `fin(0)` premise. When matching two vectors with a shared length, prove each unequal-length branch impossible before omitting it. An impossible branch supplies no default element.
+
 ## Shared lengths and coverage
 
 ```erlang
@@ -102,5 +104,7 @@ A [local allocation contract](05-ownership.md#memory-contract) additionally requ
 ## Universes, induction, and heterogeneous fields
 
 The dependent type system distinguishes propositions from a hierarchy of type universes. In Rocq notation, if a constructor `M : Type@{u} -> Type@{v}` accepts `A : Type@{u}`, then `M A : Type@{v}`. This is a modeling requirement for V2.3. Both `M(A)` and `ebi:app(M, A)` preserve the same quantifier scope, argument order, and universe levels. Ordinary V1 higher-kinded types require no explicit universe annotations.
+
+The first dependent models cover three forms. A length-indexed pair carries a natural witness and a vector with a proof that its actual length equals that witness. A closed type function over atom alternatives returns a type for every alternative. Its dependent consumer returns a value at the index selected by its argument. A linear indexed family has one empty constructor at zero and one nonempty constructor carrying an element and a strictly smaller tail at the preceding index. Translation must check the actual parameters, constructor identities, field order, indices, branch results and recursive calls. A definition outside these forms still requires a faithful model before verification can succeed.
 
 Users declare inductive families with `-inductive`. They support dependent pattern matching, structural recursion, and well-founded recursion with a termination proof. An ordered sequence of types indexes a heterogeneous tuple. The compiler must preserve the length, positions, and dependent fields, and recursion may follow the structure of the sequence. The language plan does not yet give a full grammar for universe annotations, dependent pair construction, or `-inductive` declarations. The mathematical notation here is illustrative and does not imply that the parser accepts it as source code.

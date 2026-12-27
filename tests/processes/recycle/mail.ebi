@@ -1,0 +1,28 @@
+-module(mail).
+-export([main/0]).
+
+%% Reusing the last process slot must not alias the old PID to the new one.
+-spec main() -> u32().
+main() ->
+    P = self(),
+    Old = spawn(fun() -> first(P) end),
+    receive
+        done ->
+            Next = spawn(fun() -> second(P) end),
+            Old ! stale,
+            Next ! fresh,
+            receive
+                ok -> 64;
+                reused -> 65
+            after 250 -> 66 end
+    after 250 -> 67 end.
+
+-spec first(pid()) -> u32().
+first(P) -> P ! done, 1.
+
+-spec second(pid()) -> u32().
+second(P) ->
+    receive
+        stale -> P ! reused, 0;
+        fresh -> P ! ok, 1
+    end.

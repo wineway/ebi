@@ -139,7 +139,7 @@ def tamper_cleanup(level):
     # edited module must be valid LLVM, then fail the independent audit.
     for edit, reason in [
             ("add i32 0, 0", "exit skips after"),
-            (re.sub(r"i64 %\d+", "i64 0", call), "wrong owner in after"),
+            (re.sub(r"i64 %[\w.]+", "i64 0", call), "wrong owner in after"),
             (call + "\n  %duplicate = " + call, "changed cell operation"),
             (call + "\n  br label %again\nagain:\n  %duplicate = " + call,
              "repeated cell operation")]:
@@ -204,7 +204,8 @@ def execute(level):
     if level == 2:
         saved = artifacts(dest)
         source = root / "typed_counter.ebi"
-        source.write_text(modules[0].read_text().replace("swap(41, 42).", "self() ! step, swap(41, 42)."))
+        source.write_text(modules[0].read_text().replace(
+            "swap(41, 42).", "Pid = self(), Pid ! {step, 1}, swap(41, 42)."))
         run(EBI, "build", source, "--backend", "llvm", "--emit-interface", "--emit-llvm",
             "--allocation-report", "-o", dest, reject="E_LLVM_UNSUPPORTED")
         assert artifacts(dest) == saved

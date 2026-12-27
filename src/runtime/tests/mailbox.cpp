@@ -56,6 +56,24 @@ ebi_rt_stack_stats stack(Context* ctx) {
     return s;
 }
 
+// Run on a foreign thread while the owner is waiting for this probe to finish.
+void rejectExecution(Context* ctx) {
+    const auto before = stats(ctx);
+    const auto kind = pendingKind(ctx);
+    CHECK(ebi_rt_v1_process_enter(ctx) == EBI_RT_NOT_OWNER);
+    CHECK(ebi_rt_v1_sync_enter(ctx, 2048, 64) == EBI_RT_NOT_OWNER);
+    alignas(16) uint64_t out[] = {111, 222};
+    CHECK(ebi_rt_v1_resume(out, ctx) == EBI_RESUME_NOT_OWNER);
+    CHECK(out[0] == 111 && out[1] == 222);
+    const auto after = stats(ctx);
+    CHECK(!std::memcmp(&before, &after, sizeof(before)) && pendingKind(ctx) == kind);
+}
+
+void rejectTakeover(Context* ctx) {
+    rejectExecution(ctx);
+    CHECK(ebi_rt_v1_context_exit(ctx) == EBI_RT_NOT_OWNER);
+}
+
 void report(std::ostream& stream, const char* name, Context* ctx) {
     const auto s = stats(ctx);
     CHECK(!s.pending && !s.queued && pendingKind(ctx) == EBI_RT_PENDING_NONE);
@@ -149,13 +167,34 @@ int32_t first(void* out, Context* ctx, const void* raw, uint32_t index) {
     return EBI_RESUME_WAITING;
 }
 
-void migration(std::ostream& stream) {
+void fixedOwner(std::ostream& stream) {
     Owner ctx;
+    const ebi_rt_stack_config config{4096, EBI_RT_MODE_NONPREEMPTIVE, 8192, 256, 0};
+    OK(ebi_rt_v1_stack_configure(ctx, &config));
+    std::thread beforeEntry(rejectExecution, ctx.ctx);
+    beforeEntry.join();
     OK(ebi_rt_v1_process_enter(ctx));
     Frame state{nullptr, 0, 42};
     OK(ebi_rt_v1_alloc(&state.handle, ctx, 8));
     OK(ebi_rt_v1_stack_push(&state.slot, ctx, 1, 1, nullptr));
     *static_cast<uint8_t*>(state.slot) = 21;
+    OK(ebi_rt_v1_process_leave(ctx));
+    // Releasing the execution interval never hands off private resources.
+    std::thread idle([&] {
+        rejectTakeover(ctx);
+        CHECK(ebi_rt_v1_stack_pop(ctx, state.slot) == EBI_RT_NOT_OWNER);
+        CHECK(ebi_rt_v1_drop(ctx, state.handle) == EBI_RT_NOT_OWNER);
+        CHECK(ebi_rt_v1_set_quota(ctx, 8192) == EBI_RT_NOT_OWNER);
+        ebi_rt_handle handle = 123;
+        CHECK(ebi_rt_v1_alloc(&handle, ctx, 8) == EBI_RT_NOT_OWNER && handle == 123);
+        ebi_rt_stats resources{};
+        OK(ebi_rt_v1_stats(&resources, ctx));
+        CHECK(resources.quota == 4096 && resources.live_handles == 1 &&
+              resources.active_bytes == 8);
+        CHECK(stack(ctx).frames == 1 && !stack(ctx).sync_depth);
+    });
+    idle.join();
+    OK(ebi_rt_v1_process_enter(ctx));
     char middle[] = "middle";
     const char* atoms[] = {"other", middle};
     uint32_t i = UINT32_MAX;
@@ -172,12 +211,14 @@ void migration(std::ostream& stream) {
     OK(ebi_rt_v1_send_atom(ctx, "survives"));
     CHECK(ebi_rt_v1_resume(&i, ctx) == EBI_RESUME_WAITING && i == UINT32_MAX);
     CHECK(stats(ctx).saved_bytes == sizeof(Frame));
-    OK(ebi_rt_v1_send_atom(ctx, "middle"));
-    std::thread worker([&] {
-        uint32_t next = 111;
-        CHECK(ebi_rt_v1_resume(&next, ctx) == EBI_RESUME_WAITING && next == 111);
+    std::thread sender([&] {
+        rejectTakeover(ctx);
+        OK(ebi_rt_v1_send_atom(ctx, "middle"));
+        rejectTakeover(ctx);
     });
-    worker.join();
+    sender.join();
+    CHECK(stats(ctx).queued == 2 && !stats(ctx).resumes && stats(ctx).saved_bytes == sizeof(Frame));
+    CHECK(ebi_rt_v1_resume(&i, ctx) == EBI_RESUME_WAITING && i == UINT32_MAX);
     CHECK(stats(ctx).resumes == 1 && stats(ctx).pending == 1);
     OK(ebi_rt_v1_send_atom(ctx, "again"));
     CHECK(ebi_rt_v1_resume(&i, ctx) == 0 && i == 43);
@@ -188,7 +229,7 @@ void migration(std::ostream& stream) {
     ebi_rt_stats resources{};
     OK(ebi_rt_v1_stats(&resources, ctx));
     CHECK(!resources.active_bytes && resources.implicit_drops == 1);
-    report(stream, "two_workers", ctx);
+    report(stream, "fixed_owner", ctx);
 }
 
 void deadlines(std::ostream& stream) {
@@ -204,7 +245,12 @@ void deadlines(std::ostream& stream) {
     }
     std::this_thread::sleep_for(70ms);
     // Both polls happen late. Only the message sent before expiry wins.
-    OK(ebi_rt_v1_send_atom(late, atom));
+    std::thread sender([&] {
+        OK(ebi_rt_v1_send_atom(late, atom));
+        rejectTakeover(early);
+        rejectTakeover(late);
+    });
+    sender.join();
     CHECK(ebi_rt_v1_resume(&i, early) == 0 && i == 0);
     CHECK(ebi_rt_v1_resume(&i, late) == 0 && i == 1);
     CHECK(stats(late).timeouts == 1 && poll(late, atom) == 0);
@@ -218,13 +264,15 @@ struct Race {
     void* slot{};
 };
 
-int32_t paused(void*, Context*, const void* raw, uint32_t index) {
+int32_t paused(void*, Context* ctx, const void* raw, uint32_t index) {
     CHECK(index == 0);
     Race* race{};
     std::memcpy(&race, raw, sizeof(race));
     race->entered.count_down();
     race->release.wait();
-    // Exit cannot retire the process stack while this worker is active.
+    // Owner exit defers retirement of the active callback's process stack.
+    OK(ebi_rt_v1_context_exit(ctx));
+    CHECK(stack(ctx).frames == 1);
     CHECK(*static_cast<uint8_t*>(race->slot) == 15);
     return 9;
 }
@@ -245,17 +293,14 @@ void cancellation(std::ostream& stream) {
         OK(ebi_rt_v1_send_atom(ctx, "unused"));
         if (active) {
             OK(ebi_rt_v1_send_atom(ctx, atom));
-            std::thread worker([&] {
-                uint32_t other = 44;
-                CHECK(ebi_rt_v1_resume(&other, ctx) == 9 && other == 44);
+            std::thread other([&] {
+                race->entered.wait();
+                rejectTakeover(ctx);
+                CHECK(stack(ctx).frames == 1 && stats(ctx).queued == 1);
+                race->release.count_down();
             });
-            race->entered.wait();
-            CHECK(ebi_rt_v1_resume(&out, ctx) == EBI_RESUME_NOT_OWNER);
-            CHECK(ebi_rt_v1_process_enter(ctx) == EBI_RT_NOT_OWNER);
-            OK(ebi_rt_v1_context_exit(ctx));
-            CHECK(stack(ctx).frames == 1);
-            race->release.count_down();
-            worker.join();
+            CHECK(ebi_rt_v1_resume(&out, ctx) == 9 && out == 55);
+            other.join();
         } else {
             OK(ebi_rt_v1_context_exit(ctx));
         }
@@ -310,6 +355,7 @@ void concurrentSenders(std::ostream& stream) {
     }
     std::array<std::thread, producers> threads;
     std::latch start(producers);
+    OK(ebi_rt_v1_process_enter(ctx));
     for (uint32_t i = 0; i < producers; ++i) {
         threads[i] = std::thread([&, i] {
             start.arrive_and_wait();
@@ -323,7 +369,6 @@ void concurrentSenders(std::ostream& stream) {
     // The scheduler can interleave senders freely. The sequence from each
     // individual sender must survive, with no duplicate or missing atoms.
     std::array<uint32_t, producers> seen{};
-    OK(ebi_rt_v1_process_enter(ctx));
     for (uint32_t n = 0; n < clauses.size(); ++n) {
         uint32_t i = UINT32_MAX;
         OK(ebi_rt_v1_receive(&i, ctx, clauses.data(), clauses.size(), 0, nullptr, 0, selected));
@@ -569,9 +614,13 @@ void nestedCalls(std::ostream& stream, bool queued, bool cancel) {
                 report(stream, "invoke_cancel", ctx);
                 return;
             }
-            OK(ebi_rt_v1_send_atom(ctx, phases[i]));
-            std::thread worker([&] { status = ebi_rt_v1_resume(&outputs[i + 1], ctx); });
-            worker.join();
+            std::thread sender([&] {
+                OK(ebi_rt_v1_send_atom(ctx, phases[i]));
+                rejectTakeover(ctx);
+            });
+            sender.join();
+            CHECK(stats(ctx).queued == 1 && stats(ctx).resumes == i);
+            status = ebi_rt_v1_resume(&outputs[i + 1], ctx);
         }
         for (unsigned i = 0; i < 5; ++i)
             CHECK(outputs[i] == 0);
@@ -617,8 +666,10 @@ void yielding(std::ostream& stream, uint64_t mode) {
     CHECK(pendingKind(ctx) == EBI_RT_PENDING_YIELD && stats(ctx).saved_bytes == sizeof(token));
     CHECK(ebi_rt_v1_process_enter(ctx) == EBI_RT_WAITING);
     uint32_t out = 42;
-    std::thread worker([&] { CHECK(ebi_rt_v1_resume(&out, ctx) == EBI_RESUME_WAITING); });
-    worker.join();
+    std::thread observer(rejectTakeover, ctx.ctx);
+    observer.join();
+    CHECK(pendingKind(ctx) == EBI_RT_PENDING_YIELD && !stats(ctx).resumes);
+    CHECK(ebi_rt_v1_resume(&out, ctx) == EBI_RESUME_WAITING);
     CHECK(out == 42 && pendingKind(ctx) == EBI_RT_PENDING_RECEIVE);
     CHECK(stats(ctx).queued == 1 && !stats(ctx).receives && !stats(ctx).timeouts);
     OK(ebi_rt_v1_send_atom(ctx, "ready"));
@@ -628,7 +679,7 @@ void yielding(std::ostream& stream, uint64_t mode) {
 }
 
 // Build a long chain one suspension at a time. Its final resume must
-// complete every caller iteratively on a single fresh worker stack.
+// complete every caller iteratively on the owner's stack.
 int32_t descend(void* out, Context* ctx, const void* state, uint32_t index);
 int32_t suspendChild(void*, Context* ctx, const void* state) {
     CHECK(ebi_rt_v1_yield(ctx, state, sizeof(uint32_t), descend) == EBI_RT_WAITING);
@@ -676,25 +727,27 @@ void activeCallExit(std::ostream& stream) {
         CHECK(ebi_rt_v1_yield(context, nullptr, 0, selected) == EBI_RT_WAITING);
         gate->entered.count_down();
         gate->release.wait();
+        OK(ebi_rt_v1_context_exit(context));
+        CHECK(stack(context).frames == 1 && stats(context).cancellations == 1);
         CHECK(*static_cast<uint8_t*>(child) == 19);
         return EBI_RESUME_WAITING;
     };
-    std::thread worker([&] {
-        OK(ebi_rt_v1_process_enter(ctx));
-        OK(ebi_rt_v1_stack_push(&race.slot, ctx, 4, 4, nullptr));
-        auto* address = &race;
-        uint32_t out = 22;
-        CHECK(ebi_rt_v1_invoke(&out, ctx, race.slot, &address, sizeof(address), start,
-                               unexpectedComplete) == EBI_RESUME_CLOSED);
-        CHECK(out == 22);
-        OK(ebi_rt_v1_process_leave(ctx));
+    std::thread other([&] {
+        race.entered.wait();
+        CHECK(pendingKind(ctx) == EBI_RT_PENDING_YIELD);
+        rejectTakeover(ctx);
+        CHECK(stack(ctx).frames == 1 && !stats(ctx).cancellations);
+        race.release.count_down();
     });
-    race.entered.wait();
-    CHECK(pendingKind(ctx) == EBI_RT_PENDING_YIELD);
-    OK(ebi_rt_v1_context_exit(ctx));
-    CHECK(stack(ctx).frames == 1 && stats(ctx).cancellations == 1);
-    race.release.count_down();
-    worker.join();
+    OK(ebi_rt_v1_process_enter(ctx));
+    OK(ebi_rt_v1_stack_push(&race.slot, ctx, 4, 4, nullptr));
+    auto* address = &race;
+    uint32_t out = 22;
+    CHECK(ebi_rt_v1_invoke(&out, ctx, race.slot, &address, sizeof(address), start,
+                           unexpectedComplete) == EBI_RESUME_CLOSED);
+    CHECK(out == 22);
+    OK(ebi_rt_v1_process_leave(ctx));
+    other.join();
     CHECK(!stack(ctx).frames && stack(ctx).exit_reclaims == 1);
     report(stream, "invoke_active_exit", ctx);
 }
@@ -771,7 +824,7 @@ int main(int argc, char** argv) {
     stream << "[\n";
     ordering(stream);
     stream << ",\n";
-    migration(stream);
+    fixedOwner(stream);
     stream << ",\n";
     deadlines(stream);
     cancellation(stream);

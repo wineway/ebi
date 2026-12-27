@@ -6,6 +6,8 @@ This specification defines the meaning of Ebi source programs, the static checks
 
 The **design reference** is the 1,815-line version of `approved-plan.md`. Lines 1–58 and 1532–1559 describe the overall scope. The opening of each chapter cites more specific passages in that separate document. The [implementation stages](#stages) below relate the language rules to the development sequence. The prototype can change. Its current syntax, file layout, and runtime limits do not constrain the specification. See [implementation status](../docs/status.md) to find out which target capabilities are available today.
 
+[Scheduling](11-runtime-interop.md#fiber-affinity) binds each process to exactly one system fiber for its entire lifetime. Several processes can share the same fiber. Schedulers must never steal work or transfer a process to another fiber. [Resident process frames](06-regions.md#resident-frames) hold live values across waits without packaging native locals. [Synchronous callees](06-regions.md#native-stack) can receive a native stack grant for nonescaping local objects even when their caller can suspend.
+
 ## A complete module
 
 ```erlang
@@ -69,6 +71,8 @@ The [`packet` module](10-library.md) distinguishes checked exports from host ent
 <a id="stages"></a>
 
 ## Implementation stages and open questions
+
+[Tagged tuple representations](04-numbers-layout.md#variants) preserve ordinary pattern matching. V1.3–V1.5 cover local representations, [static bind selection](03-generics.md#variant-bind), callback specialization and conditional matching. V1.6–V1.8 cover cleanup, suspension, [private calling conventions and artifact checks](11-runtime-interop.md#variant-abi). V2.5 checks that erasure preserves these observations.
 
 The [typed heap and update design](../docs/heap-updates.md) adds `ebi_heap:cell(T)` for use with ordinary `case`, binding versions written `X := E`, and conditional matching inside a block with `P ?= E`. The first controls storage and the second controls bindings. `in_place` and `no_copy` have independent acceptance criteria. Even if the syntax is available and the program runs, the compiler must check each mandatory guarantee against the selected target.
 

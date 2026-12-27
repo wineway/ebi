@@ -13,6 +13,8 @@ namespace ebi::aot {
 namespace {
 using Fn = llvm::Function;
 using Builder = llvm::IRBuilder<>;
+using Functions = std::set<Fn*>;
+using Variants = std::map<Fn*, Fn*>;
 
 std::vector<llvm::CallInst*> callsTo(Fn& fn, llvm::StringRef name) {
     std::vector<llvm::CallInst*> result;
@@ -33,12 +35,17 @@ void privateBody(Fn& fn, llvm::StringRef name) {
     fn.addFnAttr(llvm::Attribute::NoRedZone);
 }
 
+Fn* cloneBody(Fn& original, const llvm::Twine& name) {
+    llvm::ValueToValueMapTy mapping;
+    auto* copy = llvm::CloneFunction(&original, mapping);
+    privateBody(*copy, name.str());
+    return copy;
+}
+
 Fn* specialize(Fn& original, StackChoice& choice) {
     auto& module = *original.getParent();
     auto& context = module.getContext();
-    llvm::ValueToValueMapTy mapping;
-    auto* native = llvm::CloneFunction(&original, mapping);
-    privateBody(*native, choice.symbol + ".native");
+    auto* native = cloneBody(original, choice.symbol + ".native");
     choice.native = native->getName().str();
 
     Builder slots(&native->getEntryBlock(), native->getEntryBlock().begin());
@@ -97,15 +104,12 @@ void useProcess(llvm::CallInst& call) {
     llvm::removeUnreachableBlocks(*function);
 }
 
-// Find the allocation-free intermediate functions on paths between two
-// guarded functions. Only their callers inside a grant may bypass the inner
-// guard. The ordinary copies must still dispatch on their own budget.
-void linkNativeCalls(llvm::Module& module, std::map<Fn*, Fn*>& bodies,
-                     const std::set<Fn*>& intermediates) {
+// Walk backwards through direct callers to find the paths to a guard.
+Functions callersOf(const Variants& bodies, const Functions& intermediates) {
     std::vector<Fn*> work;
     for (const auto& [gate, _] : bodies)
         work.push_back(gate);
-    std::set<Fn*> routes;
+    Functions routes;
     for (size_t i = 0; i < work.size(); ++i)
         for (auto* use : work[i]->users())
             if (auto* call = llvm::dyn_cast<llvm::CallInst>(use)) {
@@ -115,9 +119,16 @@ void linkNativeCalls(llvm::Module& module, std::map<Fn*, Fn*>& bodies,
                     work.push_back(parent);
             }
 
+    return routes;
+}
+
+// Only callers inside a grant may bypass the inner guard and use its
+// native body. The ordinary copies still dispatch on their own budget.
+void linkNativeCalls(llvm::Module& module, Variants& bodies, const Functions& intermediates) {
+    auto routes = callersOf(bodies, intermediates);
     // Clone on first use in stable module and instruction order. A single
     // nested copy serves all callers; unrelated helpers stay unchanged.
-    work.clear();
+    std::vector<Fn*> work;
     for (auto& fn : module)
         if (auto it = bodies.find(&fn); it != bodies.end())
             work.push_back(it->second);
@@ -128,9 +139,7 @@ void linkNativeCalls(llvm::Module& module, std::map<Fn*, Fn*>& bodies,
                 continue;
             auto* target = call->getCalledFunction();
             if (routes.erase(target)) {
-                llvm::ValueToValueMapTy mapping;
-                auto* copy = llvm::CloneFunction(target, mapping);
-                privateBody(*copy, (target->getName() + ".nested").str());
+                auto* copy = cloneBody(*target, target->getName() + ".nested");
                 bodies.emplace(target, copy);
                 work.push_back(copy);
             }
@@ -139,6 +148,7 @@ void linkNativeCalls(llvm::Module& module, std::map<Fn*, Fn*>& bodies,
         }
     }
 }
+
 } // namespace
 
 StackChoices specializeStacks(const RuntimeProgram& program, llvm::Module& module) {
@@ -147,8 +157,8 @@ StackChoices specializeStacks(const RuntimeProgram& program, llvm::Module& modul
         return choices;
     auto summaries =
         analyzeSuspension(program, {.stackArrayTupleStores = true, .fixedArrayLoads = true});
-    std::map<Fn*, Fn*> bodies;
-    std::set<Fn*> intermediates;
+    Variants bodies;
+    Functions intermediates;
     std::map<std::string, std::vector<Fn*>> continuations;
     for (auto& fn : module) {
         auto [root, suffix] = fn.getName().split('.');
@@ -208,15 +218,16 @@ StackChoices specializeStacks(const RuntimeProgram& program, llvm::Module& modul
         }
     }
     // A nested synchronous call uses the outer grant. Its stack and work
-    // are included in the outer bounds. The process variant retains normal
-    // dispatch so a smaller synchronous subcall can still qualify.
+    // are included in the outer bounds. Calls from a waiting function or
+    // a resumed segment still reach the callee gate. A new grant covers
+    // only its own nonescaping objects and ends before the next wait.
     linkNativeCalls(module, bodies, intermediates);
     return choices;
 }
 
 // A host invocation pins the process until all raw accesses finish. Calls
 // from the same module keep using the existing body, not a reentrant host
-// entry. An asynchronous exit can retire a context during this interval.
+// entry. The owner leaves the interval before retiring the process stack.
 void protectProcessEntries(llvm::Module& module) {
     std::vector<Fn*> entries;
     for (auto& fn : module)

@@ -1,0 +1,91 @@
+%% First-order controls for the compiler frozen before native HKT support.
+%% Keep the same exported names and ABI so the same host checks both builds.
+-module(bind_events).
+-export([via_case/2, via_maybe/2, via_hkt/2, eager/3, custom/3, redirect/2, chain/2, owned/3]).
+-type result(A) :: {error, atom()} | {ok, A}.
+
+-spec mark(u32()) -> ok.
+mark(N) ->
+    {ok, B} = heap:zalloc(N),
+    ebi_mem:free(B).
+
+-spec input(i32(), i32()) -> result(i32()).
+input(Flag, I) ->
+    mark(1),
+    case Flag of
+        0 -> {error, missing};
+        1 -> {error, denied};
+        _ -> {ok, I}
+    end.
+
+-spec counted(i32()) -> result(boolean()).
+counted(I) ->
+    mark(4),
+    _ = 1 div I,
+    {ok, I > 0}.
+
+-spec via_case(i32(), i32()) -> result(boolean()).
+via_case(Flag, I) ->
+    case input(Flag, I) of
+        {ok, X} -> counted(X);
+        {error, Why} -> {error, Why}
+    end.
+
+-spec via_maybe(i32(), i32()) -> result(boolean()).
+via_maybe(Flag, I) ->
+    maybe {ok, X} ?= input(Flag, I), counted(X) end.
+
+-spec via_hkt(i32(), i32()) -> result(boolean()).
+via_hkt(Flag, I) -> via_case(Flag, I).
+
+-spec eager(i32(), i32(), i32()) -> result(boolean()).
+eager(Flag, I, D) ->
+    R = input(Flag, I),
+    mark(2),
+    _ = 1 div D,
+    case R of {error, Why} -> {error, Why}; {ok, X} -> counted(X) end.
+
+-spec finish(i32(), i32()) -> result(boolean()).
+finish(0, _) -> {error, missing};
+finish(1, _) -> {error, denied};
+finish(_, I) -> counted(I).
+
+-spec owned(i32(), i32(), i32()) -> result(boolean()).
+owned(Flag, I, D) ->
+    {ok, _B} = heap:zalloc(10),
+    mark(1), mark(2), _ = 1 div D,
+    finish(Flag, I).
+
+-spec custom(i32(), i32(), i32()) -> result(boolean()).
+custom(Flag, I, D) ->
+    mark(1), mark(2), _ = 1 div D, mark(3),
+    case Flag of
+        0 -> {error, translated};
+        _ -> counted(I), counted(I)
+    end.
+
+-spec redirect(i32(), i32()) -> result(boolean()).
+redirect(Flag, I) ->
+    case input(Flag, I) of
+        {ok, X} -> counted(X);
+        {error, _} -> {error, translated}
+    end.
+
+-spec chain(i32(), i32()) -> result(boolean()).
+chain(Flag, I) ->
+    case input(Flag, I) of
+        {error, Why} -> {error, Why};
+        {ok, X} ->
+            mark(5),
+            case X of
+                11 -> {error, first};
+                _ ->
+                    mark(6),
+                    case X of
+                        22 -> {error, second};
+                        _ ->
+                            mark(7),
+                            case X of 33 -> {error, third}; _ -> {ok, X =/= 0} end
+                    end
+            end
+    end.

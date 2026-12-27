@@ -1,0 +1,106 @@
+-module(error_atoms).
+-export([dispatch/1, known/0, miss/0, again/1, replace/1, cleaned/1,
+         tagged/1, command/1, joined/1, empty/1, anonymous/1]).
+-export_ebi([relay/1]).
+
+-spec dispatch(u8()) -> u8().
+dispatch(X) ->
+    try error_atoms_peer:signal(X)
+    catch
+        error:filter_first -> 101;
+        error:map_second -> 102;
+        error:badarg -> 103;
+        error:badarith -> 104;
+        error:system_limit -> 105
+    end.
+
+%% Exercise constant dispatch as well as a callee's dynamic status.
+-spec known() -> u8().
+known() ->
+    try error(map_second)
+    catch
+        error:filter_first -> 21;
+        error:map_second -> 22
+    end.
+
+-spec miss() -> u8().
+miss() ->
+    try erlang:error(filter_first)
+    catch error:unseen -> 23
+    end.
+
+%% A handler must not catch an exception raised in its own body.
+-spec again(u8()) -> u8().
+again(X) ->
+    try error_atoms_peer:signal(X)
+    catch
+        error:map_second -> erlang:error(rethrown);
+        error:rethrown -> 24
+    end.
+
+-spec replace(u8()) -> u8().
+replace(X) ->
+    try error_atoms_peer:signal(X)
+    after error(after_failed)
+    end.
+
+%% With one byte of quota, the first buffer must be released before after.
+-spec cleaned(u8()) -> u8().
+cleaned(X) ->
+    try
+        {ok,B} = heap:zalloc(1),
+        ok = ebi_mem:write(B,0,<<42>>),
+        error_atoms_peer:signal(X)
+    catch error:map_second -> 25
+    after
+        {ok,C} = heap:zalloc(1),
+        ok = ebi_mem:write(C,0,<<43>>),
+        ebi_mem:free(C)
+    end.
+
+-spec relay(u8()) -> {ok,u8()} | {error,map_second}.
+relay(X) -> error_atoms_peer:tagged(X).
+
+-spec tagged(u8()) -> {ok,u8()} | {error,map_second}.
+tagged(X) ->
+    try relay(X)
+    catch error:map_second -> {ok,26}
+    end.
+
+-spec command(u8()) -> ok | {error,map_second}.
+command(X) ->
+    try error_atoms_peer:command(X)
+    catch error:map_second -> ok
+    end.
+
+-spec mark() -> ok.
+mark() ->
+    {ok,B} = heap:zalloc(1),
+    ebi_mem:free(B).
+
+%% A raising arm executes preceding effects once and supplies no join value.
+-spec joined(u8()) -> u8().
+joined(X) ->
+    V = case X of
+        0 -> error(map_second);
+        1 -> mark(), erlang:error(filter_first);
+        _ -> X
+    end,
+    V.
+
+%% An unconditional exception has no normal predicate result. An empty
+%% loop skips the predicate. A nonempty one unwinds the enclosing owner.
+-spec empty(u8()) -> u32().
+empty(X) ->
+    Data = ebi_array:fill(0, X),
+    ebi_vector:sum(ebi_array:filter(fun(_) -> error(map_second) end, Data)).
+
+-spec anonymous(u8()) -> u32().
+anonymous(X) ->
+    try
+        {ok,B} = heap:zalloc(1),
+        ok = ebi_mem:write(B,0,<<42>>),
+        Data = ebi_array:fill(2, X),
+        ebi_vector:sum(ebi_array:filter(fun(_) -> erlang:error(filter_first) end, Data))
+    catch error:filter_first -> 27
+    end.

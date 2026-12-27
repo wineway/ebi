@@ -9,6 +9,7 @@ import re
 import sys
 from tempfile import TemporaryDirectory
 
+from llvm_frames import validate_frames
 from llvm_host import Host, check
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +25,8 @@ CASES = """success before_write after_write slot_short retry_exact retry_short o
            body_temp_short handler_fault handler_after_fails replace_fault cancel_handler queued
            stage_body stage_inner stage_fault stage_after""".split()
 COLUMNS = """mode status value process_pushes native_pushes peak_bytes limit_failures
-             exit_reclaims receives suspensions resumes cancellations""".split()
+             exit_reclaims receives suspensions resumes cancellations
+             frame_peak frame_pushes frame_pops frame_exit_reclaims""".split()
 WRAP = ["-Wl,--wrap=ebi_rt_v1_stack_" + name for name in ("push", "pop")]
 
 
@@ -36,7 +38,7 @@ def verify_abi(out, level):
     check(abi["optimization"] == int(level[1]) and abi["resource_context"]
           and abi["mailbox_abi"] == "ebi-atom-receive-v1"
           and abi["stack_abi"] == "ebi-data-stack-v1", abi["abi"])
-    for name, value in {"ok": 0, "badarith": 1, "match": 3, "closed": 9,
+    for name, value in {"ok": 0, "badarith": 1, "match": 3, "not_owner": 8, "closed": 9,
                         "resource_system_limit": 12, "waiting": 13}.items():
         check(abi["status"][name] == value, abi["status"])
     for key in ("stack_sites", "stack_selection", "operations"):
@@ -82,12 +84,13 @@ def verify_abi(out, level):
     check(any(f == "walk_4" and op["tail"] for f, op in operations("tail loop")), "missing loop")
 
     ir = (out / "recovery.before.ll").read_text()
+    frame_sizes = validate_frames(abi, ir)
     functions = dict(re.findall(r"^define [^\n]+@([-\w.]+)(\(.*?^})", ir, re.M | re.S))
     reached = set()
     for plan in abi["receives"]:
         callback = plan["callback"]
         name = callback.split(".resume.")[0].removeprefix(PREFIX)
-        check(callback in functions and plan["saved_bytes"] > 0 and plan["timeout_ms"] is None, plan)
+        check(callback in functions and plan["live_bytes"] > 0 and plan["timeout_ms"] is None, plan)
         patterns = tuple(plan["patterns"])
         reached.add((name, patterns, plan["cleanup_count"], plan["after_depth"]))
         if patterns[0] in {"retry", "quota"}:
@@ -97,16 +100,23 @@ def verify_abi(out, level):
                       ("parked_4", ("retry", "again"), 1, 1), ("parked_4", ("quota",), 1, 1),
                       ("layers_4", ("stage",), 2, 3),
                       ("layers_4", ("inner_ok", "inner_fault"), 2, 2)}, reached)
-    return abi
+    return abi, frame_sizes
 
 
-def observations(text):
+def observations(text, frame_sizes):
     rows = []
     for line in text.splitlines():
         case, *numbers = line.split()
         check(len(numbers) == len(COLUMNS), line)
         row = dict(zip(COLUMNS, map(int, numbers)), case=case)
         check(row["suspensions"] == row["resumes"] + row["cancellations"], row)
+        active = row["receives"] or row["suspensions"]
+        owner = "layers_4" if case.startswith("stage_") else "parked_4"
+        size = frame_sizes[PREFIX + owner] if active else 0
+        check(row["frame_peak"] == size and row["frame_pushes"] == row["frame_pops"] == bool(size)
+              and row["frame_exit_reclaims"] == row["cancellations"], row)
+        if size:
+            check(not row["native_pushes"], row)
         rows.append(row)
     check(Counter((r["case"], r["mode"]) for r in rows)
           == Counter((case, mode) for case in CASES for mode in (1, 2)), rows)
@@ -117,13 +127,13 @@ def exercise(work, level):
     out = work / level
     run(EBI, "build", SOURCE, "--backend", "llvm", "-" + level, "--emit-llvm",
         "--allocation-report", "--opt-report", "-o", out)
-    abi = verify_abi(out, level)
+    abi, frame_sizes = verify_abi(out, level)
     obj = out / "recovery.o"
     traces = []
     for name, flags in (("direct", []), ("audit", WRAP)):
         exe = work / name
         host.link(exe, work / f"{name}.o", obj, flags=flags)
-        traces.append(observations(run(exe)))
+        traces.append(observations(run(exe), frame_sizes))
     check(traces[0] == traces[1], (level, "stack instrumentation changed execution"))
     return {"optimization": level, "compiler": abi["compiler"], "abi": abi["abi"],
             "object_sha256": hashlib.sha256(obj.read_bytes()).hexdigest(),
@@ -139,4 +149,4 @@ check(results[0]["observed"] == results[1]["observed"], "catch observations diff
 report = {"schema": "ebi.native-catch.v1", "source": str(SOURCE.relative_to(ROOT)),
           "source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(), "results": results}
 (DEST / "catch.json").write_text(json.dumps(report, indent=2) + "\n")
-print(f"PASS AOT try/catch, caller slots and worker migration, {len(CASES)} cases x 2 modes at O0/O3")
+print(f"PASS AOT try/catch, caller slots and fiber ownership, {len(CASES)} cases x 2 modes O0/O3")

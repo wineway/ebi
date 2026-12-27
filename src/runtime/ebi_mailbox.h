@@ -33,7 +33,7 @@ typedef int32_t (*ebi_rt_complete_fn)(void* out, ebi_rt_context* ctx, const void
 typedef struct ebi_rt_mailbox_stats {
     uint64_t queued;
     uint64_t pending;
-    uint64_t saved_bytes;
+    uint64_t saved_bytes; /* Copied host payloads only, including waiting callers. */
     uint64_t sends;
     uint64_t receives;
     uint64_t timeouts;
@@ -56,7 +56,7 @@ int32_t ebi_rt_v1_receive(uint32_t* index, ebi_rt_context* ctx, const char* cons
                           uint32_t count, uint64_t timeout_ms, const void* state, uint64_t bytes,
                           ebi_rt_resume_fn resume);
 
-/* Always suspend the current worker, including in nonpreemptive mode.
+/* Always suspend the current process, including in nonpreemptive mode.
  * Resume needs no message and selects index zero. Returns EBI_RT_WAITING
  * once the state has been copied, or a runtime error without suspending. */
 int32_t ebi_rt_v1_yield(ebi_rt_context* ctx, const void* state, uint64_t bytes,
@@ -71,9 +71,32 @@ int32_t ebi_rt_v1_yield(ebi_rt_context* ctx, const void* state, uint64_t bytes,
 int32_t ebi_rt_v1_invoke(void* out, ebi_rt_context* ctx, void* slot, const void* state,
                          uint64_t bytes, ebi_rt_start_fn start, ebi_rt_complete_fn complete);
 
-/* The caller supplies a fresh output destination. A resumed callback runs
- * inside a new process interval, with saved state aligned to at least 16
- * bytes. Never retain the output or callback-state pointer. */
+/* Resident variants of receive, yield and invoke. Supply the owning
+ * process's current top frame and its full size including the 16-byte
+ * prefix. Registration validates the frame even for an immediate receive.
+ * The callbacks receive that same frame address. The runtime never copies
+ * or allocates storage for the payload. The immutable atom table and its
+ * strings must stay loaded with the callback until selection or exit.
+ * For invoke, reserve EBI_RT_FRAME_CALL_BYTES at the end of the writable
+ * frame. The trailer includes the scalar destination in its final 16 bytes.
+ * Reuse it only after complete begins. Keep the frame live while waiting
+ * and across child execution. Restore it as the top frame before completing
+ * the child.
+ * The caller or its continuation releases the frame after its last use. */
+int32_t ebi_rt_v1_receive_frame(uint32_t* index, ebi_rt_context* ctx, const char* const* atoms,
+                                uint32_t count, uint64_t timeout_ms, const void* frame,
+                                uint64_t bytes, ebi_rt_resume_fn resume);
+int32_t ebi_rt_v1_yield_frame(ebi_rt_context* ctx, const void* frame, uint64_t bytes,
+                              ebi_rt_resume_fn resume);
+int32_t ebi_rt_v1_invoke_frame(void* out, ebi_rt_context* ctx, void* slot, void* frame,
+                               uint64_t bytes, ebi_rt_start_fn start, ebi_rt_complete_fn complete);
+
+/* The creator supplies a fresh output destination. A resumed callback runs
+ * on the owning fiber inside a new process interval. A foreign worker gets
+ * EBI_RESUME_NOT_OWNER without changing the output or pending state. Never
+ * retain the output pointer. A copied payload expires on callback return.
+ * A resident frame may be registered again before it is released. Both
+ * forms of callback state are aligned to 16 bytes. */
 int32_t ebi_rt_v1_resume(void* out, ebi_rt_context* ctx);
 
 #ifdef __cplusplus

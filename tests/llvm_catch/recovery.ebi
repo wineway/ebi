@@ -60,7 +60,7 @@ masked(X,Y,Z) ->
     end.
 
 %% On entry to either handler only Outer may remain. Its payload is read
-%% on another worker after the second suspension.
+%% on the original fiber after the second suspension.
 -spec parked(byte(),byte(),byte(),byte()) -> 0..65535.
 parked(X,Y,N,Finish) ->
     Outer = make(X,Y,1,1),

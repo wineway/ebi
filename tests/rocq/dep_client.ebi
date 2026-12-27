@@ -1,0 +1,6 @@
+-module(dep_client).
+-export([main/0]).
+-total([main/0]).
+
+-spec main() -> {ebi:sigma(ebi:nat(L), ebi:vec(L, ebi:nat())), ebi:nat(), ebi:nat()}.
+main() -> {dep_lib:sample(), dep_lib:size(), dep_lib:depth()}.

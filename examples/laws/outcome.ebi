@@ -1,0 +1,13 @@
+-module(outcome).
+-behaviour(monad, [result/1]).
+-lawful(monad, [result/1]).
+-export_type([result/1]).
+-export_ebi([pure/1, bind/2]).
+-type result(T) :: {ok, T} | {error, atom()}.
+
+-spec pure(T) -> result(T).
+pure(Value) -> {ok, Value}.
+
+-spec bind(result(T), fun((T) -> result(U))) -> result(U).
+bind({ok, Value}, Next) -> Next(Value);
+bind({error, Reason}, _) -> {error, Reason}.

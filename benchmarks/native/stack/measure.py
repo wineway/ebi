@@ -36,6 +36,7 @@ STATS = ("quota mode native_limit work_budget reserve peak_bytes process_peak na
          "native_reserved limit_failures exit_reclaims").split()
 MAILBOX = ("queued pending saved_bytes sends receives timeouts suspensions resumes cancellations "
            "exit_discards").split()
+FRAME = "frames used_bytes peak_bytes pushes pops grows allocations exit_reclaims".split()
 
 
 def arguments():
@@ -129,14 +130,19 @@ def build(args, run, report):
             [receive] = abi["receives"]
             check(decisions[symbol]["strategy"] == "process" and not decisions[symbol]["no_suspend"]
                   and abi["status"]["waiting"] == 13 and receive["patterns"] == ["ready", "cancel"]
-                  and receive["saved_bytes"] > 0 and receive["cleanup_count"] == 1,
+                  and receive["saved_bytes"] == 0 and receive["cleanup_count"] == 1
+                  and receive["state_storage"] == "process-stack" and receive["live_bytes"] == 10
+                  and receive["frame_bytes"] == 32 and abi["frame_abi"] == "ebi-resident-frame-v1"
+                  and abi["receives"] == costs["receives"] == opt["receives"]
+                  and "@ebi_rt_v1_receive_frame(" in ir and "@ebi_rt_v1_sync_enter(" in ir,
                   metadata[module])
             check({s["symbol"]: s["kind"] for s in abi["stack_sites"]} ==
                   {symbol: "caller-reservation", "ebi_6_worker_sum_2": "temporary",
                    "ebi_6_worker_make_point_2": "caller-construction"}, abi["stack_sites"])
-            # Both the entry and the continuation call the same synchronous child.
-            for owner in (symbol, receive["callback"]):
-                body = re.search(rf"^define [^\n]+@{re.escape(owner)}\(.*?^}}", ir, re.M | re.S)
+            # Both entry and resumption must call the same independently guarded helper.
+            before = (target / f"{module}.before.ll").read_text()
+            for owner in (symbol + ".owned", receive["callback"]):
+                body = re.search(rf"^define [^\n]+@{re.escape(owner)}\(.*?^}}", before, re.M | re.S)
                 check(body and "@ebi_6_worker_sum_2(" in body[0], owner)
         symbols += re.findall(r"^define [^\n]+@([-\w.]+)\(", ir, re.M)
         objects.append(target / f"{module}.o")
@@ -173,32 +179,41 @@ def build(args, run, report):
         check(len(clocks) == 2 and all(c in calls[clocks[0]+1:clocks[1]] for c in timed_calls)
               and not any(c.endswith("_stats") for c in calls), calls)
     for fn in ("sync_enter", "sync_leave", "stack_push", "stack_pop", "process_enter",
-               "process_leave", "receive"):
+               "process_leave", "receive_frame", "frame_cursor", "frame_grow", "frame_shrink"):
         check(f"<ebi_rt_v1_{fn}>" in linked, f"missing {fn} in final executable")
     return exe, metadata
 
 
 def snapshot(values):
+    split = len(STATS) + len(MAILBOX)
     return {"stack": dict(zip(STATS, values[:len(STATS)], strict=True)),
-            "mailbox": dict(zip(MAILBOX, values[len(STATS):], strict=True))}
+            "mailbox": dict(zip(MAILBOX, values[len(STATS):split], strict=True)),
+            "resident": dict(zip(FRAME, values[split:], strict=True))}
 
 
 def wait_observations(probe, policy, data, receive):
     parked, sent, resumed = map(snapshot, probe)
     native = policy == "native"
     check(parked["stack"] == sent["stack"], "send changed the parked stack")
+    check(parked["resident"] == sent["resident"], "send changed the parked frame")
     for index, step in enumerate((parked, sent, resumed)):
         stack, mail = step["stack"], step["mailbox"]
         pending = int(index < 2)
         sync_calls = 2 - pending
         check(stack["frames"] == pending and stack["used_bytes"] == stack["process_bytes"] ==
               2 * pending and stack["peak_bytes"] == 4 and stack["native_bytes"] == 0 and
+              stack["process_allocations"] == 1 and stack["process_releases"] == 1 - pending and
               stack["sync_depth"] == stack["work_reserved"] == stack["native_reserved"] == 0 and
               stack["native_pushes"] == stack["native_pops"] == sync_calls * native and
               stack["process_pushes"] == 1 + sync_calls * (not native) and
               stack["process_pops"] == stack["process_pushes"] - pending and
               stack["sync_entries"] == stack["sync_leaves"] == sync_calls * native and
               stack["sync_fallbacks"] == sync_calls * (not native), stack)
+        frame = step["resident"]
+        check(frame["frames"] == pending and frame["used_bytes"] == pending * receive["frame_bytes"]
+              and frame["peak_bytes"] == receive["frame_bytes"] and frame["pushes"] == 1
+              and frame["pops"] == 1 - pending and frame["allocations"] == frame["grows"] == 1
+              and frame["exit_reclaims"] == 0, (policy, frame))
         check(mail["pending"] == pending and mail["suspensions"] == 1 and
               mail["saved_bytes"] == pending * receive["saved_bytes"] and
               mail["queued"] == (index == 1) and mail["sends"] == (index > 0) and
@@ -241,6 +256,16 @@ def decode(raw, cpu, order, data, n, metadata):
               and not errors and checksum == answers[count][module], row[:200])
         check(stack["last_native_request"] == choice["native_frame_bytes"] and
               stack["last_work_request"] == choice["work"], (module, choice, stack))
+        # The retained slot needs one block per public call. Both fallback
+        # helpers fit in that same block, including after resumption.
+        blocks = count if module == "worker" or policy != "native" else 0
+        check(stack["process_allocations"] == stack["process_releases"] == blocks,
+              (module, policy, phase, stack))
+        if module == "worker":
+            check(final["resident"]["peak_bytes"] == metadata[module]["receives"][0]["frame_bytes"],
+                  (module, choice, final))
+        else:
+            check(not any(final["resident"].values()), (module, choice, final))
         check(len(requests) == (n if phase == "latency" else 0) and
               all(delay >= 0 and service >= 0 and status == 0
                   for delay, service, status in requests), (module, phase))
@@ -316,7 +341,7 @@ def collect(args, run, exe, metadata, report):
         "variant": "native_limit 0 or 1048576 bytes on one binary, nonpreemptive mode",
         "control": "preemptive, native_limit 1048576 bytes, excluded from paired ratios",
         "worker_unit": "one wait_sum call, immediate ready send and resume on the same thread",
-        "worker_slots": "one retained process pair, synchronous sum before and after suspension",
+        "worker_slots": "one retained caller slot and one resident frame, guarded sum before and after the wait",
         "round_trip_check": "separate untimed context on first input, before warmup",
         "order": "randomized balanced AB/BA for every profile and thread order",
         "clock": "std::chrono::steady_clock, nanoseconds",
@@ -363,10 +388,10 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     summary = args.output / "measurement.txt"
     summary.unlink(missing_ok=True)
-    report = {"schema": "ebi.stack-pairs.v1", "smoke": args.smoke, "commands": [],
+    report = {"schema": "ebi.stack-pairs.v2", "smoke": args.smoke, "commands": [],
               "invocation": [sys.executable, "-B", *sys.argv], "cwd": str(Path.cwd()),
               "scope": "public LLVM AOT entries and same-thread mailbox round trips",
-              "limitations": ["no scheduler migration, OS blocking receive or external sender",
+              "limitations": ["local fiber only, no OS blocking receive or external sender",
                               "host queue includes wakeup delay, no external service clients",
                               "immediate ready send, no separate waiting or scheduling time inferred",
                               "cold startup and first dispatch not measured separately",
@@ -399,9 +424,9 @@ def main():
         raise
     finally:
         (args.output / "measurement.json").write_text(json.dumps(report, separators=(",", ":")) + "\n")
-    lines = ["Observed paired public calls. Worker includes wait, send and resume.",
-             "thread module process-ns/call native-ns/call median-paired-ratio "
-             "process-calls/s native-calls/s process-P99-ns native-P99-ns"]
+    lines = ["Worker includes a guarded helper before and after the wait, plus send and resume.",
+             "thread module limit0-ns/call limit1MiB-ns/call median-paired-ratio "
+             "limit0-calls/s limit1MiB-calls/s limit0-P99-ns limit1MiB-P99-ns"]
     for row in report["profiles"]:
         s = row["summary"]
         a, b = s["process"], s["native"]

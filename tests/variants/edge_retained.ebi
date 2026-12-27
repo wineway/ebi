@@ -1,0 +1,66 @@
+-module(edge_retained).
+-export([handed/2, parked/2, handoff/2]).
+
+%% Only the successful result holds B through the after block. If the
+%% final match throws, the callee must cancel delivery and drop B.
+-spec retained(u32(), byte()) -> {ok, buffer()} | {error, atom()}.
+retained(O, K) ->
+    {ok, A} = ebi_mem:alloc(1),
+    try
+        maybe
+            {ok, B} ?= ebi_mem:alloc(2),
+            ok ?= ebi_mem:write(B, O, <<11>>),
+            {ok, B}
+        end
+    after
+        ok = ebi_mem:write(A, 0, <<33>>),
+        ok = ebi_mem:free(A),
+        1 = K
+    end.
+
+-spec handed(u32(), byte()) -> {ok, binary()} | {error, atom()}.
+handed(O, K) ->
+    maybe
+        {ok, C} ?= retained(O, K),
+        {ok, ebi_mem:freeze(C)}
+    end.
+
+%% Yield both before the body exits and in the cleanup that replaces B.
+%% The host supplies just one byte of quota across both resumptions.
+-spec parked(byte(), byte()) -> byte().
+parked(D, K) ->
+    {ok, A} = ebi_mem:alloc(1),
+    try
+        ok = ebi_mem:free(A),
+        {ok, _B} = ebi_mem:alloc(1),
+        erlang:yield(),
+        _ = 1 div D,
+        7
+    after
+        {ok, C} = ebi_mem:alloc(1),
+        erlang:yield(),
+        ok = ebi_mem:write(C, 0, <<33>>),
+        ok = ebi_mem:free(C),
+        1 = K
+    end.
+
+-spec sink(unique(buffer()), byte()) -> ok.
+sink(B, _) -> ebi_mem:free(B).
+
+%% Evaluation of the second argument may throw before sink owns B.
+-spec handoff(byte(), byte()) -> {ok, u32()} | {error, atom()}.
+handoff(D, K) ->
+    {ok, A} = ebi_mem:alloc(1),
+    try
+        maybe
+            {ok, B} ?= ebi_mem:alloc(1),
+            {ok, C} ?= ebi_mem:alloc(1),
+            ok = sink(B, 1 div D),
+            ok = ebi_mem:free(C),
+            {ok, 7}
+        end
+    after
+        ok = ebi_mem:write(A, 0, <<33>>),
+        ok = ebi_mem:free(A),
+        1 = K
+    end.

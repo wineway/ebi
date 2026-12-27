@@ -1,0 +1,17 @@
+-module(payload_choices).
+-export([observe/0]).
+-total([kind/1, seed/1, observe/0]).
+
+%% The domain and clause orders differ. Two tags select nat.
+-spec kind(small | bytes | large) -> ebi:type().
+kind(large) -> ebi:nat();
+kind(bytes) -> ebi:binary();
+kind(small) -> ebi:nat().
+
+-spec seed(ebi:val(Tag, bytes | large | small)) -> ebi:app(kind, Tag).
+seed(small) -> 5 div (1 + 1);
+seed(large) -> (9 - 2) * 3 + 7 rem 3;
+seed(bytes) -> <<0, 8, 255>>.
+
+-spec observe() -> non_neg_integer().
+observe() -> seed(large) + seed(small) * (18 div seed(small)).

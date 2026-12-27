@@ -92,7 +92,6 @@ class Checker {
     void rememberAggregates(const Node& control,const Ty& expected,const std::vector<size_t>& returning,
                         const Env& outer,std::vector<Env>& exits);
     bool requireAggregateArms(const Node& expr,const Ty& expected,const Env& env);
-    bool requireContainer(const Node& expr,const Ty& actual,const Ty& expected,Env& env);
     void requirePair(const Node& expr,const Ty& actual,const Ty& expected,Env& env);
     Origin project(const Origin& origin,const std::string& field);
     Ty refined(Ty type,const Origin& origin,const Env& env);
@@ -112,6 +111,8 @@ class Checker {
     // A scalar inside a Rocq container can have a weaker carrier than the
     // source field. Its refinement needs a theorem of its own.
     enum class IndexCheck { InContext, Standalone };
+    bool requireContainer(const Node& expr, const Ty& actual, const Ty& expected, Env& env,
+                          IndexCheck indexCheck);
     void obligation(const Node& e, const Env& env, const std::string& op, Ty lhs, Ty rhs,
                     IndexCheck check = IndexCheck::InContext);
     void indices(const Ty& formal, const Ty& actual, const Node& expr,

@@ -339,10 +339,14 @@ void processOwnership() {
     *static_cast<uint8_t*>(slot) = byteSentinel;
     int32_t exitStatus{};
     std::thread([&] { exitStatus = ebi_rt_v1_context_exit(cancel); }).join();
+    require(exitStatus == EBI_RT_NOT_OWNER && !ebi_rt_v1_stack_stats(&s, cancel) && s.frames == 1 &&
+                !s.exit_reclaims && !s.sync_entries && !s.sync_fallbacks,
+            "foreign worker changed process state during cancellation");
     value = sentinel;
-    require(!exitStatus && ebi_6_points_sum_coords_2(&value, cancel, 1, 2) == closed &&
-                value == sentinel && !ebi_rt_v1_stack_stats(&s, cancel) && s.frames == 1 &&
-                s.used_bytes == 2 && !s.exit_reclaims && !s.sync_entries && !s.sync_fallbacks &&
+    require(!ebi_rt_v1_context_exit(cancel) &&
+                ebi_6_points_sum_coords_2(&value, cancel, 1, 2) == closed && value == sentinel &&
+                !ebi_rt_v1_stack_stats(&s, cancel) && s.frames == 1 && s.used_bytes == 2 &&
+                !s.exit_reclaims && !s.sync_entries && !s.sync_fallbacks &&
                 *static_cast<uint8_t*>(slot) == byteSentinel,
             "premature reclamation or closed process reentry");
     require(!ebi_rt_v1_process_leave(cancel) && !ebi_rt_v1_stack_stats(&s, cancel) && !s.frames &&

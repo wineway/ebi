@@ -1,0 +1,26 @@
+-module(dispatch).
+-export([main/0]).
+
+%% The same continuation spawns two children. Only the first is synchronous.
+-spec main() -> u32().
+main() ->
+    Value = relay(7, 9),
+    erlang:yield(),
+    _First = spawn(fun() -> relay(2, 4) end),
+    _Second = spawn(fun() -> delayed(6, 8) end),
+    erlang:yield(),
+    erlang:yield(),
+    Value + relay(13, 17).
+
+-spec leaf(byte(), byte()) -> 0..510.
+leaf(X, Y) ->
+    {A, B} = stack:hint({X, Y}),
+    A + B.
+
+-spec relay(byte(), byte()) -> 0..510.
+relay(X, Y) -> leaf(Y, X).
+
+-spec delayed(byte(), byte()) -> 0..510.
+delayed(X, Y) ->
+    erlang:yield(),
+    relay(X, Y).

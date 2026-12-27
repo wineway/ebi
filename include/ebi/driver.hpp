@@ -6,8 +6,8 @@
 namespace ebi {
 struct Options {
     std::string action, entry{"main"};
-    std::vector<fs::path> sources, include;
-    fs::path output{"out"}, rocqFile, memoryFile;
+    std::vector<fs::path> sources, include, memoryFiles;
+    fs::path output{"out"}, rocqFile;
     // Relative path of an exported model committed with a checked batch.
     fs::path stagedModel;
     bool dump{}, dumpRuntime{}, model{}, normalizationCache{true};
@@ -47,17 +47,15 @@ struct ProofReport {
     std::map<ObligationId, std::string> goals;
     std::map<std::string, ProofDeclaration> declarations;
     std::map<const Function*, std::string> definitions;
-    std::string memory;
+    std::set<std::string> memory;
+    std::map<std::string, std::string> laws;
     std::optional<std::string> model;
-    // Exact source submitted to the kernel for the selected memory theorem.
-    std::string checkedMemorySource;
+    // The same checked model is shared by all native update witnesses.
+    std::shared_ptr<const std::string> checkedMemorySource;
 };
-namespace rocq {
-struct MemoryPlan;
-}
 struct ProofEvidence {
     std::optional<ProofReport> rocq;
-    std::shared_ptr<const rocq::MemoryPlan> memory;
+    MemoryPlans memory;
 };
 class Verified {
     const Program* program;
@@ -68,6 +66,7 @@ class Verified {
 
 public:
     const Program& get() const { return *program; }
+    const MemoryPlans& memoryPlans() const { return evidence.memory; }
     std::string dump() const;
     std::string status() const;
     std::string model() const;

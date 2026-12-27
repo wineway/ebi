@@ -1,0 +1,16 @@
+-module(vector_steps).
+-export([fetch/2, rows/2, join/2]).
+-total([fetch/2, rows/2, join/2]).
+
+%% The three recursive functions share no names with examples/vectors.ebi.
+-spec fetch(ebi:vec(L, T), ebi:fin(L)) -> T.
+fetch([Item | _], 0) -> Item;
+fetch([_ | More], Position) when Position > 0 -> fetch(More, Position - 1).
+
+-spec rows(ebi:vec(K, T), ebi:vec(K, U)) -> ebi:vec(K, {T, U}).
+rows([], []) -> [];
+rows([Head | Tail], [Value | Rest]) -> [{Head, Value} | rows(Tail, Rest)].
+
+-spec join(ebi:vec(P, T), ebi:vec(Q, T)) -> ebi:vec(ebi:add(P, Q), T).
+join([], Right) -> Right;
+join([First | More], Right) -> [First | join(More, Right)].

@@ -1,0 +1,11 @@
+-module(launch).
+-export([main/0]).
+
+%% The outer pair must stay in the process stack across the yield.
+-spec main() -> u32().
+main() ->
+    Point = stack:hint({3, 5}),
+    First = worker:sum(7, 9),
+    erlang:yield(),
+    {X, Y} = Point,
+    First + worker:sum(Y, X).

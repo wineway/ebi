@@ -1,0 +1,1 @@
+-spec shape_ext:next() -> none | {ok, i32()}.

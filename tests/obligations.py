@@ -259,7 +259,14 @@ def test_goals():
         main() -> {0 - 1, difference(0,1), difference(3,1),
                    quotient(7,3,ebi:auto()), remainder(7,3,ebi:auto())}.
     """
-    unsupported(case("signed_tuple", signed), "value type {integer()")
+    dump, code = verified(case("signed_tuple", signed), expected="{-1,-1,2,2,1}")
+    require(dump.count("proposition 1 <= 3 in definition signed_tuple:main/0") == 2, dump)
+    proofs = re.findall(r"let (\w+) : \(1 <= 3\) := ltac:\(ebi_auto\)", code)
+    require(len(proofs) == 2 and proofs[0] != proofs[1], code)
+    for name, proof in zip(("quotient", "remainder"), proofs):
+        require(f"(Z.of_nat (ef_signed_5ftuple__{name}__3 7 3 {proof}))" in code, code)
+    reject(case("signed_tuple_zero", signed.replace("quotient(7,3,", "quotient(7,0,")),
+           "E_PROOF", "ebi:auto()")
     # Encode the five signed results as decimal positions in the scalar model.
     signed = signed.split("-spec main()")[0] + """
         -spec main() -> integer().
@@ -409,11 +416,19 @@ def test_proof_evidence():
         -spec main() -> ebi:nat().
         main() -> diff(fun one/0).
     """
+    proof_inputs.extend([case("callback_total", source),
+                         case("callback_check", source.replace("-total([diff/1,one/0,main/0])",
+                                                              "-check({[diff/1,one/0,main/0],[total]})"))])
+    # Preserve the diagnostic comparison for an unsupported callback arity.
     diagnostics = []
-    for attr in ("-total([diff/1,one/0,main/0]).", "-check({[diff/1,one/0,main/0],[total]})."):
-        path = case("callback", source.replace("-total([diff/1,one/0,main/0]).", attr))
-        dump = unsupported(path, "value type fun(() -> non_neg_integer())")
-        require("in definition callback:diff/1" in dump and "0 = unknown" in dump, dump)
+    for attr in ("-total([diff/1]).", "-check({diff/1,[total]})."):
+        path = case("callback", f"""
+            {attr}
+            -spec diff(fun((ebi:nat(), ebi:nat()) -> ebi:nat())) -> ebi:nat(0).
+            diff(F) -> F(0, 1) - F(0, 1).
+        """)
+        dump = unsupported(path, "value type fun((non_neg_integer(), non_neg_integer())")
+        require("in definition callback:diff/1" in dump and "0 = ebi:sub(value#" in dump, dump)
         diagnostics.append(dump)
     require(diagnostics[0] == diagnostics[1], diagnostics)
     # Both spellings must also produce closed proofs in the first-order subset.
@@ -579,9 +594,33 @@ def test_source_calls():
         g(X,Xs) -> Ys=keep(Xs),same(length(Ys),X,ebi:refl()).
     """
     unsupported(case("extent_app_generic", vector), "value type A")
+    # Concrete arguments determine both implicit parameters of keep/1.
+    nested = vector.replace("g(ebi:nat(N),ebi:vec(N,A))", "g(ebi:nat(N),ebi:vec(N,integer()))")
+    nested = nested.replace("Ys=keep(Xs)", "Ys=keep(keep(Xs))")
+    # A total caller with an explicit size also crosses this boundary.
+    # Keep the vector before the finite index in the callee's argument list.
+    nested += """
+        -total([preserve/2, relay/3, rebuild/1]).
+        -spec preserve(ebi:vec(N,A),ebi:fin(N)) -> ebi:vec(N,A).
+        preserve(Xs,_) -> Xs.
+        -spec relay(ebi:nat(K),ebi:vec(K,integer()),ebi:fin(K)) -> ebi:vec(K,integer()).
+        relay(_,Xs,I) -> keep(preserve(Xs,I)).
+        -spec rebuild(ebi:vec(K,integer())) -> ebi:vec(K,integer()).
+        rebuild([]) -> [];
+        rebuild([X|Xs]) -> preserve([X|Xs],0+0).
+    """
+    nested = nested.replace("ebi:refl()", "ebi:auto()")
+    proof_inputs.append(case("extent_app_generic_auto", nested))
+    # The numerical expression is closed, but its bound depends on the branch.
+    reject(case("branch_bound", nested.replace("0+0", "1+0")), "E_INDEX_EVIDENCE", "+0).")
     vector = vector.replace("ebi:vec(N,A)", "ebi:vec(N,integer())")
-    unsupported(case("extent_app_implicit", vector), "unbound value index N")
-    # The supported translation takes the carrier index explicitly.
+    # Conversion alone cannot identify the projected list length with N.
+    path = case("extent_app_implicit", vector)
+    diagnostic = reject(path, "E_REFL", "ebi:refl()")
+    require("ebi:length(ebi:app(" in diagnostic and
+            re.search(r"__keep__1 (?:_|k_N) k_v\d+", path.with_suffix(".v").read_text()), diagnostic)
+    proof_inputs.append(case("extent_app_implicit_auto", vector.replace("ebi:refl()", "ebi:auto()")))
+    # Repeat with an explicit carrier index.
     vector = vector.replace("keep/1", "keep/2").replace("keep(ebi:vec", "keep(ebi:nat(N),ebi:vec")
     vector = vector.replace("keep(Xs) ->", "keep(_,Xs) ->").replace("Ys=keep(Xs)", "Ys=keep(X,Xs)")
     path = case("extent_app", vector)
@@ -774,7 +813,7 @@ def test_value_singletons():
         -spec main() -> {ebi:nat(),ebi:nat(),{ebi:nat(),ebi:nat(),ebi:nat(),ebi:nat()}}.
         main() -> {ordinary(1,1),rev(1,1),packed()}.
     """
-    unsupported(case("singleton_tuple", source), "value type {non_neg_integer()")
+    proof_inputs.append(case("singleton_tuple", source))
     source = source.split("-spec packed()")[0] + """
         -spec packed() -> ebi:nat().
         packed() -> 1000*direct(1,1) + 100*rev(1,1) + 10*er(1,1) + errev(1,1).
@@ -932,6 +971,22 @@ def test_cache():
         main() -> pack(0).
     """)
     proof_inputs.append(scoped)
+    # The innermost vector uses the outer witness, across a second pair.
+    # Renaming the result binders opens a private projected-field witness.
+    nested_scope = """
+        -total([identity/1]).
+        -spec identity(ebi:sigma(ebi:nat(N), ebi:vec(N,
+                       ebi:sigma(ebi:nat(M), ebi:vec(M, ebi:vec(N, ebi:nat())))))) ->
+                       ebi:sigma(ebi:nat(A), ebi:vec(A,
+                       ebi:sigma(ebi:nat(B), ebi:vec(B, ebi:vec(A, ebi:nat()))))).
+        identity(Pair) -> Pair.
+    """
+    proof_inputs.append(case("nested_scope", nested_scope))
+    # Isolate the field obligation without a total function's return type.
+    crossed = nested_scope.replace("-total([identity/1]).", "").replace(
+        "ebi:vec(A, ebi:nat())", "ebi:vec(B, ebi:nat())")
+    error = reject(case("nested_crossed", crossed), "E_INDEX_EVIDENCE", "Pair.")
+    require(any(a != b for a, b in re.findall(r"\) (v\d+) = (v\d+) value=", error)), error)
     reject(case("capture", """
         -type packed(K) :: ebi:sigma(ebi:nat(N),ebi:vec(ebi:add(N,K),integer())).
         -spec bad(ebi:nat(N)) -> packed(N).
@@ -977,11 +1032,28 @@ def check_proofs():
 
     for name in ("simple_total", "simple_check"):
         require(f"rocq verified total {name}:one/0" in core, core)
+    for name in ("callback_total", "callback_check"):
+        require(f"rocq verified total {name}:diff/1" in core, core)
+        require("0 = ebi:sub(value#" in goals(name) and "unknown" not in goals(name), goals(name))
+        symbol = name.replace("_", "_5f")
+        require(f"(ef_{symbol}__diff__1 (fun (_ : unit) => ef_{symbol}__one__0))" in code, code)
     require("ebi:add(X, 0) = X" in goals("actual_right"), goals("actual_right"))
     require("__guarded__2 k_N (eq_refl : (k_N = k_N))" in code, code)
     require("ebi:length(" in goals("extent_ordinary_auto") and
             "List.length (proj1_sig " in code, goals("extent_ordinary_auto"))
     require(goals("extent_alias").count("ebi:length(") >= 2, goals("extent_alias"))
+    nested = goals("extent_app_generic_auto")
+    require(nested.count("ebi:app(extent_app_generic_auto:keep,") == 2, nested)
+    require(any(line.count("ef_extent_5fapp_5fgeneric_5fauto__keep__1 ") == 2
+                for line in code.splitlines() if line.startswith("Definition ebi_goal_")), nested)
+    require("rocq verified total extent_app_generic_auto:relay/3" in core, nested)
+    require("[K > 0] ebi:add(0, 0) < ebi:add(ebi:sub(K, 1), 1)" in nested, nested)
+    packed = goals("singleton_tuple")
+    require(packed.count("1 = 1 in definition singleton_tuple:packed/0") == 4, packed)
+    for name in ("direct", "rev", "er", "errev"):
+        require(f"(proj1_sig (ef_singleton_5ftuple__{name}__2 1 1 " in code, packed)
+    require("ebi:length(ebi:app(extent_app_implicit_auto:keep," in goals("extent_app_implicit_auto"),
+            goals("extent_app_implicit_auto"))
     require("(k_Z : nat) (k_A : {xs : list (Z) | List.length xs = k_Z})" in code and
             re.search(r"\(ebi_goal_\d+ k_Z k_A\)", code) and
             "(A : ebi:vec(Z, integer()))" in goals("extent_sub"), goals("extent_sub"))
@@ -1015,6 +1087,17 @@ def check_proofs():
     require(re.search(r"binding=(\d+) fact\[0\]@scopes\.ebi:8:\d+ value=\d+ binding=\1",
                       goals("scopes")), goals("scopes"))
     require("shadow:pack/1 2 = 2" in goals("shadow"), goals("shadow"))
+    private = goals("nested_scope")
+    require(re.search(r"\((v\d+) : non_neg_integer\(\)\) \1 = \1 value=\d+ binding=\d+", private),
+            private)
+    scope = next(line for line in code.splitlines()
+                 if line.startswith("Definition ef_nested_5fscope__identity__1 "))
+    binders = re.findall(r"\{(\w+) : nat &", scope)
+    lengths = re.findall(r"List.length \w+ = (\w+)", scope)
+    require(len(binders) == 4 and len(lengths) == 6, scope)
+    for i in range(2):
+        outer, inner = binders[2 * i:2 * i + 2]
+        require(outer != inner and lengths[3 * i:3 * i + 3] == [outer, inner, outer], scope)
     require("[1 <= N] [N <= 10] 1 <= N" in goals("local_binder") and
             "1 <= 0" not in goals("local_binder"), goals("local_binder"))
     require("ef_longaudit__" + "z" * 220 + "__1" in code, code)

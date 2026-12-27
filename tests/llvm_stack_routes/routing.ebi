@@ -1,0 +1,65 @@
+-module(routing).
+-export([sync/2, before/2, child/2, parked/2, loop/3, deferred/3, retained/2]).
+-zero_alloc([sync/2]).
+-type point() :: {byte(), byte()}.
+
+%% A shared call chain with two reservations and two forwarding functions.
+-spec leaf(byte(), byte()) -> 0..510.
+leaf(X, Y) ->
+    {A, B} = stack:hint({X, Y}),
+    (A + B) div B.
+
+-spec relay(byte(), byte()) -> 0..510.
+relay(X, Y) -> leaf(Y, X).
+
+-spec pair(byte(), byte()) -> 0..1020.
+pair(X, Y) ->
+    {A, B} = stack:hint({X, Y}),
+    T = relay(A, B),
+    A + B + T.
+
+-spec middle(byte(), byte()) -> 0..1020.
+middle(X, Y) -> pair(X, Y).
+
+-spec sync(byte(), byte()) -> 0..1020.
+sync(X, Y) -> middle(X, Y).
+
+-spec before(byte(), byte()) -> 0..2040.
+before(X, Y) ->
+    First = middle(X, Y),
+    erlang:yield(),
+    First + middle(Y, X).
+
+-spec child(byte(), byte()) -> 0..2040.
+child(X, Y) ->
+    First = middle(X, Y),
+    receive done -> First + middle(Y, X) end.
+
+-spec parked(byte(), byte()) -> 0..4080.
+parked(X, Y) ->
+    First = middle(X, Y),
+    Now = child(X, Y),
+    First + Now + middle(Y, X).
+
+%% The loop can run as a synchronous entry or after a yield.
+-spec loop(u32(), byte(), byte()) -> 0..1020.
+loop(0, X, Y) -> middle(X, Y);
+loop(N, X, Y) when N > 0 -> step(N - 1, Y, X).
+
+-spec step(u32(), byte(), byte()) -> 0..1020.
+step(N, X, Y) -> loop(N, X, Y).
+
+-spec deferred(u32(), byte(), byte()) -> 0..1020.
+deferred(N, X, Y) -> erlang:yield(), loop(N, X, Y).
+
+%% This result belongs to the waiting caller, even with a native grant in pair/2.
+-spec make(byte(), byte()) -> local(point()).
+make(X, Y) -> stack:hint({X, Y}).
+
+-spec retained(byte(), byte()) -> 0..2040.
+retained(X, Y) ->
+    P = make(X, Y),
+    First = middle(X, Y),
+    erlang:yield(),
+    {A, B} = P,
+    First + middle(B, A).

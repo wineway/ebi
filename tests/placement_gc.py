@@ -9,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from llvm_frames import validate_frames
 from llvm_host import Host, check
 
 SOURCE = Path(__file__).with_suffix("") / "rooted.ebi"
@@ -148,20 +149,27 @@ def execute(host, work, level, sites):
     check(catches == [("catch_after_1", 0, 1), ("catch_before_1", 0, 1),
                       ("catch_child_0", 0, 1), ("copy_after_1", 0, 1), ("handler_2", 1, 1),
                       ("waiting_child_0", 0, 1)], catches)
+    validate_frames(abi, (out / "rooted.before.ll").read_text())
     # A finalizer has distinct continuations for pending success and failure.
-    maps = sorted((e["callback"].removeprefix("ebi_6_rooted_").split(".")[0],
-                   e["saved_bytes"], e["cleanup_count"], e.get("byte_root_offsets", []),
-                   e.get("after_depth", 0))
-                  for e in abi["yields"] + abi["receives"] + abi["invokes"])
-    check(maps == [
+    # Compare root positions in the logical sequence, independent of padding.
+    maps = abi["yields"] + abi["receives"] + abi["invokes"]
+    logical = sorted((e["callback"].removeprefix("ebi_6_rooted_").split(".")[0],
+                      e["live_bytes"], e["cleanup_count"],
+                      [e["slot_offsets"].index(p) for p in e.get("byte_root_offsets", [])],
+                      e.get("after_depth", 0)) for e in maps)
+    check(logical == [
         ("catch_after_1", 9, 1, [1], 1),
         ("cleaning_1", 8, 1, [0], 1), ("cleaning_1", 10, 1, [0], 1),
         ("copy_after_1", 8, 1, [0], 0),
         ("delayed_0", 0, 0, [], 0), ("handler_2", 16, 2, [0], 1),
+        ("interval_2", 17, 2, [0], 0),
         ("mixed_1", 9, 1, [1], 0), ("nested_0", 8, 1, [0], 0),
-        ("pair_0", 16, 2, [0, 8], 0), ("parked_0", 16, 2, [0, 8], 0),
+        ("pair_0", 16, 2, [0, 1], 0), ("parked_0", 16, 2, [0, 1], 0),
         ("pause_0", 0, 0, [], 0), ("probe_0", 8, 1, [0], 0),
-        ("short_0", 8, 1, [0], 0), ("waiting_child_0", 8, 1, [0], 0)], maps)
+        ("short_0", 8, 1, [0], 0), ("waiting_child_0", 8, 1, [0], 0)], logical)
+    choices = {e["symbol"]: e["strategy"] for e in abi["stack_selection"]}
+    check(choices["ebi_6_rooted_interval_2"] == "process"
+          and choices["ebi_6_rooted_offset_2"] == "native-if-granted", choices)
     obj = out / "rooted.o"
     exe = work / f"host-O{level}"
     host.link(exe, work / "driver.o", obj)
@@ -171,7 +179,7 @@ def execute(host, work, level, sites):
     check(IMPORTS <= set(imports.split()) and IMPORTS <= set(defined.split())
           and "ebi_rt_v1_write" not in imports.split(), imports)
     result = host.run(exe).strip()
-    check(result == "PASS rooted bytes, migration, failure and exit", result)
+    check(result == "PASS rooted bytes, owner resumption, failure and exit", result)
     return {"level": level, "imports": sorted(IMPORTS), "placements": entries,
             "frames": maps, "catches": catches, "result": result}
 

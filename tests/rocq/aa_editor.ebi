@@ -1,0 +1,6 @@
+-module(aa_editor).
+-export([run/1]).
+-spec run(u8()) -> ok | {error,bounds}.
+run(V) ->
+    {ok,B} = heap:zalloc(4),
+    slice_put:put(B, 1, 2, 1, V).

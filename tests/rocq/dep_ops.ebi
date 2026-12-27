@@ -1,0 +1,27 @@
+-module(dep_ops).
+-export_ebi([pack/1, lookup/2, seed/1, count/1]).
+-export_type([chain/2]).
+-inductive([chain/2]).
+-type chain(N, A) :: ebi:ctor(nil, chain(0, A))
+                   | ebi:ctor({link, A, chain(M, A)}, chain(ebi:succ(M), A)).
+
+-total([pack/1, lookup/2, kind/1, seed/1, count/1]).
+
+-spec pack(ebi:vec(N, A)) -> ebi:sigma(ebi:nat(L), ebi:vec(L, A)).
+pack(Xs) -> {length(Xs), Xs}.
+
+-spec lookup(ebi:vec(N, A), ebi:fin(N)) -> A.
+lookup([X | _], 0) -> X;
+lookup([_ | Xs], I) when I > 0 -> lookup(Xs, I - 1).
+
+-spec kind(size | bytes) -> ebi:type().
+kind(bytes) -> ebi:binary();
+kind(size) -> ebi:nat().
+
+-spec seed(ebi:val(Tag, size | bytes)) -> ebi:app(kind, Tag).
+seed(size) -> 8 div 2;
+seed(bytes) -> <<1, 2>>.
+
+-spec count(chain(N, A)) -> ebi:nat(N).
+count(nil) -> 0;
+count({link, _, Xs}) -> 1 + count(Xs).

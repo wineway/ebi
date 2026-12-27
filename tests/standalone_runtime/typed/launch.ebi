@@ -1,0 +1,15 @@
+-module(launch).
+-export([main/0]).
+
+-spec main() -> u32().
+main() -> park(47).
+
+%% Only a completed receive may consume the cell. Cancellation retires it.
+-spec park(u32()) -> u32().
+park(X) ->
+    {ok,C} = ebi_heap:alloc(X),
+    self() ! ignored,
+    receive
+        ready -> ebi_heap:take(C)
+    after 25 -> ebi_heap:take(C)
+    end.

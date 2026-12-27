@@ -137,10 +137,10 @@ main() -> fun diff/1.
 -spec ignore(fun(() -> ebi:nat())) -> ebi:nat().
 ignore(_) -> 42.
 """)
-    # Total higher-order signatures reach proof translation only after all
-    # call-site evidence has been validated. This proof fragment is unsupported.
-    unsupported = invoke("total callback unsupported", good, code="E_ROCQ_UNSUPPORTED")
-    assert "value type fun(" in unsupported, unsupported
+    # All call-site evidence must be checked before the model rejects the
+    # once permission, which is outside the plain total callback fragment.
+    unsupported = invoke("total once callback unsupported", good, code="E_ROCQ_UNSUPPORTED")
+    assert "value type ebi:once(fun(() -> non_neg_integer()))" in unsupported, unsupported
 
     # The same alias, capture, once and recursion paths are checked under
     # purity with ordinary integer subtraction and no proof obligations.

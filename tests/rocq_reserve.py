@@ -101,7 +101,8 @@ def invalid_requests():
         run(EBI, "check", src.name, *cli, bad.name, reject="E_MEMORY_MANIFEST", **disabled)
     run(EBI, "check", src.name, *cli, "missing.memory", reject="E_MEMORY_MANIFEST", **disabled)
     run(EBI, "build", src.name, *cli, "local_size.memory", "--emit-interface",
-        reject="--emit-interface", **disabled)
+        "-o", "offline", reject="E_ROCQ_TOOL", **disabled)
+    assert not (work / "offline").exists()
     # A colliding model must not destroy the manifest, even with a valid .v suffix.
     (work / "request.v").write_text(valid)
     run(EBI, "check", src.name, *cli, "request.v", "--emit-rocq", "request.v",

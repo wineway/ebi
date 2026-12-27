@@ -99,9 +99,10 @@ void addResourceEffects(const Function& owner, const Clauses& rows, const Node& 
             now.add("region", e.loc, name);
         if (!e.arenaIntrinsic)
             now.add("resource", e.loc, name);
-    } else if (e.module == "ebi_slice" && e.text == "checked_sub" && e.args.size() == 3 &&
-               byteBuffer(e.args.front()->type)) {
-        now.add("resource", e.loc, "ebi_slice:checked_sub/3");
+    } else if (e.module == "ebi_slice" && e.args.size() == 3 &&
+               (e.text == "put" || e.text == "checked_sub_mut" ||
+                (e.text == "checked_sub" && byteBuffer(e.args.front()->type)))) {
+        now.add("resource", e.loc, "ebi_slice:" + e.text + "/3");
     }
 }
 } // namespace ebi

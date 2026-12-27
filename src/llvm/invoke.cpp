@@ -1,9 +1,10 @@
+#include "../runtime/ebi_runtime.h"
 #include "continuation.hpp"
 
 namespace ebi::aot {
 // Enter a statically resolved, potentially waiting function. A tail call
 // forwards the caller's destination. Otherwise the runtime holds the
-// completion callback until the child returns, possibly on another worker.
+// completion callback until the child returns on the owning fiber.
 void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const RuntimeNodes& rest,
                      Env& env) {
     const auto& loc = call->loc;
@@ -12,7 +13,8 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
         reject(loc, "waiting calls require a process and an untagged result");
     for (const auto& input : callee.source.inputs) {
         auto domain = scalarDomain(input);
-        if (!simpleInt(domain) && domain->kind != K::Float && !booleanType(domain))
+        if (!simpleInt(domain) && domain->kind != K::Float && !booleanType(domain) &&
+            !(processes && domain->kind == K::Pid))
             reject(loc, "waiting calls require numeric arguments or booleans");
     }
     T* type = nullptr;
@@ -21,7 +23,8 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
             !booleanType(callee.payload))
             reject(loc, "waiting calls require a numeric, boolean or caller-slot result");
         type = storage(callee.payload, loc);
-        if (output.getDataLayout().getTypeAllocSize(type).getFixedValue() > 16)
+        if (output.getDataLayout().getTypeAllocSize(type).getFixedValue() >
+            EBI_RT_FRAME_RESULT_BYTES)
             reject(loc, "a waiting scalar result exceeds the continuation ABI");
     }
 
@@ -50,7 +53,7 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
         auto* transfer = b.CreateCall(callee.function, args);
         if (current->function->getFunctionType() == callee.function->getFunctionType())
             transfer->setTailCallKind(llvm::CallInst::TCK_MustTail);
-        b.CreateRet(transfer);
+        returnStatus(transfer, transfer);
         invokes.push_back(std::move(info));
         return;
     }
@@ -63,7 +66,6 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
             reject(loc, "cannot preserve a borrowed argument across a waiting call");
         saved.add(arg);
     }
-    saved.pack();
     auto* ptr = b.getPtrTy();
     auto* status = b.getInt32Ty();
     auto* start = saved.callback(call, ".start.", {ptr, ptr, ptr});
@@ -76,8 +78,7 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
 
     saved.start(start, callee.function, args);
     auto* dest = slot ? slot : llvm::ConstantPointerNull::get(ptr);
-    b.CreateRet(runtimeCall("invoke", {out, runtimeContext, dest, saved.state,
-                                       b.getInt64(saved.bytes), start, complete}));
+    b.CreateRet(saved.schedule("invoke_frame", {out, runtimeContext, dest}, {start, complete}));
     saved.resume(complete, [&](Env& bindings) {
         propagate(complete->getArg(4), false);
         auto result = slot ? stackValue(callee.payload, saved.get(slot), loc)

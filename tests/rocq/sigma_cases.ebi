@@ -1,0 +1,40 @@
+-module(sigma_cases).
+-export([inspect/0]).
+-total([stamp/1, empty/0, literal/0, lengths/1, layered/1, inspect/0]).
+
+-spec stamp(ebi:vec(Size, Item)) -> ebi:sigma(ebi:nat(Count), ebi:vec(Count, Item)).
+stamp(Values) -> {length(Values), Values}.
+
+-spec empty() -> ebi:vec(0, ebi:nat()).
+empty() -> [].
+
+-spec literal() -> ebi:sigma(ebi:nat(L), ebi:vec(L, ebi:nat())).
+literal() -> {2, [4, 7]}.
+
+-spec lengths(ebi:sigma(ebi:nat(L), ebi:vec(L, ebi:nat()))) ->
+    {ebi:nat(), ebi:nat()}.
+lengths({Count, Items}) -> {Count, length(Items)}.
+
+%% The input and the pair introduce different N binders.
+-spec layered(ebi:vec(N, T)) ->
+    ebi:sigma(ebi:nat(N), ebi:vec(N,
+        ebi:sigma(ebi:nat(M), ebi:vec(M, ebi:vec(N, ebi:nat()))))).
+layered(Xs) -> {1, [{2, [[length(Xs)], [9]]}]}.
+
+-spec inspect() ->
+    {ebi:sigma(ebi:nat(A), ebi:vec(A, ebi:nat())),
+     ebi:sigma(ebi:nat(B), ebi:vec(B, ebi:nat())),
+     ebi:sigma(ebi:nat(C), ebi:vec(C, ebi:nat())),
+     ebi:sigma(ebi:nat(D), ebi:vec(D, ebi:nat())),
+     ebi:sigma(ebi:nat(E), ebi:vec(E, {ebi:nat(), {ebi:nat()}})),
+     ebi:sigma(ebi:nat(F), ebi:vec(F, ebi:nat())),
+     ebi:sigma(ebi:nat(N), ebi:vec(N,
+         ebi:sigma(ebi:nat(M), ebi:vec(M, ebi:vec(N, ebi:nat()))))),
+     {ebi:nat(), ebi:nat()}, {ebi:nat(), ebi:nat()}}.
+inspect() ->
+    Single = stamp([17]),
+    Changed = stamp([5, 3, 2, 2]),
+    Nested = stamp([{4, {7}}, {9, {0}}]),
+    %% The two final projections come from distinct pairs.
+    {sigma:main(), stamp(empty()), Single, Changed, Nested, literal(), layered([1, 2, 3]),
+     lengths(Changed), {element(1, Single), length(element(2, Changed))}}.

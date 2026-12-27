@@ -1,0 +1,6 @@
+-module(launch).
+-export([main/0]).
+
+%% An odd iteration count reverses the bytes at the final call.
+-spec main() -> u32().
+main() -> worker:run(100001,7,9).

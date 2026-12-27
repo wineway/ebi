@@ -1,4 +1,5 @@
 """Evidence must belong to the same evaluation and immutable projection."""
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -195,12 +196,21 @@ read_index(N) ->
 -spec main() -> {atom(), atom()}.
 main() -> {read_index(0), read_index(1)}.
 """)
+    missing = str(root / "absent")
     run = subprocess.run([EBI, "check", "origin.ebi"], cwd=root, text=True,
+                         env={**os.environ, "EBI_ROCQ": missing, "EBI_ROCQCHK": missing},
                          capture_output=True, timeout=45)
-    assert run.returncode == 1 and "E_ROCQ_UNSUPPORTED: guarded clause in origin:index/2" in run.stderr, run
-    print("PASS explicit rejection of guarded total recursion")
+    assert run.returncode == 1 and "E_ROCQ_TOOL:" in run.stderr and missing in run.stderr, run
+    print("PASS guarded total recursion requires the proof tools")
 
     if proof_enabled():
+        result = subprocess.run([EBI, "verify", "origin.ebi", "--dump-core", "--dump-runtime"],
+                                cwd=root, text=True, capture_output=True, timeout=300)
+        assert result.returncode == 0, result.stdout + result.stderr
+        core, runtime = result.stdout.split("runtime-core entry=", 1)
+        assert "rocq verified total origin:index/2" in core and "origin:read_index/1" in core, core
+        assert "atom bad_index" in runtime, runtime
+        print("PASS guarded total recursion with a projected alias")
         checked = 0
         for flags, cases in pending.items():
             # One verification unit per specialization mode amortizes kernel

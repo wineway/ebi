@@ -1,0 +1,33 @@
+-module(mail).
+-export([main/0]).
+
+%% A sleeping sibling must not prevent the relay or its child from running.
+-spec main() -> u32().
+main() ->
+    P = self(),
+    Listener = spawn(fun() -> listener(P) end),
+    start = spawn(fun() -> relay(P,Listener) end) ! start,
+    receive
+        confirmed ->
+            receive
+                forwarded -> receive done -> 201 after 0 -> 91 end
+            after 0 -> 92 end
+    after 250 -> 93 end.
+
+-spec listener(pid()) -> u32().
+listener(P) ->
+    receive ping -> P ! confirmed, 1 end.
+
+-spec relay(pid(),pid()) -> u32().
+relay(P,Listener) ->
+    receive
+        start ->
+            Grandchild = spawn(fun() -> finish(P,Listener) end),
+            Grandchild ! job,
+            P ! forwarded,
+            2
+    end.
+
+-spec finish(pid(),pid()) -> u32().
+finish(P,Listener) ->
+    receive job -> Listener ! ping, P ! done, 3 end.

@@ -2,7 +2,7 @@
 -ebi([arena]).
 -export([probe/0, empty/0, short/0, pair/0, ignored/0, regional/0, tail/1,
          parked/0, nested/0, mixed/1, into_raw/0, catch_before/1, catch_after/1,
-         catch_child/0, waiting_child/0, handler/2, cleaning/1, copy_after/1]).
+         catch_child/0, waiting_child/0, handler/2, cleaning/1, copy_after/1, interval/2]).
 
 -spec probe() -> binary().
 probe() ->
@@ -17,6 +17,24 @@ empty() ->
     B = gc:hint(<<>>),
     {ok,H} = heap:zalloc(byte_size(B)),
     ok = ebi_mem:write(H, 0, B),
+    ebi_mem:freeze(H).
+
+-spec offset(byte(), byte()) -> 0..2.
+offset(X,Y) ->
+    {A,B} = stack:hint({X,Y}),
+    (A + 2*B) rem 3.
+
+%% Keep the root, the caller's pair and the first result through a move.
+-spec interval(byte(), byte()) -> binary().
+interval(X,Y) ->
+    B = gc:hint(<<31,77>>),
+    P = stack:hint({X,Y}),
+    First = offset(X,Y),
+    erlang:yield(),
+    {A,C} = P,
+    Second = offset(C,A),
+    {ok,H} = heap:zalloc(5),
+    ok = ebi_mem:write(H, First + Second, B),
     ebi_mem:freeze(H).
 
 -spec short() -> binary().
@@ -139,7 +157,7 @@ cleaning(D) ->
     after erlang:yield(), _ = byte_size(B)
     end.
 
-%% Reuse the failed body's entire manual quota after migration.
+%% Reuse the failed body's entire manual quota after resumption.
 -spec copy_after(u8()) -> binary().
 copy_after(D) ->
     B = gc:hint(<<7,9>>),

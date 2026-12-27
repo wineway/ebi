@@ -1,5 +1,6 @@
 #include "ebi/flow.hpp"
 #include "emitter.hpp"
+#include "runtime_visit.hpp"
 
 #include <algorithm>
 
@@ -58,32 +59,14 @@ void Emitter::findWaiters() {
             waiters.insert(id);
             queue.push_back(id);
         }
-        std::vector<const RuntimeExpr*> work;
-        auto visit = [&](const RuntimeNodes& nodes) {
-            for (const auto& n : nodes)
-                work.push_back(n.get());
-        };
-        auto branches = [&](const RuntimeClauses& clauses) {
-            for (const auto& clause : clauses) {
-                visit(clause.patterns);
-                for (const auto& guard : clause.guards)
-                    visit(guard);
-                visit(clause.body);
-            }
-        };
-        branches(fn.source.clauses);
-        while (!work.empty()) {
-            auto* node = work.back();
-            work.pop_back();
+        visitTerms<VisitScope::CurrentProcess>(fn.source.clauses, [&](const RuntimeNode& node) {
             if (node->op == Op::Call && node->target && !node->target->external) {
                 KeyedFunction to{node->target->module, node->target->key};
                 calls[id].push_back(
                     {to, node->loc, node->tail && interrupted.contains(node->valueId)});
                 reverse[to].push_back(id);
             }
-            visit(node->args);
-            branches(node->clauses);
-        }
+        });
     }
     for (size_t i = 0; i < queue.size(); ++i)
         for (const auto& caller : reverse[queue[i]])

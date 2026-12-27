@@ -1,0 +1,16 @@
+-module(launch).
+-export([main/0]).
+
+%% The unmatched message remains queued until the saved receive is cancelled.
+-spec main() -> u32().
+main() -> park(47).
+
+-spec park(u32()) -> u32().
+park(X) ->
+    {ok,C} = ebi_heap:alloc(X),
+    N = ebi_heap:take(C),
+    {ok,H} = heap:zalloc(4),
+    self() ! ignored,
+    receive
+        ready -> ebi_mem:free(H), N
+    end.

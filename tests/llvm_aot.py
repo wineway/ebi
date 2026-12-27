@@ -236,7 +236,7 @@ def integration():
     rejected.write_text("""-module(rejected).
 -export([main/0]).
 -spec main() -> u32().
-main() -> self() ! step, 42.
+main() -> Pid = self(), Pid ! {step, 1}, 42.
 """)
     run(EBI, "build", demo, rejected, "-o", default, error="E_LLVM_UNSUPPORTED")
     assert files(default) == previous

@@ -184,7 +184,8 @@ struct Analysis {
                     state.coverage(*b).entire(x->loc, "ebi_mem:freeze");
                 return Flow::one(std::move(state), Value::fromType(x->type));
             }
-            if (name != "read" && name != "write" && name != "copy" && name != "checked_sub")
+            if (name != "read" && name != "write" && name != "copy" && name != "checked_sub" &&
+                name != "checked_sub_mut")
                 return Flow::one(std::move(state), Value::fromType(x->type));
 
             auto offset = args[1].size;
@@ -361,7 +362,8 @@ struct Analysis {
                 if (x->target)
                     return invoke(x, *x->target, args, std::move(state));
                 if (x->module == "ebi_mem" ||
-                    (x->module == "ebi_slice" && x->text == "checked_sub"))
+                    (x->module == "ebi_slice" &&
+                     (x->text == "checked_sub" || x->text == "checked_sub_mut")))
                     return memory(x, args, std::move(state));
                 if (auto value = scalarBuiltin(x, args))
                     return Flow::one(std::move(state), std::move(*value));

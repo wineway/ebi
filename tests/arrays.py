@@ -328,7 +328,9 @@ def negative(s):
         ("stride", "type mismatch", "-spec f(slice(u8())) -> slice(u16()). f(S) -> S."),
         ("length", "E_ARRAY_LENGTH", "-spec f(slice(1,u8()),slice(2,u8())) -> ok. f(A,B) -> same(A,B).\n"
          "-spec same(slice(N,u8()),slice(N,u8())) -> ok. same(_,_) -> ok."),
-        ("mutable", "E_SLICE_PERMISSION", "-spec f(borrow_mut(slice(u8()))) -> integer(). "
+        ("mutable_array", "E_SLICE_PERMISSION", "-spec f(borrow_mut(array(2,u8()))) -> integer(). "
+         "f(A) -> ebi_array:length(A)."),
+        ("mutable_element", "E_SLICE_PERMISSION", "-spec f(borrow_mut(slice(u16()))) -> integer(). "
          "f(S) -> ebi_slice:length(S)."),
         ("export", "E_EXPORT_RESOURCE", "-export([f/1]). -spec f(slice(u8())) -> slice(u8()). f(S) -> S."),
         ("return_local", "E_SLICE_ESCAPE", "-spec f(u8()) -> slice(u8()). "

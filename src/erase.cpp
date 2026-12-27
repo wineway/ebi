@@ -17,6 +17,7 @@ namespace {
 class Lowering {
     RuntimeProgram& program;
     RuntimeFunction& function;
+    VariantAnnotations variants;
     std::set<unsigned> seenBindings;
     struct LambdaScope {
         std::set<unsigned> outer, captures;
@@ -45,7 +46,10 @@ class Lowering {
         out->type = x->type ? erasedType(x->type) : Ty{};
         out->valueId = x->valueId;
         out->binding = x->binding;
+        if (auto it = variants.find(x->valueId); it != variants.end())
+            out->variant = it->second;
         out->stack = x->stack;
+        program.sendsMessages |= x->op == Op::BinaryOp && x->text == "!";
         if (x->explicitAllocation && !program.firstAllocationSite)
             program.firstAllocationSite = x->loc;
         out->gc = x->gc;
@@ -61,8 +65,10 @@ class Lowering {
             seenBindings.insert(x->binding);
         }
         program.needsMemory |= resourceType(x->type) || (x->op == Op::Call &&
-            (x->module == "ebi_mem" || x->module == "ebi_heap" || (x->module == "ebi_slice" && x->text == "checked_sub" &&
-             !x->args.empty() && resourceType(x->args.front()->type))));
+            (x->module == "ebi_mem" || x->module == "ebi_heap" ||
+             (x->module == "ebi_slice" &&
+              (x->text == "put" || x->text == "checked_sub_mut" ||
+               (x->text == "checked_sub" && !x->args.empty() && resourceType(x->args.front()->type))))));
         if (x->stack) function.requirements["stack"].push_back(*x->stack);
         if (auto f = x->target)
             out->target = TargetFunction{f->module, f->runtimeKey(), f->checkedExport, f->external};
@@ -113,7 +119,8 @@ class Lowering {
     }
 
 public:
-    Lowering(RuntimeProgram& runtime, RuntimeFunction& output) : program(runtime), function(output) {}
+    Lowering(RuntimeProgram& runtime, RuntimeFunction& output, const Function& source)
+        : program(runtime), function(output), variants(analyzeVariants(source)) {}
 
     RuntimeClauses clauses(const Clauses& cs, bool tail, const Signature* signature = nullptr) {
         RuntimeClauses out;
@@ -134,6 +141,8 @@ public:
 // approximation of erasure should supply nodes for this report.
 struct RuntimeDump {
     std::ostringstream out;
+    std::ostringstream variants;
+    std::string functionName;
 
     void projection(const Path& fields) {
         out << "root";
@@ -199,6 +208,12 @@ struct RuntimeDump {
                 << " full=" << e.fullExpression << " captures=[";
             for (size_t j = 0; j < e.captures.size(); ++j) out << (j ? "," : "") << e.captures[j];
             out << "] " << e.loc.str() << '\n';
+            if (e.variant) {
+                variants << "  variant " << functionName << " v" << e.valueId << " "
+                         << describeVariant(*e.variant);
+                if (e.binding) variants << " binding=b" << e.binding;
+                variants << '\n';
+            }
             terms(e.args, indent + "  ", "arg");
             clauses(e.clauses, indent + "  ");
         }
@@ -224,14 +239,22 @@ std::string RuntimeProgram::dump() const {
         for (auto& f : module.functions) {
             Types inputs;
             for (auto& t : f.inputs) inputs.push_back(erasedType(t));
-            report.out << "  function " << module.name << ":" << label(f.key)
+            report.functionName = module.name + ":" + label(f.key);
+            report.out << "  function " << report.functionName
                        << " (" << display(inputs) << ") -> " << show(erasedType(f.output))
                        << " " << f.loc.str() << '\n';
+            for (const auto& [parameter, head] : f.constructorBindings) {
+                report.variants << "  selected " << report.functionName << " " << parameter << "=";
+                if (head->module.empty()) report.variants << head->name;
+                else report.variants << head->module << ":" << head->name << "/1";
+                report.variants << '\n';
+            }
             report.clauses(f.clauses, "    ");
             if (f.contract) report.resources(*f.contract);
             if (f.flow) report.out << f.flow->dump();
         }
     }
+    if (!report.variants.view().empty()) report.out << "variants\n" << report.variants.view();
     return report.out.str();
 }
 
@@ -252,12 +275,23 @@ RuntimeProgram lower(Verified checked) {
                                      f.requirements};
             for (auto& t : f.sig->inputs)
                 if (!ghost(t)) function.inputs.push_back(t);
+            // An exclusive view carries a runtime handle even in a module
+            // that only reads it and never creates the original loan.
+            out.needsMemory |= std::ranges::any_of(function.inputs, writableSlice);
             function.output = f.sig->output;
+            function.requested = !f.specialization.requests.empty();
+            function.instance = f.instanceOf != nullptr;
+            function.constructorBindings = f.constructorBindings;
+            if (f.instanceOf && isTupleTemplate(*f.instanceOf)) {
+                const auto& op = f.instanceOf->clauses.front().body.front();
+                function.tupleExpansion = op->text == "tuple_all" ? TupleExpansion::All
+                                                                  : TupleExpansion::Sequence;
+            }
             if (f.contract && (!f.contract->cleanups.empty() || !f.contract->argumentCleanups.empty() ||
                                !f.contract->pendingCleanups.empty() || !f.contract->boundCleanups.empty()))
                 out.needsMemory = true;
             function.contract = f.contract;
-            function.clauses = Lowering(out, function).clauses(f.clauses, true, &*f.sig);
+            function.clauses = Lowering(out, function, f).clauses(f.clauses, true, &*f.sig);
             function.flow = controlFlow(function);
             module.functions.push_back(std::move(function));
         }

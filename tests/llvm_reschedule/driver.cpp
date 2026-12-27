@@ -1,4 +1,4 @@
-#include "ebi_mailbox.h"
+#include "../llvm_frames.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -44,28 +44,31 @@ static void rotate(unsigned mode, bool slot, bool mutual, unsigned rounds) {
     auto entry = target(slot, mutual);
     uint16_t result = UINT16_MAX;
     int32_t status = entry(&result, ctx, rounds, 1, 2);
-    ebi_rt_mailbox_stats initial{};
-    check(ebi_rt_v1_mailbox_stats(&initial, ctx) == 0 && initial.saved_bytes > 0);
-    auto resume = [&](unsigned count) {
-        for (unsigned n = 0; n != count; ++n) {
-            check(status == EBI_RESUME_WAITING && result == UINT16_MAX);
-            if (n == 0 || n + 1 == count) {
-                uint32_t kind = 0;
-                ebi_rt_stack_stats parked{};
-                check(ebi_rt_v1_pending_kind(&kind, ctx) == 0 && kind == EBI_RT_PENDING_YIELD);
-                ebi_rt_mailbox_stats waiting{};
-                check(ebi_rt_v1_mailbox_stats(&waiting, ctx) == 0 && waiting.pending == 1 &&
-                      waiting.saved_bytes == initial.saved_bytes);
-                check(ebi_rt_v1_stack_stats(&parked, ctx) == 0 && parked.used_bytes == quota &&
-                      parked.frames == 1u + slot && !parked.native_bytes && !parked.sync_depth);
-            }
-            status = ebi_rt_v1_resume(&result, ctx);
+    const auto initial = parkedFrames(ctx, 1u + slot);
+    check(initial.allocations == 1 && initial.grows == 1);
+    // Probe ownership at both ends of each half, even after many tail transfers.
+    const unsigned middle = (rounds + 1) / 2;
+    for (unsigned n = 0; n != rounds; ++n) {
+        check(status == EBI_RESUME_WAITING && result == UINT16_MAX);
+        if (n == 0 || n + 1 == middle || n == middle || n + 1 == rounds) {
+            const auto before = parkedFrames(ctx, 1u + slot);
+            check(before.used_bytes == initial.used_bytes &&
+                  before.allocations == initial.allocations);
+            std::thread other(
+                [&] { check(ebi_rt_v1_resume(&result, ctx) == EBI_RESUME_NOT_OWNER); });
+            other.join();
+            check(result == UINT16_MAX && sameFrameStats(before, frameStats(ctx)));
+            uint32_t kind = 0;
+            ebi_rt_stack_stats parked{};
+            check(ebi_rt_v1_pending_kind(&kind, ctx) == 0 && kind == EBI_RT_PENDING_YIELD);
+            ebi_rt_mailbox_stats waiting{};
+            check(ebi_rt_v1_mailbox_stats(&waiting, ctx) == 0 && waiting.pending == 1 &&
+                  waiting.resumes == n && waiting.suspensions == n + 1 && !waiting.saved_bytes);
+            check(ebi_rt_v1_stack_stats(&parked, ctx) == 0 && parked.used_bytes == quota &&
+                  parked.frames == 1u + slot && !parked.native_bytes && !parked.sync_depth);
         }
-    };
-    // Run part of the chain off the initiating thread, then migrate back.
-    std::thread worker(resume, (rounds + 1) / 2);
-    worker.join();
-    resume(rounds / 2);
+        status = ebi_rt_v1_resume(&result, ctx);
+    }
     check(status == 0 && result == ((rounds & 1) ? 513 : 258));
     ebi_rt_mailbox_stats mail{};
     ebi_rt_stack_stats stats{};
@@ -73,15 +76,17 @@ static void rotate(unsigned mode, bool slot, bool mutual, unsigned rounds) {
           mail.suspensions == rounds && mail.resumes == rounds && !mail.receives &&
           mail.timeouts == (mutual && slot ? rounds : 0));
     check(ebi_rt_v1_stack_stats(&stats, ctx) == 0 && !stats.used_bytes && !stats.frames &&
-          !stats.native_pushes && !stats.sync_entries && stats.process_pushes == rounds + slot &&
-          stats.process_pops == stats.process_pushes && stats.process_peak == quota &&
-          stats.process_allocations == stats.process_releases);
-    std::printf("%u %u %u %u %u %llu %llu %llu %llu %llu\n", mode, unsigned(slot), unsigned(mutual),
-                rounds, unsigned(result), static_cast<unsigned long long>(initial.saved_bytes),
-                static_cast<unsigned long long>(mail.timeouts),
-                static_cast<unsigned long long>(mail.resumes),
-                static_cast<unsigned long long>(stats.process_pushes),
-                static_cast<unsigned long long>(stats.peak_bytes));
+          !stats.native_pushes && !stats.sync_entries && !stats.sync_fallbacks &&
+          stats.process_pushes == rounds + slot && stats.process_pops == stats.process_pushes &&
+          stats.process_peak == quota && stats.process_allocations == stats.process_releases);
+    auto frames = releasedFrames(ctx);
+    check(frames.allocations == initial.allocations && frames.grows == initial.grows);
+    std::printf("%u %u %u %u %u", mode, unsigned(slot), unsigned(mutual), rounds, unsigned(result));
+    for (auto count : {mail.saved_bytes, mail.timeouts, mail.resumes, stats.process_pushes,
+                       stats.peak_bytes, initial.used_bytes, frames.peak_bytes, frames.pushes,
+                       frames.pops, frames.grows, frames.allocations})
+        std::printf(" %llu", static_cast<unsigned long long>(count));
+    std::puts("");
 }
 
 int main() {
@@ -97,15 +102,18 @@ int main() {
                 ebi_rt_stack_stats stats{};
                 check(ebi_rt_v1_stack_stats(&stats, shortStack.get()) == 0 && !stats.used_bytes &&
                       stats.limit_failures == 1 && out == UINT16_MAX);
+                releasedFrames(shortStack.get());
             }
         }
         for (unsigned char flag : {0, 1}) {
             auto owner = process(mode, 4);
             uint8_t out = UINT8_MAX;
             check(ebi_6_rounds_check_1(&out, owner.get(), flag) == EBI_RESUME_WAITING);
+            parkedFrames(owner.get(), 2);
             check(out == UINT8_MAX);
             check(ebi_rt_v1_resume(&out, owner.get()) == (flag ? 0 : 3));
             check(out == (flag ? 7 : UINT8_MAX));
+            releasedFrames(owner.get());
         }
     }
 }

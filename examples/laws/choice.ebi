@@ -1,0 +1,13 @@
+-module(choice).
+-behaviour(monad, [option/1]).
+-lawful(monad, [option/1]).
+-export_type([option/1]).
+-export_ebi([pure/1, bind/2]).
+-type option(T) :: {ok, T} | none.
+
+-spec pure(T) -> option(T).
+pure(Value) -> {ok, Value}.
+
+-spec bind(option(T), fun((T) -> option(U))) -> option(U).
+bind(none, _) -> none;
+bind({ok, Value}, Next) -> Next(Value).

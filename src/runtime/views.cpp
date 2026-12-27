@@ -148,6 +148,20 @@ void exitViews(ViewsSlot& slot) {
     }
 }
 
+// The caller holds the context table lock. A read-only observation must
+// never register an outstanding view operation that can block process_leave.
+void inspectViews(ebi_rt_view_stats& out, const ViewsSlot& slot) {
+    if (const auto& heap = slot.active) {
+        std::lock_guard lock(heap->mutex);
+        out = heap->stats;
+        out.objects = heap->objects.size();
+        out.roots = heap->roots.size();
+    } else {
+        out = {};
+        out.quota = UINT64_MAX;
+    }
+}
+
 namespace {
 template <typename F>
 Status withViews(ebi_rt_context* ctx, ViewAccess access, F execute) noexcept {
@@ -157,8 +171,7 @@ Status withViews(ebi_rt_context* ctx, ViewAccess access, F execute) noexcept {
         std::shared_ptr<Views> heap;
         uint32_t owner;
         Size limit;
-        auto status = accessViews(ctx, access, {}, heap, owner, limit);
-        if (status && !(access == ViewAccess::Inspect && status == EBI_RT_CLOSED))
+        if (auto status = accessViews(ctx, access, {}, heap, owner, limit))
             return status;
         if (!heap) {
             if (access != ViewAccess::Create && access != ViewAccess::Collect) {
@@ -173,7 +186,7 @@ Status withViews(ebi_rt_context* ctx, ViewAccess access, F execute) noexcept {
                 return error;
         }
         Lock lock(heap->mutex);
-        if (heap->closed && access != ViewAccess::Inspect)
+        if (heap->closed)
             return EBI_RT_CLOSED;
         return execute(*heap, owner, limit, lock);
     } catch (const std::bad_alloc&) {
@@ -317,17 +330,6 @@ Status ebi_rt_v1_view_drop(ebi_rt_context* ctx, Root input) {
 Status ebi_rt_v1_view_collect(ebi_rt_context* ctx) {
     return withViews(ctx, ViewAccess::Collect, [](Views& heap, uint32_t, Size, Lock&) -> Status {
         heap.collect();
-        return EBI_RT_OK;
-    });
-}
-
-Status ebi_rt_v1_view_stats(ebi_rt_view_stats* out, ebi_rt_context* ctx) {
-    if (!out)
-        return EBI_RT_BADARG;
-    return withViews(ctx, ViewAccess::Inspect, [&](Views& heap, uint32_t, Size, Lock&) -> Status {
-        *out = heap.stats;
-        out->objects = heap.objects.size();
-        out->roots = heap.roots.size();
         return EBI_RT_OK;
     });
 }

@@ -664,6 +664,10 @@ void inFlight(bool raw) {
             }
         });
         gate.entered.wait();
+        uint32_t serial{};
+        void* slot{};
+        CHECK(ebi_rt_v1_process_claim(&serial, p) == EBI_RT_NOT_OWNER && !serial);
+        CHECK(ebi_rt_v1_stack_push(&slot, p, 1, 1, nullptr) == EBI_RT_NOT_OWNER && !slot);
         if (point == EBI_RT_TEST_READ)
             OK(ebi_rt_v1_free(p, a));
         else if (point == EBI_RT_TEST_COPY)

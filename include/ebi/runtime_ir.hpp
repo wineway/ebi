@@ -1,6 +1,7 @@
 #pragma once
 
-#include "ebi/core.hpp"
+#include "ebi/interface.hpp"
+#include "ebi/variants.hpp"
 
 namespace ebi {
 class Verified;
@@ -41,11 +42,16 @@ struct RuntimeExpr {
     std::vector<BindingMerge> merges;
     // Only the explicitly marked allocation, never a nested operand.
     std::optional<Loc> stack, gc;
+    std::shared_ptr<const VariantAnnotation> variant;
 
     bool yields() const {
         return op == Op::Call && !target && module == "erlang" && text == "yield" && args.empty();
     }
 };
+
+// Only resolved template instances receive this marker. Source names alone
+// cannot identify an expansion or a particular Applicative implementation.
+enum class TupleExpansion { None, All, Sequence };
 
 struct RuntimeFunction {
     Key key;
@@ -59,6 +65,10 @@ struct RuntimeFunction {
     Ty output;
     std::shared_ptr<const FunctionContract> contract;
     std::shared_ptr<const ControlFlow> flow;
+    bool requested{}, instance{};
+    // Keep selected Behaviour heads separate from structural value shapes.
+    Subst constructorBindings;
+    TupleExpansion tupleExpansion{TupleExpansion::None};
 };
 
 struct RuntimeModule {
@@ -75,7 +85,7 @@ struct RuntimeModule {
 class VerifiedUpdate {
     friend class Verified;
     VerifiedUpdate(const Function& f, unsigned site, std::string rule,
-                   std::string declaration, std::string source)
+                   std::string declaration, std::shared_ptr<const std::string> source)
         : module(f.module), key(f.runtimeKey()), contract(f.contract), operation(site),
           model(std::move(rule)), theorem(std::move(declaration)), checkedSource(std::move(source)) {}
 
@@ -84,7 +94,8 @@ public:
     const Key key;
     const std::shared_ptr<const FunctionContract> contract;
     const unsigned operation;
-    const std::string model, theorem, checkedSource;
+    const std::string model, theorem;
+    const std::shared_ptr<const std::string> checkedSource;
 };
 
 struct RuntimeProgram {
@@ -92,9 +103,12 @@ struct RuntimeProgram {
     std::string entry;
     unsigned wordBits{64};
     bool needsMemory{};
+    bool sendsMessages{};
     std::optional<Loc> firstGcSite;
     std::optional<Loc> firstAllocationSite;
-    std::shared_ptr<const VerifiedUpdate> verifiedUpdate;
+    std::map<std::pair<std::string, Key>, std::shared_ptr<const VerifiedUpdate>> verifiedUpdates;
+    // Publication metadata only. It cannot authorize a native update.
+    std::vector<MemoryRequest> memoryRequests;
     // Symbolic entities and constants observed by the checked source. Each
     // selected ABI must solve them again before emission.
     std::vector<LayoutSubject> layoutSubjects;

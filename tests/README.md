@@ -10,6 +10,16 @@ ctest --preset native --parallel 3
 
 The standard tests cover the frontend, LLVM, and native execution. They include `proof_evidence`, `memory_lowering`, and `storage_lowering`, which run without an external verifier. The `backend` test compares the object files and reports from the default build with those from a build that explicitly selects LLVM. It also checks interface publication, rollback on failure, and concurrent reads and writes. The `backend_order` test checks the order of capability checks and artifact verification.
 
+## Standalone execution
+
+[Process groups](process_groups.cpp) and [compiled process programs](llvm_processes.py) exercise cooperative scheduling in independent concurrent groups. The host records the creating worker, one-time claim, published PID and local order for each process. Tests check overlapping lifetimes, parent and child messages, selective receive, repeated yields, a failed child, quota limits, stale PIDs, nested spawns, cancellation, owner-only cleanup and failure before publication. An idle group cannot take work from another. The standalone comparison repeats the source cases across optimization levels and verifies the fixed ownership and work stealing fields of the link report.
+
+On a Linux x86-64 native build, run `ctest --preset native -R 'standalone|llvm_cell_waits|process_groups|llvm_processes' --output-on-failure`. [Standalone programs](../docs/standalone.md) are compared with ordinary hosts across all four optimization levels. Tests check entry selection, scalar formats, exceptions, linked dependencies, execution without the toolchain, cancellation, quotas, stack selection, live roots and ownership. Recheck altered, mixed or incomplete publications without running a submitted program. The cell tests also use the IR probe to check that each resumed operation belongs to its original source and to the callback actually registered with the runtime.
+
+## Numeric sequences and exceptions
+
+Run `ctest --preset native -R 'sequence_plan|llvm_sequences|llvm_error_atoms' --output-on-failure` to compare [staged and fused loops](../docs/arrays.md#running-a-native-reduction). The planner tests use real erased programs and altered IR. Native tests compare callback order, mailbox traces, checked lookups, empty inputs, ordered floats, signed sums, explicit allocations and resource cleanup. They inspect the loop bodies and temporaries before LLVM optimization and check object imports after code generation. The atom tests distinguish exceptions from returned error tags, including across checked calls, and protect unused result slots against accidental reads.
+
 ## Rocq and Iris tests
 
 Follow the [pinned toolchain instructions](../tools/rocq/README.md) to set up the proof-only or full configuration. Configure and build the corresponding preset, then run `ctest --preset rocq` or `ctest --preset iris`. Both presets select tests by label. To run the full regression suite, including the standard tests, use `ctest --test-dir build/ri-iris --output-on-failure -j4`.
@@ -20,17 +30,30 @@ Follow the [pinned toolchain instructions](../tools/rocq/README.md) to set up th
 
 ## Pre-V1.1 regression cases
 
-The suite counts each of the original 24 regression cases once and records both the original expectations and what the compiler can verify today. For valid programs that the compiler cannot yet fully translate, it must report `E_ROCQ_UNSUPPORTED` and preserve previous artifacts. These cases do not count as successful proofs.
+The suite counts each of the 24 original regression cases once. It checks the original source, diagnostics, generated models and supported native entries. Unsupported representations in separate boundary tests must produce a specific diagnostic and leave earlier artifacts intact.
 
 | CTest | Checks |
 |---|---|
 | `frontend` | Core, erasure, arity limits for ordinary modules, and the native `demo` result of `42`. Three other ordinary examples exercise representations that LLVM lowering does not yet support |
 | `static` | Source locations, diagnostics, and publication status for 11 counterexamples, including incorrect use of reflexivity and a missing premise for subtraction |
-| `dependent` | Of the 13 original positive cases, 2 check ordinary semantics and 3 check arithmetic proofs and native results. The compiler must currently reject 8 cases involving higher-order functions, tuples, or guards with an explicit diagnostic |
+| `dependent` | 13 original positives. Two ordinary programs, two total callbacks, four tuple comparisons, two guarded indices using the host adapter and three arithmetic definitions. The eight callback, tuple and index cases all require actual proof and native execution |
 | `proofs` | Global assumptions and `rocqchk` results for 14 theorems in the [independent reference model](repair/Model.v) |
-| `examples` | The `arithmetic` and `properties` models both return `42`. Five other examples check the current translation limits individually |
+| `examples` | All six model values in the [model guide](../docs/rocq.md#model-examples), plus rejection of model evaluation for the non-total client |
 
 `tests/test.py` saves tool versions, inputs, expectations, commands, exit statuses, and output in `Testing/ebi/<suite-name>/report.json` under the working directory. To rerun just `static` and `dependent`, run `python3 -B ../../tests/test.py repair ./ebi` from the build directory. When running the script directly, specify the Rocq tools as described above or add them to `PATH`.
+
+The additional `llvm_host_integer` and `guarded_indices` suites check status and slot handling, arbitrary signed 128-bit responses, distinct calls, source evaluation order and object replay. `llvm_self_send` exercises the original two-receive callback under both scheduling policies.
+
+## Variant and verification tests
+
+- [Tuple collection](../docs/tuple-expansion.md#proving-collection-for-arbitrary-lengths) has source and malformed expansion tests (`tuple_law_requests`, `tuple_law_expansion`), induction and package tests (`rocq_tuple_all`, `rocq_tuple_interfaces`) and a linked comparison of `all` and `sequence` (`llvm_tuple_expansion`, `rocq_tuple_native`).
+
+- [Lawful instances](../docs/rocq.md#interface-laws) have separate tests for source requests (`law_requests`), proof statements and rejected instances (`rocq_laws`), package replay (`rocq_law_interfaces`) and linked calls (`rocq_law_native`, `rocq_derived`). `llvm_closures` exercises local captures and derived operations without a law request.
+- [Native and release checks](verification/README.md#native-and-release-checks) cover the original runnable programs (`rocq_native_sources`), fresh installation profiles and recovery (`release_plain`, `release_pure`, `release_iris`).
+
+- [VM01–VM15](../docs/variants.md) cover typed shapes, local selections, private ABI choices, generic bind dispatch, tag fusion, exceptions and waits. `variant_audit` checks malformed IR separately from source tests.
+- `rocq_callbacks`, `rocq_tuples`, `rocq_vectors`, `rocq_sigma`, `rocq_payload` and `rocq_families` check the model and original obligations. `rocq_callback_interfaces` and `rocq_dependent_interfaces` repeat these checks using only embedded definitions.
+- `memory_replay` runs with both proof tools unavailable. `iris_memory_interfaces` and `iris_memory_batch` check fresh proofs through imports, requirements, re-exports and shared dependencies. `verified_multi_update` binds two independent memory proofs to a single verified load. `iris_read_at`, `iris_write_at`, `iris_write_mut`, `iris_slice_put` and `iris_cell_after` check their source models. `llvm_read_at`, `llvm_write_at`, `llvm_write_mut`, `llvm_slice_put` and `llvm_cell_after` run separate native and fault-injection tests.
 
 ## Automatic effect inference
 
@@ -78,6 +101,8 @@ EBI_TEST_UPDATE_MATRIX=1 ctest --test-dir build/native -R '^verified_update_' --
 
 ## Native buffers, arenas, and cleanup
 
+For [exclusive byte slices](../docs/arrays.md#exclusive-byte-views), run `ctest --preset native -R 'mutable_slice|slice_intervals|slice_loans|backend$' --output-on-failure`. The checker tests include 97 source cases and compare 3,120 pairs of byte ranges and accesses against explicit byte sets. The checked interface tests change the declared permission, effect and source body independently and verify publication rollback. The native host observes 12,603 calls per optimization and inlining configuration, including failed writes, quota changes and owner cleanup. Two altered helpers must fail the comparison. The backend test builds a separate module that reads a byte through an exclusive parameter without ever creating a slice of its own.
+
 The [static initialization tests](initialization.py) check writes in multiple segments, nested projections, branches, exceptions, argument passing, and the precedence of bounds errors. The [memory placement tests](placement_memory.py) and [interface transfer tests](placement_interfaces.py) check zeroing, readable ranges, quotas, faults, older packages, and transfer order at all four optimization levels. Each level also runs the [placement example](../examples/heap/placement.ebi) to verify that `assemble/0` produces `<<"EBI">>` with a 5-byte quota and that the runtime reclaims the arena when the quota is one byte smaller. The `placement_stack`, `placement_slices`, and `placement_gc` tests check stack placement, borrow lifetimes, and movable literals, respectively.
 
 ```sh
@@ -87,7 +112,7 @@ ctest --preset llvm -R '^(initialization|placement_gc)$'
 ```
 
 
-[`drops`](drops.py) tracks borrows, transfers, and cleanup plans for normal and exceptional exits in checked source. [`transfers`](transfers.py) checks allocation reports and native execution for direct transfers. The [native resource tests](../src/runtime/tests/) cover shared quotas, fault injection, region exit, process destruction, and the ABI. The `llvm_resources` test verifies these operations in actual object files. See the [runtime documentation](../src/runtime/README.md) for quota and error rules.
+[`drops`](drops.py) tracks borrows, transfers, and cleanup plans for normal and exceptional exits in checked source. [`transfers`](transfers.py) checks allocation reports and native execution for direct transfers. The [native resource tests](../src/runtime/tests/) cover shared quotas, fault injection, region exit, process destruction, and the ABI. The `llvm_resources` test checks these operations in actual object files. The [waiting owner](llvm_inputs/owned_wait.ebi) case checks cleanup of two transferred buffers when the first frame cannot be allocated and after a successful resumption. See the [runtime documentation](../src/runtime/README.md) for quota and error rules.
 
 ## Process stacks, native stacks, and waits
 
@@ -96,7 +121,7 @@ Run these commands from the repository root on Linux x86-64. See the [native sta
 ```sh
 cmake --preset native
 cmake --build --preset native --parallel 4
-ctest --preset native --output-on-failure -R '^(suspension|stack_.*|frame_audit|llvm_(stack.*|slots|layers|views|receive|await|yield|cooperate|reschedule|wait_graph|after|catch)|native_.*)$'
+ctest --preset native --output-on-failure -R '^(suspension|stack_.*|frame_audit|llvm_(stack.*|resident|slots|layers|views|receive|await|yield|cooperate|reschedule|wait_graph|after|catch|resources)|placement_gc|standalone_runtime|native_.*)$'
 ```
 
 | Test | Main checks |
@@ -106,12 +131,16 @@ ctest --preset native --output-on-failure -R '^(suspension|stack_.*|frame_audit|
 | `llvm_stack`, `llvm_slots`, `llvm_stack_arrays` | All pairs of byte values, caller slots, mutual tail calls, fixed-capacity arrays and buffers, and rollback on error |
 | `llvm_layers` | Sharing a synchronous guarantee through two layers of functions without local slots, independent stack selection in the inner function when the outer function falls back, and cleanup and status codes on exit before the inner allocation |
 | `stack_contracts` | `zero_alloc` declarations, control functions without declarations, and rejection of IR and ELF files modified to include extra calls |
-| `native_mailbox`, `native_invoke`, `llvm_receive`, `llvm_await` | Selective receive, timeouts, resumption across functions and threads, cancellation, failure to allocate wait records, and preservation of the last successful artifacts |
+| `native_mailbox`, `native_invoke`, `llvm_receive`, `llvm_await` | Selective receive, timeouts, resumption across functions on the owning fiber, rejection of remote resumption, cancellation, failure to allocate wait records, and preservation of the last successful artifacts |
 | `llvm_after`, `llvm_catch` | Pending values and errors, cleanup before rethrowing, construction of a new result within the original quota, and further suspension while handling an error |
-| `llvm_cooperate`, `llvm_yield`, `llvm_reschedule` | The same result for [two voluntary yields](../examples/stack/cooperate.ebi), LLVM resumption across threads, self and mutual tail recursion, peak slot usage in bytes, and wait record sizes over 1, 10,000, and 100,000 iterations |
+| `llvm_cooperate`, `llvm_yield`, `llvm_reschedule` | The same result for [two voluntary yields](../examples/stack/cooperate.ebi), local LLVM resumption after foreign entry is denied, self and mutual tail recursion, peak slot usage in bytes, and wait record sizes over 1, 10,000, and 100,000 iterations |
 | [`llvm_wait_graph`](llvm_wait_graph.py) | An independent reachability matrix for 218 call graphs involving waits, including self-calls, parallel edges, subcycles that can bypass a yield, and calls outside tail position. The test checks transfer information line by line for accepted cases |
-| `native_views`, `llvm_views` | Identical contents in registered read-only slices before and after relocation, root protection while waiting, address lookup after resuming on another thread, and reclamation on exit according to pinning state |
-| `stack_measurement` | Quick checks of results, stack usage, and measurement fields with the production runtime. See the [steps to rerun the full comparison](../benchmarks/native/stack/README.md) |
+| `native_views`, `llvm_views` | Identical contents in registered read-only slices before and after relocation, root protection while waiting, address lookup after resuming on the owning fiber, and reclamation on exit according to pinning state |
+| [`llvm_stack_routes`](llvm_stack_routes.py) | Shared helpers, mutual tail recursion, actual spawned children, waiting parents and independently selected synchronous child placement at O0 through O3 |
+| `native_resident`, [`llvm_resident`](llvm_resident.py) | Frame identity, mixed host and resident waits, registration without new allocations, a 51-frame chain, reuse, cancellation and segment growth failure |
+| [`standalone_runtime`](standalone_runtime.py) | A [cross-module call](standalone_runtime/interval/launch.ebi) on each side of a yield. The outer pair survives in process storage. The [helper](standalone_runtime/interval/worker.ebi) may use native storage for its own result slot. Compare both hosts on success, cancellation and quota failure. |
+| [`placement_gc`](placement_gc.py) | Move a rooted object while [the caller](placement_gc/rooted.ebi) retains a pair and a scalar. Switch grants in both directions and check the bytes written after resumption, cleanup and quota failure. |
+| `stack_measurement`, `stack_calls` | Linked calls, computed results, stack and frame counts, and timing fields with the production runtime. See the [full measurement instructions](../benchmarks/native/stack/README.md) |
 
 Each LLVM integration test creates its own directory matching `build/native/aot-*/`. Example reports include `aot-receive/receive.json`, `aot-catch/catch.json`, and `aot-slots/slots.json`. Native C ABI logs go to `build/native/src/runtime/tests/`. The `native_stack_bounds` test requires ucontext and skips stack switching under ASan. Enabling ASan and UBSan instruments the compiler, linked runtime, and related drivers. Object files generated by Ebi still use the standard LLVM pipeline.
 

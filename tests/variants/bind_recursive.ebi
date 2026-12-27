@@ -1,0 +1,16 @@
+-module(bind_recursive).
+-export([run/1]).
+
+-spec invoke(fun((i32()) -> boolean()), i32()) -> boolean().
+invoke(F, I) -> F(I).
+
+-spec run(i32()) -> boolean().
+run(0) -> true;
+run(I) when I > 0 -> not invoke(fun run/1, I - 1);
+run(_) -> false.
+
+%% The tail-cycle controls also route the callback through this function.
+-spec other(i32()) -> boolean().
+other(0) -> false;
+other(I) when I > 0 -> invoke(fun run/1, I - 1);
+other(_) -> false.

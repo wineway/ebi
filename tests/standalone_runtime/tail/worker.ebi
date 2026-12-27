@@ -1,0 +1,15 @@
+-module(worker).
+-export_ebi([run/3]).
+
+-spec run(u32(),byte(),byte()) -> u32().
+run(0,X,Y) -> finish(X,Y);
+run(N,X,Y) when N > 0 ->
+    Pair = stack:hint({X,Y}),
+    {A,B} = Pair,
+    run(N - 1,B,A).
+
+-spec finish(byte(),byte()) -> u32().
+finish(X,Y) ->
+    P = stack:hint({X,Y}),
+    {A,B} = P,
+    A * 256 + B.

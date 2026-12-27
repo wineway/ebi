@@ -39,6 +39,8 @@ BuiltinEffect builtinEffect(const Expr& e) {
         return BuiltinEffect::Pure;
     if (e.module == "ebi_mem" || e.module == "ebi_heap")
         return BuiltinEffect::Memory;
+    if (e.module == "ebi_slice" && (e.text == "checked_sub_mut" || e.text == "put"))
+        return BuiltinEffect::Memory;
     auto arity = static_cast<int>(e.args.size());
     auto& n = e.text;
     if (e.module == "io" && n == "format" && (arity == 1 || arity == 2))

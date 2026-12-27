@@ -65,10 +65,9 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
 
     std::vector<V*> operands;
     auto* handleSlot = alloc ? temporary(b.getInt64Ty()) : nullptr;
-    if (alloc) {
-        b.CreateStore(b.getInt64(0), handleSlot);
+    if (alloc)
         operands.push_back(handleSlot);
-    } else if (read)
+    else if (read)
         operands.push_back(values);
     operands.push_back(runtimeContext);
     if (!alloc) {
@@ -96,9 +95,8 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
 
     if (alloc) {
         auto cellType = ty(K::Name, "cell", {payload}, "ebi_heap", loc);
-        Value result{Value::Cell, b.CreateLoad(b.getInt64Ty(), handleSlot), false, nullptr,
-                     cellType};
-        acquire(result, b.CreateIsNull(status));
+        auto [result, success] = readPayload(cellType, b.getInt64Ty(), handleSlot, status, loc);
+        acquire(result, success);
         return Value::ok(status, result);
     }
     if (!read)

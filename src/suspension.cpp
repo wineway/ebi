@@ -215,8 +215,7 @@ class Scan {
                 }))
                 return;
             if (key == Key{"yield", 0}) {
-                // The yield itself is a single logical operation, though
-                // the scheduler may resume this process on another thread.
+                // A yield separates two turns on the same system fiber.
                 body.suspend(e.loc, context + "erlang:yield/0");
                 return;
             }

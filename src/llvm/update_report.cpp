@@ -108,6 +108,26 @@ llvm::json::Array updateReport(const RuntimeProgram& program) {
     return updates;
 }
 
+namespace {
+// The declaration name is issued by Verified after checking the entire
+// model. Identical templates may have distinct batch-qualified names.
+const VerifiedUpdate* updateProof(const RuntimeProgram& program, const std::string& module,
+                                  const RuntimeFunction& fn) {
+    auto it = program.verifiedUpdates.find({module, fn.key});
+    if (it == program.verifiedUpdates.end() || !it->second || !fn.contract ||
+        !fn.contract->update || !fn.contract->update->checkedWrite)
+        return nullptr;
+    const auto& proof = *it->second;
+    const auto& relation = *fn.contract->update;
+    if (proof.module != module || proof.key != fn.key || proof.contract != fn.contract ||
+        proof.operation != relation.checkedWrite->write || !proof.checkedSource ||
+        proof.checkedSource->empty() || proof.theorem.empty() ||
+        proof.model != (relation.cell ? "cell-replace-v1" : "write-v1"))
+        return nullptr;
+    return &proof;
+}
+} // namespace
+
 void requireUpdateProof(const RuntimeProgram& program, const RuntimeModule& module,
                         const RuntimeFunction& fn, const std::string& name, const Loc& loc,
                         const std::string& target, bool linked) {
@@ -119,13 +139,7 @@ void requireUpdateProof(const RuntimeProgram& program, const RuntimeModule& modu
         refuse("requires --link-runtime and --verify-memory");
     if (!fn.contract || !fn.contract->update || !fn.contract->update->checkedWrite)
         refuse("outside the audited single-write subset");
-    const auto& relation = *fn.contract->update;
-    const auto& proof = program.verifiedUpdate;
-    if (!proof || proof->module != module.name || proof->key != fn.key ||
-        proof->contract != fn.contract || proof->operation != relation.checkedWrite->write ||
-        proof->checkedSource.empty() ||
-        proof->model != (relation.cell ? "cell-replace-v1" : "write-v1") ||
-        proof->theorem != (relation.cell ? "ebi_memory_cell_replace" : "ebi_memory_write"))
+    if (!updateProof(program, module.name, fn))
         refuse("requires --verify-memory for this exact write and cleanup");
 #if defined(EBI_NATIVE_BINDINGS) && defined(EBI_UPDATE_REVIEW_V1)
     if (!pinned::reviewedUpdates)
@@ -139,28 +153,33 @@ void reportLinkedUpdates(const RuntimeProgram& program, llvm::json::Object& repo
                          const std::string& inputs) {
 #if defined(EBI_NATIVE_BINDINGS) && defined(EBI_UPDATE_REVIEW_V1)
     using namespace llvm::json;
-    const auto& proof = program.verifiedUpdate;
-    if (!pinned::reviewedUpdates || !proof || inputs.empty() ||
+    if (!pinned::reviewedUpdates || program.verifiedUpdates.empty() || inputs.empty() ||
         report.getString("runtime_binding") != "reviewed-v1" ||
         report.getString("runtime_sha256") != llvm::StringRef(pinned::runtime))
         throw Error("E_LINK_ARTIFACT: missing verified runtime binding for update");
     Array verified;
+    std::set<std::pair<std::string, Key>> required;
+    for (const auto& module : program.modules)
+        for (const auto& fn : module.functions)
+            if (fn.requirements.contains("in_place") || fn.requirements.contains("no_copy"))
+                required.emplace(module.name, fn.key);
     auto rows = updateReport(program);
     for (const auto& claim : update::claims(program)) {
         const auto& requested = claim.fn.requirements;
         bool inplace = requested.contains("in_place"), noCopy = requested.contains("no_copy");
         if (!inplace && !noCopy)
             continue;
-        claim.require(proof->contract == claim.fn.contract &&
-                          proof->operation == claim.write.write && proof->module == claim.module &&
-                          proof->key == claim.fn.key,
+        const auto* proof = updateProof(program, claim.module, claim.fn);
+        claim.require(proof && proof->operation == claim.write.write &&
+                          required.erase({claim.module, claim.fn.key}) == 1,
                       "different update selected by the proof");
         const auto symbolName = claim.name();
         auto it = std::ranges::find_if(rows, [&](const auto& row) {
             return row.getAsObject()->getString("symbol") == llvm::StringRef(symbolName);
         });
         claim.require(it != rows.end(), "missing operation report");
-        auto& row = *it->getAsObject();
+        // Keep the lookup table intact for later entries in this batch.
+        auto row = *it->getAsObject();
         auto& properties = *row.getObject("requirements");
         if (inplace) {
             properties["in_place"] = "verified";
@@ -187,21 +206,20 @@ void reportLinkedUpdates(const RuntimeProgram& program, llvm::json::Object& repo
             "Rocq and Iris, LLVM IR before/after, ELF, production runtime, sealed image";
         row["proof"] = Object{{"model", proof->model},
                               {"theorem", proof->theorem},
-                              {"model_sha256", digest(proof->checkedSource)},
+                              {"model_sha256", digest(*proof->checkedSource)},
                               {"value_id", proof->operation}};
         row["pending"] = Array{};
         row["scope"] = "checked entry in this sealed load, through return or cleanup";
         row["preconditions"] =
             Array{"exclusive context for the entire call",
+                  "unassigned resource table or unsuspended process on its owning system fiber",
                   claim.relation.cell ? "independent fully initialized live owner"
                                       : "independent live buffer, including partial initialization",
                   "valid disjoint ABI input, result and owner storage"};
-        verified.push_back(std::move(*it));
+        verified.push_back(std::move(row));
     }
-    // A proof manifest currently selects one operation. A second request
-    // must not silently inherit the first function's theorem.
-    if (verified.size() != 1)
-        throw Error("E_UPDATE_ARTIFACT: expected one verified update");
+    if (verified.empty() || !required.empty())
+        throw Error("E_UPDATE_ARTIFACT: missing a requested verified update");
     report["updates"] = std::move(verified);
     report["link_inputs_sha256"] = inputs;
     report["reviewed_source_sha256"] = pinned::reviewedSource;

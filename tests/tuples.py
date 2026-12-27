@@ -4,8 +4,9 @@
 import argparse
 import re
 
-from frontend_cases import (Suite, artifacts, call_targets, executable, require, run_scalar,
+from frontend_cases import (Suite, artifacts, call_targets, executable, proof_enabled, require, run_scalar,
                             runtime_function)
+from repair.check import evidence
 
 
 SHAPES = """-module(shapes).
@@ -188,7 +189,7 @@ swap(X,Y) -> {Y,X}.
                                     "effects:fail/0"], body)
                 require(body.count("] receive ::") == 2 and "] try ::" in body, body)
 
-    def reject(name, filename, source, location, marker, alias=None):
+    def reject(name, filename, source, location, marker):
         with suite.case(name, {"position": location, "diagnostic": marker}):
             suite.input(filename, source)
             error = suite.run(ebi, "build", filename, "-o", "out", "--dump-core",
@@ -196,29 +197,71 @@ swap(X,Y) -> {Y,X}.
             require(f"{filename}:{location}:" in error and marker in error, error)
             require(not artifacts(suite.work) and not (suite.work / "generated.v").exists(),
                     "failed verification produced an artifact")
-            if alias is not None:
-                goals = re.findall(r"goal #\d+ dependent_pair\.ebi:14:24 .*? (sigma_v\d+) = (sigma_v\d+)", error)
-                require(goals and all((x == y) == alias for x, y in goals), error)
 
     for name, source, line, unsupported in (
-        ("total_shapes", SHAPES, 15, "fun(() -> non_neg_integer())"),
+        ("total_shapes", SHAPES, 22, "true | false"),
         ("total_forwarded", FORWARDED, 5, "{A}"),
         ("total_numbers", NUMBERS, 5, "float()"),
         ("dependent_pair", PAIR_MODEL, 8, "ebi:sigma"),
     ):
         module = source.split("(", 1)[1].split(")", 1)[0]
         reject(name, module + ".ebi", source, f"{line}:1", f"E_ROCQ_UNSUPPORTED: value type {unsupported}")
-    for name, alias in (("pair_alias", True), ("independent_pairs", False)):
-        source = PAIR_ZIP if alias else PAIR_ZIP.replace("Q = P,", "Q = pack([1]),")
-        reject(name, "dependent_pair.ebi", source, "5:1", "E_ROCQ_UNSUPPORTED: value type A", alias)
+    if proof_enabled():
+        for name, alias in (("pair_alias", True), ("independent_pairs", False)):
+            with suite.case(name, {"same_length_witness": alias}):
+                source = PAIR_ZIP if alias else PAIR_ZIP.replace("Q = P,", "Q = pack([1]),")
+                suite.input("dependent_pair.ebi", source)
+                core = suite.run(ebi, "verify", "dependent_pair.ebi", "--dump-core",
+                                 "--emit-rocq", "generated.v", status=0 if alias else 1)
+                goals = re.findall(r"goal #\d+ dependent_pair\.ebi:14:24 .*? (sigma_v\d+) = (sigma_v\d+)", core)
+                require(goals and all((x == y) == alias for x, y in goals), core)
+                model = (suite.work / "generated.v").read_text()
+                require("existT (fun n : nat => {xs : list" in model and
+                        "List.length (proj1_sig p_1)" in model, model)
+                if alias:
+                    evidence(core, model)
+                    for target in ("pack/1", "zip/2"):
+                        require(f"rocq verified total dependent_pair:{target} by " in core, core)
+                else:
+                    require("dependent_pair.ebi:14:24: error: E_INDEX_EVIDENCE:" in core and
+                            "unverified obligations" in core and "rocq verified" not in core, core)
     for name, expression, column, marker in (
         ("projection", "element(2, {true})", 19, "E_TUPLE_INDEX"),
         ("rounding", "0.1 + 0.2 == 0.3", 1, "E_ROCQ_UNSUPPORTED: value type true | false"),
-        ("wildcard", "{case 1 div 0 of _ -> 1 end} =:= 1", 1, "E_ROCQ_UNSUPPORTED: value type true | false"),
     ):
         source = (f"-module({name}).\n-export([main/0]).\n-total([main/0]).\n"
                   f"-spec main() -> boolean().\nmain() -> {expression}.\n")
         reject(name, name + ".ebi", source, f"5:{column}", marker)
+
+    # A statically different tuple shape cannot make either operand lazy.
+    wildcard = """-module(wildcard).
+-export([main/0]).
+-total([main/0]).
+-spec main() -> boolean().
+main() -> {case 1 div 0 of _ -> 1 end} =:= 1.
+"""
+    with suite.case("native_wildcard", "badarith with untouched output slot"):
+        suite.input("wildcard.ebi", wildcard.replace("-total([main/0]).", ""))
+        suite.run(ebi, "build", "wildcard.ebi", "-O3", "-o", "out")
+        run_scalar(suite.work, ["out/wildcard.o"], """
+            #include <cstdint>
+            extern "C" int ebi_8_wildcard_main_0(uint8_t*);
+            int main() {
+                uint8_t slot = 42;
+                return ebi_8_wildcard_main_0(&slot) != 1 || slot != 42;
+            }
+        """)
+    if proof_enabled():
+        with suite.case("wildcard", "discarded division retains its nonzero premise"):
+            suite.input("wildcard.ebi", wildcard)
+            error = suite.run(ebi, "build", "wildcard.ebi", "-o", "out", "--dump-core",
+                              "--emit-rocq", "generated.v", status=1)
+            require("wildcard.ebi:5:19: error: E_DIV_ZERO:" in error and
+                    "goal #1 wildcard.ebi:5:19 wildcard:main/0 0 < 0" in error, error)
+            require(not artifacts(suite.work) and "rocq verified" not in error, error)
+            model = (suite.work / "generated.v").read_text()
+            require(re.search(r"let (v_\d+) : \(0 < 0\) := ltac:\(ebi_auto\) in\n"
+                              r"  let v_\d+ := \(ebi_div 1 0 \1\) in\n  let tuple_left", model), model)
     return suite.save()
 
 

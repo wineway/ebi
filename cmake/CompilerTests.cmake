@@ -12,9 +12,10 @@ endfunction()
 add_test(NAME frontend COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/test.py" frontend "$<TARGET_FILE:ebi>")
 set_tests_properties(frontend PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
-foreach(suite backend drops heap_updates maybe_names update_contracts initialization interfaces
+foreach(suite backend drops heap_updates maybe_names update_contracts initialization interfaces memory_replay
         callbacks effects effect_resources effect_purity effect_interfaces origins tuples
-        frontend_contracts contracts records numbers arrays slice_loans generics
+        frontend_contracts contracts records numbers arrays slice_loans slice_intervals mutable_slices
+        mutable_slice_interfaces generics
         generic_resources tuple_expansion specialize derive)
     ebi_test(${suite} "${suite}.py")
 endforeach()
@@ -36,6 +37,39 @@ endif()
 set(aot_tools "${EBI_BENCH_CLANG}" "$<TARGET_FILE:test_llvm_probe>" "${EBI_OBJDUMP}")
 ebi_test(llvm_aot llvm_aot.py ${aot_tools})
 ebi_test(array_abi array_abi.py "${CMAKE_CXX_COMPILER}")
+ebi_test(llvm_host_integer llvm_host_integer.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:test_llvm_probe>")
+ebi_test(variant_local variant_local.py "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}")
+ebi_test(variant_abi variant_abi.py "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}")
+add_executable(test_variant_shapes tests/variant_shapes.cpp)
+target_link_libraries(test_variant_shapes PRIVATE ebi_core)
+add_test(NAME variant_shapes COMMAND test_variant_shapes "${PROJECT_SOURCE_DIR}/tests/variants")
+if(EBI_ENABLE_RUNTIME)
+    ebi_test(variant_bind variant_bind.py "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}"
+        "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-variant-bind"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(variant_edges variant_edges.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-variant-edges" --objdump "${EBI_OBJDUMP}"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_write_at rocq_write_at.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-write-at" --probe "$<TARGET_FILE:test_llvm_probe>"
+        --faults "$<TARGET_FILE:ebi_runtime_faults>" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_read_at rocq_read_at.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-read-at" --probe "$<TARGET_FILE:test_llvm_probe>"
+        --faults "$<TARGET_FILE:ebi_runtime_faults>" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_write_mut rocq_write_mut.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-write-mut" --probe "$<TARGET_FILE:test_llvm_probe>"
+        --faults "$<TARGET_FILE:ebi_runtime_faults>" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_slice_put rocq_slice_put.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-slice-put" --probe "$<TARGET_FILE:test_llvm_probe>"
+        --faults "$<TARGET_FILE:ebi_runtime_faults>" "${CMAKE_EXE_LINKER_FLAGS}")
+    foreach(suite llvm_error_atoms llvm_sequences)
+        ebi_test(${suite} "${suite}.py" "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+            "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    endforeach()
+    ebi_test(llvm_cell_after rocq_cell_after.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-cell-after" --probe "$<TARGET_FILE:test_llvm_probe>"
+        --faults "$<TARGET_FILE:ebi_runtime_faults>" "${CMAKE_EXE_LINKER_FLAGS}")
+endif()
 
 if(EBI_TEST_ROCQ)
     foreach(suite static dependent proofs examples)
@@ -43,11 +77,16 @@ if(EBI_TEST_ROCQ)
             "${PROJECT_SOURCE_DIR}/tests/test.py" ${suite} "$<TARGET_FILE:ebi>")
         set_tests_properties(${suite} PROPERTIES TIMEOUT 900 ENVIRONMENT "${compiler_env}" LABELS "rocq")
     endforeach()
+    # The dependent corpus invokes the kernel separately for every model,
+    # native build and evidence replay, even when caches are warm.
+    set_tests_properties(dependent PROPERTIES TIMEOUT 2400)
     foreach(suite obligations fin_domains fin_projections indexed_entries field_evidence)
         ebi_test(${suite} "${suite}.py")
         set_tests_properties(${suite} PROPERTIES TIMEOUT 1800 LABELS "rocq")
     endforeach()
     ebi_test(llvm_aot_proofs llvm_aot.py ${aot_tools} --proofs-only)
+    ebi_test(guarded_indices llvm_host_integer.py "${CMAKE_CXX_COMPILER}" --proofs)
+    set_tests_properties(guarded_indices PROPERTIES LABELS "rocq" TIMEOUT 1800)
     ebi_test(interface_proofs interfaces.py --proofs-only)
     add_test(NAME layout_proofs COMMAND test_layout --proofs)
     set_tests_properties(layout_proofs PROPERTIES ENVIRONMENT "${compiler_env}")
@@ -59,6 +98,14 @@ if(EBI_TEST_ROCQ)
 endif()
 
 if(EBI_ENABLE_RUNTIME)
+    ebi_test(llvm_closures llvm_closures.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_tuple_expansion llvm_tuple_expansion.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    set_tests_properties(llvm_closures llvm_tuple_expansion PROPERTIES TIMEOUT 300)
+    ebi_test(llvm_mutable_slices llvm_mutable_slices.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}"
+        --probe "$<TARGET_FILE:test_llvm_probe>")
     add_test(NAME placement_stack COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/placement_stack.py" "$<TARGET_FILE:ebi>"
         "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}"
@@ -80,7 +127,14 @@ if(EBI_ENABLE_RUNTIME)
         "${PROJECT_SOURCE_DIR}/tests/llvm_stack.py" "$<TARGET_FILE:ebi>"
         "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}" "$<TARGET_FILE:ebi_runtime>"
         "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-stack" "${CMAKE_EXE_LINKER_FLAGS}")
-    foreach(case stack_arrays views receive await yield cooperate reschedule after catch slots layers)
+    ebi_test(llvm_resident llvm_resident.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-resident"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    set_tests_properties(llvm_resident PROPERTIES TIMEOUT 240)
+    ebi_test(llvm_stack_routes llvm_stack_routes.py "$<TARGET_FILE:ebi_processes>"
+        "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}"
+        "${PROJECT_BINARY_DIR}/aot-stack-routes" "${CMAKE_EXE_LINKER_FLAGS}")
+    foreach(case stack_arrays views receive self_send await yield cooperate reschedule after catch slots layers)
         set(driver ebi)
         if(case STREQUAL "views")
             set(driver test_llvm_probe)
@@ -109,11 +163,24 @@ if(EBI_ENABLE_RUNTIME)
         --runtime "$<TARGET_FILE:ebi_runtime>" --sanitize "${EBI_SANITIZE}"
         --output "${PROJECT_BINARY_DIR}/stack-measurement"
         "--link-flags=${CMAKE_EXE_LINKER_FLAGS}")
-    set_tests_properties(stack_measurement PROPERTIES TIMEOUT 120)
+    add_test(NAME stack_calls COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/benchmarks/native/stack/calls.py" --smoke
+        --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"
+        --runtime "$<TARGET_FILE:ebi_runtime>" --sanitize "${EBI_SANITIZE}"
+        --output "${PROJECT_BINARY_DIR}/stack-calls"
+        "--link-flags=${CMAKE_EXE_LINKER_FLAGS}")
+    set_tests_properties(stack_measurement stack_calls PROPERTIES TIMEOUT 120)
     add_test(NAME llvm_resources COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/llvm_resources.py" "$<TARGET_FILE:ebi>"
         "$<TARGET_FILE:test_llvm_probe>" "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
         "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "$<TARGET_FILE:ebi_runtime>"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_processes llvm_processes.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_processes>" "$<TARGET_FILE:ebi_runtime>" "${EBI_ENABLE_GC}"
+        "${EBI_SANITIZE}" "$<IF:$<BOOL:${EBI_NATIVE_BINDINGS}>,ON,OFF>" "${CMAKE_EXE_LINKER_FLAGS}")
+    set_tests_properties(llvm_processes PROPERTIES TIMEOUT 600)
+    ebi_test(llvm_cell_waits llvm_cell_waits.py "$<TARGET_FILE:test_llvm_probe>"
+        "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}"
         "${CMAKE_EXE_LINKER_FLAGS}")
     add_test(NAME llvm_cells COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/llvm_cells.py" "$<TARGET_FILE:ebi>"
@@ -127,6 +194,10 @@ if(EBI_ENABLE_RUNTIME)
         "${EBI_OBJDUMP}" "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}"
         "${CMAKE_EXE_LINKER_FLAGS}")
     if(EBI_NATIVE_BINDINGS)
+        ebi_test(standalone standalone.py "$<TARGET_FILE:ebi_runtime>" "${CMAKE_CXX_COMPILER}")
+        ebi_test(standalone_runtime standalone_runtime.py "${CMAKE_CXX_COMPILER}"
+            "$<TARGET_FILE:ebi_runtime>" "${EBI_ENABLE_GC}")
+        set_tests_properties(standalone standalone_runtime PROPERTIES TIMEOUT 600)
         add_test(NAME runtime_review COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime_review.py")
         set_tests_properties(runtime_review PROPERTIES TIMEOUT 420 SKIP_RETURN_CODE 77
@@ -139,6 +210,9 @@ if(EBI_ENABLE_RUNTIME)
                 set_tests_properties(verified_update_${case} PROPERTIES LABELS "iris"
                     TIMEOUT 1800 SKIP_RETURN_CODE 77)
             endforeach()
+            ebi_test(verified_multi_update verified_batch.py "$<TARGET_FILE:ebi_runtime>")
+            set_tests_properties(verified_multi_update PROPERTIES LABELS "iris"
+                TIMEOUT 1800 SKIP_RETURN_CODE 77)
         endif()
         ebi_test(linked_updates linked_updates.py "$<TARGET_FILE:test_llvm_probe>"
             "$<TARGET_FILE:ebi_runtime>" "$<TARGET_FILE:ebi_runtime_faults>")

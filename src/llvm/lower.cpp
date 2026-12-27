@@ -1,9 +1,12 @@
+#include "ebi/arrays.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/heap.hpp"
 #include "ebi/layout.hpp"
 #include "ebi/updates.hpp"
-#include "emitter.hpp"
+#include "continuation.hpp"
+#include "wait_callbacks.hpp"
 
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
@@ -14,6 +17,29 @@ namespace ebi::aot {
 bool Emitter::booleanType(const Ty& type) {
     return (type->kind == K::Union && equal(type, boolean())) ||
            (type->kind == K::Literal && (type->name == "true" || type->name == "false"));
+}
+
+// Preserve the established status ABI for Result and commands. Other
+// closed unions use the private scalar representation when available.
+bool Emitter::statusUnion(const Ty& type) {
+    if (type->kind != K::Union)
+        return false;
+    bool success{}, failure{};
+    for (const auto& alt : type->args) {
+        if (alt->kind == K::Literal && alt->name == "ok") {
+            success = true;
+            continue;
+        }
+        if (alt->kind != K::Product || alt->args.size() != 2 || alt->args[0]->kind != K::Literal)
+            return false;
+        if (alt->args[0]->name == "ok")
+            success = true;
+        else if (alt->args[0]->name == "error" && subtype(alt->args[1], ty(K::Atom)))
+            failure = true;
+        else
+            return false;
+    }
+    return success && failure;
 }
 
 namespace {
@@ -54,8 +80,9 @@ Ty physicalField(const Ty& type, size_t index) {
 } // namespace
 
 std::string symbol(const std::string& module, const Key& key) {
-    return "ebi_" + std::to_string(module.size()) + "_" + module + "_" + key.first + "_" +
-           std::to_string(key.second);
+    auto name = "ebi_" + std::to_string(module.size()) + "_" + module + "_" + key.first + "_" +
+                std::to_string(key.second);
+    return key.first.starts_with("$ebi$") ? "ebi.private." + llvm::toHex(name) : name;
 }
 
 void Emitter::reject(const Loc& loc, const std::string& reason) {
@@ -84,10 +111,15 @@ void Emitter::require(V* condition, unsigned status) {
     failBlock(failure, b.getInt32(status));
 }
 
-void Emitter::propagate(V* status, bool tagged) {
+void Emitter::propagate(V* status, bool tagged, bool runtimeOnly) {
     auto* success = b.CreateICmpEQ(status, b.getInt32(Success));
-    if (tagged)
-        success = b.CreateOr(success, b.CreateICmpUGE(status, b.getInt32(FirstReason)));
+    if (tagged) {
+        // The runtime adapter produces only mapped nonnegative codes. Keep
+        // its audited unsigned comparison. Source calls can also propagate
+        // negative exception atoms, which must never be treated as Results.
+        auto predicate = runtimeOnly ? llvm::CmpInst::ICMP_UGE : llvm::CmpInst::ICMP_SGE;
+        success = b.CreateOr(success, b.CreateICmp(predicate, status, b.getInt32(FirstReason)));
+    }
     auto* failure = block("propagate");
     branch(success, failure);
     failBlock(failure, status);
@@ -105,9 +137,10 @@ unsigned Emitter::atomId(const std::string& name) {
 }
 
 Value Emitter::atomValue(const std::string& name) {
-    if (name == "true" || name == "false")
-        return {Value::Bool, b.getInt1(name == "true")};
-    return {Value::Atom, b.getInt32(atomId(name))};
+    Value value = name == "true" || name == "false" ? Value{Value::Bool, b.getInt1(name == "true")}
+                                                     : Value{Value::Atom, b.getInt32(atomId(name))};
+    value.logical = atom(name);
+    return value;
 }
 
 bool Emitter::view(const Ty& type) {
@@ -125,6 +158,8 @@ bool Emitter::signedInt(const Ty& type) {
 }
 
 T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
+    if (processes && type->kind == K::Pid)
+        return b.getInt64Ty();
     if (contextual && handle(type))
         return b.getInt64Ty();
     if (contextual && type->kind == K::Binary)
@@ -135,7 +170,7 @@ T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
         return type->name == "f32" ? b.getFloatTy() : b.getDoubleTy();
     if (booleanType(type))
         return b.getInt8Ty();
-    if (type->kind == K::Literal)
+    if (type->kind == K::Literal || type->kind == K::Atom)
         return b.getInt32Ty();
     if (view(type)) {
         const auto& element = type->args.back();
@@ -190,13 +225,15 @@ Ty Emitter::resultType(const Ty& type, bool& tagged, const Loc& loc) {
 }
 
 Value Emitter::unpack(const Ty& type, V* scalar, V* length, const Loc& loc) {
+    if (processes && type->kind == K::Pid)
+        return {Value::Process, scalar, false, nullptr, type};
     if (simpleInt(type))
         return {Value::Int, scalar, signedInt(type)};
     if (type->kind == K::Float)
         return {Value::Float, scalar};
     if (booleanType(type))
         return {Value::Bool, b.CreateTrunc(scalar, b.getInt1Ty())};
-    if (type->kind == K::Literal)
+    if (type->kind == K::Literal || type->kind == K::Atom)
         return {Value::Atom, scalar};
     if (contextual && handle(type))
         return {heapCell(type) ? Value::Cell : Value::Buffer, scalar, false, nullptr, type};
@@ -249,6 +286,8 @@ V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
     if (value.kind == Value::BufferView)
         reject(loc, "a buffer-backed slice cannot cross a function boundary");
     auto* format = storage(type, loc);
+    if (processes && value.kind == Value::Process && type->kind == K::Pid)
+        return value.data;
     if (value.kind == Value::Int && simpleInt(type)) {
         require(fits(value, type, loc), IntegerLimit);
         return b.CreateIntCast(value.data, format, value.negative);
@@ -257,7 +296,7 @@ V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
         return value.data;
     if (value.kind == Value::Bool && booleanType(type))
         return b.CreateZExt(value.data, format);
-    if (value.kind == Value::Atom && type->kind == K::Literal)
+    if (value.kind == Value::Atom && (type->kind == K::Literal || type->kind == K::Atom))
         return value.data;
     if (value.kind == Value::Cell && heapCell(type) && equal(value.type, type))
         return value.data;
@@ -404,10 +443,15 @@ llvm::json::Object Emitter::describe(const Ty& input, const Loc& loc) {
 
 void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& function) {
     const auto& loc = function.loc;
-    if (!plainName(module.name) || !plainName(function.key.first))
-        reject(loc, "requires identifier names in the controlled ABI");
     bool checkedProbe = probe && &module == &owner && function.checkedExport;
     bool boundary = (&module == &owner && function.exported) || checkedProbe;
+    if (boundary && (contains(function.output, K::Pid) ||
+                     std::ranges::any_of(function.inputs,
+                                         [](const Ty& type) { return contains(type, K::Pid); })))
+        reject(loc, "process identifiers cannot cross a public native boundary");
+    bool generated = !function.exported && !checkedProbe && function.instance;
+    if (!plainName(module.name) || (!generated && !plainName(function.key.first)))
+        reject(loc, "requires identifier names in the controlled ABI");
     if (function.exported) {
         for (auto input : function.inputs) {
             while (modeType(input))
@@ -432,7 +476,13 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
     if (callerSlot && boundary)
         reject(loc, "a stack result requires a checked internal caller");
     bool tagged{};
-    auto payload = callerSlot ? slots->slotType : resultType(function.output, tagged, loc);
+    const bool internal = variantLayouts && !function.exported && !checkedProbe;
+    std::optional<VariantLayout> resultLayout;
+    if (internal && !callerSlot && !statusUnion(function.output))
+        resultLayout = variantLayout(function.output, loc);
+    auto payload = callerSlot ? slots->slotType
+                   : resultLayout ? function.output
+                                  : resultType(function.output, tagged, loc);
     if (!callerSlot && view(payload) && (payload->name != "slice" || function.exported))
         reject(loc, "returning a view requires a checked entry and a borrowed slice");
     if (contextual && function.contract) {
@@ -448,7 +498,9 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
                                    {"origin", event.source},
                                    {"evidence", "checked source event"}});
         }
-        if (!c.argumentCleanups.empty() || !c.boundCleanups.empty() || !c.pendingCleanups.empty())
+        if (!c.argumentCleanups.empty() || !c.boundCleanups.empty() ||
+            (!c.pendingCleanups.empty() &&
+             (callerSlot || !buffer(payload) || !supportsPendingBuffer(c, tagged))))
             reject(loc, "nested resource scopes need pending-cleanup support");
         for (const auto& [_, plans] : c.cleanups)
             for (const auto& plan : plans)
@@ -462,13 +514,46 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
     if (contextual)
         params.push_back(b.getPtrTy());
     llvm::json::Array args;
+    std::vector<std::optional<VariantLayout>> argumentLayouts;
     for (const auto& raw : function.inputs) {
         auto type = scalarDomain(raw);
+        if (writableSlice(raw)) {
+            // Only checked code can construct this descriptor. In particular
+            // a hidden probe cannot replace a loan with a host pointer.
+            const auto& contract = function.contract;
+            auto index = argumentLayouts.size();
+            if (function.exported || boundary || !contract ||
+                contract->inputs.size() != function.inputs.size() ||
+                contract->inputs[index].permission != Permission::Write ||
+                !equal(contract->inputs[index].type, raw))
+                reject(loc, "an exclusive byte slice requires a checked internal caller");
+            if (type->args.size() == 2 && type->args.front()->kind != K::Integer)
+                reject(loc, "a writable byte slice requires a concrete or dynamic length");
+            argumentLayouts.emplace_back();
+            params.insert(params.end(), 3, b.getInt64Ty());
+            args.push_back(llvm::json::Object{{"type", show(raw)},
+                                              {"bytes", 24},
+                                              {"alignment", 8},
+                                              {"stride", 1},
+                                              {"passing", "opaque handle, byte offset and count"},
+                                              {"ownership", "borrow_mut"}});
+            continue;
+        }
         bool local = !stackPlans.empty() && !boundary && raw->kind == K::Name &&
                      raw->name == "local" && (type->kind == K::Product || view(type));
         if (raw->kind == K::Name && raw != type && raw->name != "borrow" && !local &&
             !(contextual && handle(type) && (takes(raw) || raw->name == "borrow_mut")))
             reject(loc, "cannot honor " + show(raw) + " in the prototype");
+        auto& layout = argumentLayouts.emplace_back();
+        if (internal && !local && !modeType(raw))
+            layout = variantLayout(type, loc);
+        if (layout) {
+            params.push_back(layout->storage);
+            args.push_back(describeVariant(*layout));
+            continue;
+        }
+        if (type->kind == K::Atom)
+            reject(loc, "has no controlled ABI for atom() inputs");
         auto* physical = storage(type, loc);
         if (view(type) || type->kind == K::Binary) {
             params.push_back(b.getPtrTy());
@@ -482,6 +567,8 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
     auto* signature = llvm::FunctionType::get(b.getInt32Ty(), params, false);
     auto linkage = boundary ? llvm::Function::ExternalLinkage : llvm::Function::InternalLinkage;
     auto* fn = llvm::Function::Create(signature, linkage, name, output);
+    if (!allowInline)
+        fn->addFnAttr(llvm::Attribute::NoInline);
     if (checkedProbe)
         fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
     if (function.contract && function.contract->directForward) {
@@ -505,8 +592,11 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
                    std::ranges::any_of(base(function.output)->args, [](const auto& t) {
                        return t->kind == K::Literal && t->name == "ok";
                    });
-    definitions.emplace(key, Definition{function, fn, payload, tagged, boundary, command, slots});
-    auto resultInfo = callerSlot ? describeStack(payload, loc) : describe(payload, loc);
+    auto resultInfo = callerSlot ? describeStack(payload, loc)
+                      : resultLayout ? describeVariant(*resultLayout)
+                                     : describe(payload, loc);
+    definitions.emplace(key, Definition{function, fn, payload, tagged, boundary, command, slots,
+                                        0, std::move(argumentLayouts), std::move(resultLayout)});
     resultInfo["passing"] = "caller-owned result slot";
     if (callerSlot)
         resultInfo["region"] = "caller stack";
@@ -557,6 +647,17 @@ void Emitter::define(Definition& definition) {
     for (const auto& arg : fn.inputs) {
         auto type = scalarDomain(arg);
         auto* data = func->getArg(n++);
+        if (writableSlice(arg)) {
+            auto* offset = func->getArg(n++);
+            auto* length = func->getArg(n++);
+            inputs.push_back(Value::bufferView(data, offset, length, true));
+            continue;
+        }
+        if (definition.variantInputs.at(inputs.size())) {
+            // The private parameter is decoded from the loop PHI below.
+            inputs.push_back({Value::Variant, data});
+            continue;
+        }
         V* length = (view(type) || type->kind == K::Binary) ? func->getArg(n++) : nullptr;
         if (type->kind == K::Product)
             require(b.CreateIsNotNull(data), BadArgument);
@@ -567,6 +668,7 @@ void Emitter::define(Definition& definition) {
     if (definition.boundary)
         validateInputs(inputs);
 
+    Resident frame(*this);
     auto proof = reduction();
     llvm::json::Object version{{"symbol", func->getName().str()},
                                {"applied", versionLoops && bool(proof)}};
@@ -589,6 +691,7 @@ void Emitter::define(Definition& definition) {
     }
     versions.push_back(std::move(version));
     loop(nullptr);
+    frame.finish(inputs);
 }
 
 void Emitter::loop(const Reduction* proof) {
@@ -612,10 +715,22 @@ void Emitter::loop(const Reduction* proof) {
     for (const auto& arg : fn.inputs) {
         auto type = scalarDomain(arg);
         V* data = loopArgs[n++];
+        if (writableSlice(arg)) {
+            auto* offset = loopArgs[n++];
+            auto* length = loopArgs[n++];
+            inputs.push_back(Value::bufferView(data, offset, length, true));
+            continue;
+        }
+        if (const auto& layout = current->variantInputs.at(inputs.size())) {
+            inputs.push_back(unpackVariant(data, *layout, fn.loc));
+            continue;
+        }
         V* length = (view(type) || type->kind == K::Binary) ? loopArgs[n++] : nullptr;
         if (active && active->index == inputs.size() && data->getType()->getIntegerBitWidth() > 64)
             data = b.CreateTrunc(data, b.getInt64Ty());
         inputs.push_back(unpack(type, data, length, fn.loc));
+        if (buffer(type) && modeType(arg) && (arg->name == "borrow_mut" || takes(arg)))
+            inputs.back().writableBytes = true;
     }
     owners.clear();
     for (size_t i = 0; i < inputs.size(); ++i)
@@ -627,25 +742,48 @@ void Emitter::loop(const Reduction* proof) {
 }
 
 llvm::json::Object Emitter::generate() {
+    collectErrorAtoms();
+    if (fuseSequences) {
+        for (const auto& chain : sequenceChains(program))
+            for (const auto& stage : {chain.map, chain.filter, chain.sum})
+                if (!sequencePlans.emplace(stage.get(), chain).second)
+                    reject(stage->loc, "overlapping sequence fusion plans");
+    }
     if (needsStack(program))
         stackPlans = planStackSlots(program);
-    // Keep every checked dependency private to this compilation unit.
-    for (const auto& module : program.modules)
-        for (const auto& function : module.functions)
-            declare(module, function);
+    planCalls();
     if (needsMailbox(program))
         findWaiters();
     for (auto& [key, function] : definitions)
         define(function);
     checkTailCycles();
+    for (const auto& read : resultReads)
+        auditResultRead(read);
     llvm::json::Object reasons;
     for (const auto& [atom, number] : atoms)
         reasons[atom] = number;
+    llvm::json::Object errors;
+    for (const auto& [atom, status] : errorAtoms)
+        errors[atom] = static_cast<int32_t>(status);
     return llvm::json::Object{
         {"schema", 1},
         {"module", owner.name},
         {"entries", std::move(reports)},
+        {"variant_options", llvm::json::Object{{"layout", variantLayouts},
+                                               {"normalize", normalizeMonads},
+                                               {"inline", allowInline}}},
+        {"binds", std::move(binds)},
+        {"variant_costs", llvm::json::Object{{"reachable_instances", retainedInstances},
+                                             {"specialized_calls", specializedCalls},
+                                             {"packs", variantPacks},
+                                             {"unpacks", variantUnpacks}}},
         {"atoms", std::move(reasons)},
+        {"error_atoms", std::move(errors)},
+        {"sequence_fusion", fuseSequences},
+        {"sequence_loops", std::move(sequenceLoops)},
+        {"host_calls", std::move(hostCalls)},
+        {"process_group", processes},
+        {"process_calls", std::move(processCalls)},
         {"operations", std::move(operations)},
         {"ownership", std::move(ownership)},
         {"cells", std::move(cells)},
@@ -680,7 +818,14 @@ llvm::json::Object Emitter::generate() {
 }
 
 llvm::json::Object translate(const RuntimeProgram& program, const RuntimeModule& owner,
-                             llvm::Module& output, bool probe, bool versionLoops) {
-    return Emitter(program, owner, output, probe, versionLoops).generate();
+                             llvm::Module& output, bool probe, bool versionLoops,
+                             LoweringOptions lowering, const HostInteger* host) {
+    if (auto specialized = specializeWaitingCallbacks(program)) {
+        auto module = std::ranges::find(specialized->modules, owner.name, &RuntimeModule::name);
+        if (module == specialized->modules.end())
+            throw Error("missing native entry module " + owner.name);
+        return Emitter(*specialized, *module, output, probe, versionLoops, lowering, host).generate();
+    }
+    return Emitter(program, owner, output, probe, versionLoops, lowering, host).generate();
 }
 } // namespace ebi::aot

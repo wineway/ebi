@@ -66,7 +66,7 @@ def options():
     invoke("build", src, *LINK, "--verify-only", "--verify-only", error="duplicate option")
     invoke("build", src, *LINK, "--verify-only", "--model", error="--model requires verify")
     invoke("build", src, *LINK, "--verify-only", "--emit-interface", "--verify-memory", "x",
-           error="cannot be combined with --emit-interface")
+           "-o", folder, error=BAD)
     invoke("build", src, *LINK, "-o", folder, "--verify-only", error=BAD)
     assert not folder.parent.exists()
     assert "--verify-only" in invoke("--help")

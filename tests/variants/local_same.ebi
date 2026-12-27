@@ -1,0 +1,13 @@
+-module(local_same).
+-export([same_ok/3, same_found/3]).
+
+%% VM11. Both edges carry a valid payload with the same tag.
+-spec same_ok(ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i32().
+same_ok(Flag, I, J) ->
+    {ok, X} = case Flag of 0 -> {ok, J}; _ -> {ok, I} end,
+    X.
+
+-spec same_found(ebi:i32(), ebi:i32(), ebi:i32()) -> ebi:i32().
+same_found(Flag, I, J) ->
+    {found, X} = case Flag of 0 -> {found, J}; _ -> {found, I} end,
+    X.

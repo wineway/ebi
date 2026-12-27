@@ -1,0 +1,8 @@
+-module(shape_left).
+-behaviour(shape_behavior, [option/1]).
+-export_type([option/1]).
+-export_ebi([pure/1]).
+-type option(A) :: none | {ok, A}.
+
+-spec pure(A) -> option(A).
+pure(X) -> {ok, X}.

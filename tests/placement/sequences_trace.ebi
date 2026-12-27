@@ -1,0 +1,62 @@
+-module(sequences_trace).
+-export([ordered/1, empty/1, staged/1, init/1, tuple/2, reserved/1]).
+
+-spec log_map(u8()) -> u8().
+log_map(X) ->
+    case X =:= 2 of
+        true -> self() ! map_two, erlang:error(map_second);
+        false -> self() ! mapped, X
+    end.
+
+-spec log_filter(u8()) -> boolean().
+log_filter(_) ->
+    self() ! filtered,
+    error(filter_first).
+
+-spec ordered(array(2,u8())) -> u32().
+ordered(Data) ->
+    try
+        Mapped = ebi_array:map(fun log_map/1, Data),
+        Kept = ebi_array:filter(fun log_filter/1, Mapped),
+        ebi_vector:sum(Kept)
+    after
+        self() ! finished
+    end.
+
+-spec empty(array(0,u8())) -> u32().
+empty(Data) ->
+    ebi_vector:sum(ebi_array:filter(fun log_filter/1, ebi_array:map(fun log_map/1, Data))).
+
+-spec staged(array(4,u8())) -> u32().
+staged(Data) ->
+    Mapped = ebi_array:map(fun(X) -> self() ! visit, X end, Data),
+    Kept = ebi_array:filter(fun(X) -> self() ! test, X > 3 end, Mapped),
+    ebi_vector:sum(Kept).
+
+-spec tick(u8()) -> u8().
+tick(X) -> self() ! initialized, X.
+
+-spec init(u8()) -> usize().
+init(X) ->
+    Data = ebi_array:fill(0, tick(X)),
+    ebi_array:length(Data).
+
+-spec first(u8()) -> u8().
+first(X) -> self() ! first, X.
+
+-spec second(u8()) -> u8().
+second(X) -> self() ! second, X.
+
+-spec tuple(u8(), u8()) -> u8().
+tuple(X, Y) ->
+    Data = ebi_array:from_tuple({first(X), second(Y)}),
+    ebi_array:get(Data, 1).
+
+%% Fusion can remove the sequence temporaries. The explicit allocation
+%% still consumes quota and can fail before the first element is visited.
+-spec reserved(array(4,u8())) -> u32().
+reserved(Data) ->
+    {ok, _} = heap:zalloc(3),
+    Raised = ebi_array:map(fun(X) -> X + 1 end, Data),
+    Kept = ebi_array:filter(fun(X) -> X > 3 end, Raised),
+    ebi_vector:sum(Kept).

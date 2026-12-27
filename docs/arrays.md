@@ -1,6 +1,6 @@
-# Numeric arrays and read-only slices
+# Numeric arrays and borrowed slices
 
-This subset implements [contiguous arrays and views](../spec/04-numbers-layout.md), the [evaluation order for sequence operations](../spec/10-library.md), and the read-only operations in V1.5. Lengths, indices, and offsets count elements. Indices start at 0.
+This subset implements [contiguous arrays and views](../spec/04-numbers-layout.md), the [evaluation order for sequence operations](../spec/10-library.md), and [exclusive byte views](#exclusive-byte-views). Lengths, indices, and offsets count elements. Indices start at 0.
 
 ## Creating, indexing, and reducing arrays
 
@@ -60,11 +60,26 @@ The example computes all four squares before filtering for values greater than 9
 
 Integer reductions use mathematical integers. For at most 4096 elements in the range `0..65025`, the maximum sum is 266342400. The inferred range includes the sum of the empty sequence. Floating-point reductions round each step to the [specified precision](numbers.md) and check for nonfinite results.
 
+### Running a native reduction
+
+The [sequence examples](../tests/placement/sequences.ebi) include `selected/1`, the reduction used above. Build both variants from the repository root.
+
+```sh
+ebi build tests/placement/sequences.ebi -O3 --emit-llvm --opt-report -o fused
+ebi build tests/placement/sequences.ebi -O3 --emit-llvm --opt-report --no-sequence-fusion -o staged
+```
+
+Look up `selected/1` in `sequences.abi.json` and find its symbol in `sequence_loops`. The fused version has one `map-filter-sum` loop, with the two producer locations and zero scratch bytes. The staged version has three loops. It reserves eight bytes each for the mapped array and the filtered prefix. Input bytes `0,2,3,4` give 16 on both paths. The `sequence_fusion` flag tells you whether the compiler considered fusion. The rows show which loops it actually combined. These are lowering decisions before LLVM optimizations.
+
+Fusion requires a single-use chain and known callbacks whose integer operations stay within their proven bounds. Shared intermediate results, captured variables, observable effects, potential exceptions and floating-point reductions retain their stages. In particular, an error during mapping prevents even the first filter callback. A terminal `error(Atom)` reports an exception. The `error_atoms` table distinguishes custom exception codes from the positive codes of returned `{error,Atom}` values.
+
+Native local arrays and filtered prefixes require a fixed capacity. A function can reserve up to 32 KiB for these temporaries. Only the initialized prefix is readable. A recursive loop can continue with its original argument after using a local stage. It cannot carry a view of that stage into a reused frame or save its address across a suspension. These restrictions also apply with `--no-inline`.
+
 ## Borrowing and origins
 
 Run `ebi check window.ebi --dump-core` to see that the result of `tail/1` borrows `argument 1 [2,4)`. Nested slices refer to the original data by absolute ranges without copying the payload. The summary uses `?` for dynamic endpoints. The runtime retains the actual position and length. When several paths are possible, the summary keeps each origin. A function can use a slice of a local array internally. Any slice it returns must trace back to an input parameter.
 
-An ordinary `-export` accepts read-only slices as inputs. An interface that returns a slice must use `-export_ebi`, and callers must also pass origin checks. A view cannot be hidden in `term()`, an unchecked generic argument, a message, an exception, or an escaping closure. The checker also rejects patterns that could include the view in a `badmatch` exception. Use `case` to separate success and failure paths explicitly. This subset conservatively rejects containers it cannot track, indirect callbacks, handwritten external array signatures, and writable or exclusive borrows. Elements must be copyable numeric values.
+An ordinary `-export` accepts read-only slices as inputs. An interface that returns a slice must use `-export_ebi`, and callers must also pass origin checks. A view cannot be hidden in `term()`, an unchecked generic argument, a message, an exception, or an escaping closure. The checker also rejects patterns that could include the view in a `badmatch` exception. Use `case` to separate success and failure paths explicitly. This subset conservatively rejects containers it cannot track, indirect callbacks, and handwritten external array signatures. Only a checked byte view can grant write access. Elements must be copyable numeric values.
 
 ### Borrowing bytes from a buffer
 
@@ -92,11 +107,40 @@ main() ->
 
 If allocation and all reads and writes succeed, the expected result is `9`. Creating `T` is the last use of `S`. The next write covers `[0,2)`, adjacent to the range `[2,3)` of `T`. If you overwrite the third byte or move `free/1` before the read, the checker reports `E_BORROW_CONFLICT` and points to the borrow, the conflict, and the subsequent use.
 
-- Creating a view checks only the bounds. Nested slices still refer to the same buffer. Reading an element fetches the corresponding byte from the buffer at that point. The independent snapshot returned by `ebi_mem:read/3` remains usable after the buffer is freed.
+- Creating a buffer view checks the bounds and requires the entire selected range to be initialized. Nested slices still refer to the same buffer. Reading an element fetches the corresponding byte from the buffer at that point. The independent snapshot returned by `ebi_mem:read/3` remains usable after the buffer is freed.
 - While the borrow is active, you cannot free, freeze, or transfer the source. The checker rejects writes and `copy/5` operations unless it can prove that the destination range is disjoint from the borrow. It recognizes constant offsets and lengths and fixed-width binary literals. Passing the buffer through an arbitrary writable parameter counts as a possible write to the entire buffer.
 - A slice returned across a function boundary must trace back to a borrowed parameter. If it could come from several parameters, the checker verifies each one. An escaping slice cannot depend on a local owner, an anonymous temporary, or a source that a branch is about to clean up. You may borrow a subbuffer inside an `arena`. Its slices cannot outlive the region.
-- A `try` that successfully delivers a view keeps its source alive. A `catch` path that receives no view may clean up the source. An `after` block may free the buffer once the read is complete. The checker rejects the release if the pending result still contains a slice of that buffer. It also conservatively rejects unknown origins in recursion, control flow it cannot track, and writable views.
-- Use `-export_ebi` to pass slices that may refer to buffers across module boundaries. LLVM accepts numeric views at native entry points. A slice created from a buffer handle must stay within the function that created it. Native builds of both `bytes.ebi` and the earlier `window.ebi` report `E_LLVM_UNSUPPORTED`.
+- A `try` that successfully delivers a view keeps its source alive. A `catch` path that receives no view may clean up the source. An `after` block may free the buffer once the read is complete. The checker rejects the release if the pending result still contains a slice of that buffer. It also conservatively rejects unknown origins in recursion, and control flow it cannot track.
+- Use `-export_ebi` to pass slices that may refer to buffers across module boundaries. LLVM accepts numeric views at native entry points. Native calls that return a view of a buffer handle are still unsupported. Native builds of both `bytes.ebi` and the earlier `window.ebi` report `E_LLVM_UNSUPPORTED`.
+
+## Exclusive byte views
+
+Use `ebi_slice:checked_sub_mut/3` to borrow an initialized range of a writable buffer or an existing exclusive view. Its successful result contains a slice. Use `ebi_slice:put/3` to replace a single byte in that range. The [native example](../tests/placement/mutable_views.ebi) includes the following private helper and two adjacent children of one parent.
+
+```erlang
+-module(editor).
+-export([paired/1]).
+
+-spec stamp(borrow_mut(slice(3,u8())), u8()) -> ok | {error,bounds}.
+stamp(S,V) -> ebi_slice:put(S,2,V).
+
+-spec paired(u8()) -> u8().
+paired(V) ->
+    {ok,B} = heap:zalloc(8),
+    {ok,S} = ebi_slice:checked_sub_mut(B,1,6),
+    {ok,L} = ebi_slice:checked_sub_mut(S,0,3),
+    {ok,R} = ebi_slice:checked_sub_mut(S,3,3),
+    ok = stamp(L,V),
+    ok = ebi_slice:put(R,0,29),
+    ebi_slice:get(S,2).
+```
+
+Save this as `editor.ebi` and run `ebi build editor.ebi --no-inline --emit-llvm -o out`. The children cover absolute ranges `[1,4)` and `[4,7)`. The writes reach bytes 3 and 4 of `B`. When both succeed, the final read returns `V`. Changing the start of `R` from 3 to 2 causes `E_BORROW_CONFLICT` because the write through `L` still has to run.
+
+- Each child is checked against its immediate parent. Invalid offsets, lengths and indices return `{error,bounds}` without writing. A zero-length slice at the end is valid and has no writable index. The compiler rejects definite initialization gaps. A gap detected at runtime raises `badarg`.
+- An exclusive loan excludes overlapping reads and writes through other paths until its last use. A shared subview temporarily restricts writes. Adjacent intervals and empty intervals have no bytes in common. When dynamic ranges may overlap, finish using the first loan before requesting the second.
+- A failed request delivers no loan. A successful branch keeps the loan while its result is live. The compiler tracks exceptional paths and rejects a live exclusive loan across a suspension. You cannot return the exclusive view, capture it in an escaping closure, send it as a message or obtain write access from a read-only view.
+- A private helper or a rechecked `-export_ebi` function can require `borrow_mut(slice(u8()))` or a fixed-length equivalent. The internal LLVM call passes the original handle, absolute offset and byte count. The caller retains ownership and cleanup responsibility. No public native entry point accepts this descriptor.
 
 <a id="native-view"></a>
 
@@ -123,4 +167,4 @@ On Linux x86-64, `out/first_byte.o` provides the native entry point for `first_b
 - The host must keep the entire range readable throughout its use and ensure that it does not overlap the result slot. The entry point first checks fixed or shared lengths, then checks pointer arithmetic and verifies that all floating-point elements are finite. To round a higher-precision value to `f32`, perform a [checked conversion](numbers.md) first.
 - This native path supports indexing and slicing input views. The full sequence of container construction, mapping, filtering, and variable-length reduction in `window.ebi` is still limited to front-end checks.
 
-The [array tests](../tests/arrays.py) cover element types, lengths, and bounds. The [buffer borrow tests](../tests/slice_loans.py) cover returns across functions, last uses, and branch cleanup. The [native ABI tests](../tests/array_abi.py) check 14 machine formats, signed zeros, subnormal numbers, nonfinite values, and length constraints.
+The [array tests](../tests/arrays.py) cover element types, lengths, and bounds. The [buffer borrow tests](../tests/slice_loans.py) cover returns across functions, last uses, and branch cleanup. The [interval comparison](../tests/slice_intervals.py) checks loans against byte sets. The [native write tests](../tests/llvm_mutable_slices.py) check offsets, failure paths and cleanup. The [native ABI tests](../tests/array_abi.py) check 14 machine formats, signed zeros, subnormal numbers, nonfinite values, and length constraints.

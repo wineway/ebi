@@ -1,0 +1,54 @@
+-module(cell_waits).
+-export([park/2, expire/1, twice/2, parent/2, later/1]).
+
+-spec park(u32(), u32()) -> u32().
+park(X, Y) ->
+    {ok,C} = ebi_heap:alloc(X),
+    self() ! ignored,
+    receive
+        ready -> ebi_heap:take(C);
+        replace -> ok = ebi_heap:store(C, Y), ebi_heap:take(C)
+    end.
+
+-spec expire(u32()) -> u32().
+expire(X) ->
+    {ok,C} = ebi_heap:alloc(X),
+    receive
+        replace -> ebi_heap:take(C)
+    after 10 ->
+        Old = ebi_heap:load(C),
+        ok = ebi_heap:free(C),
+        Old
+    end.
+
+-spec twice(u32(), u32()) -> u32().
+twice(X, Y) ->
+    {ok,C} = ebi_heap:alloc(X),
+    erlang:yield(),
+    X = ebi_heap:load(C),
+    ok = ebi_heap:store(C, Y),
+    erlang:yield(),
+    New = ebi_heap:load(C),
+    ok = ebi_heap:free(C),
+    New.
+
+-spec child(u32()) -> u32().
+child(Y) ->
+    receive
+        proceed -> Y;
+        divide -> 23 div Y
+    end.
+
+-spec parent(u32(), u32()) -> u32().
+parent(X, Y) ->
+    {ok,C} = ebi_heap:alloc(X),
+    Next = child(Y),
+    X = ebi_heap:load(C),
+    ok = ebi_heap:store(C, Next),
+    ebi_heap:take(C).
+
+-spec later(u32()) -> u32().
+later(X) ->
+    erlang:yield(),
+    {ok,C} = ebi_heap:alloc(X),
+    ebi_heap:take(C).

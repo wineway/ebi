@@ -2,10 +2,23 @@
 #include "ebi/checker.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/generics.hpp"
+#include "ebi/variants.hpp"
 
 #include <algorithm>
 
 namespace ebi {
+Node tupleAllSuccess(const Loc& loc, Node values) {
+    return node(Op::Tuple, loc, {}, {node(Op::Atom, loc, "ok"), std::move(values)});
+}
+
+Node tupleAllCase(const Loc& loc, Node field, Node value, Node error, Node continuation) {
+    auto test = node(Op::Case, loc, {}, {std::move(field)});
+    auto forward = node(Op::Var, loc, error->text);
+    test->clauses = {{loc, {tupleAllSuccess(loc, std::move(value))}, {}, {std::move(continuation)}},
+                     {loc, {std::move(error)}, {}, {std::move(forward)}}};
+    return test;
+}
+
 namespace {
 bool mapped(const Ty& t) {
     return t && t->kind == K::Name && t->module == "ebi" && t->name == "tuple_map";
@@ -65,16 +78,19 @@ std::string payloadTag(Program& program, const Ty& head) {
     std::set<std::string> tags;
     std::string payload;
     for (auto& alt : shape->kind == K::Union ? shape->args : Types{shape}) {
-        if (alt->kind == K::Literal)
+        auto alternative = variantAlternative(alt);
+        if (alternative && !alternative->tuple)
             continue;
-        if (alt->kind != K::Product || alt->args.empty() || alt->args.front()->kind != K::Literal ||
-            !tags.insert(alt->args.front()->name).second)
+        // This transfer recognizes tuple payloads by tag alone. It needs
+        // unique tuple tags even when arities would disambiguate a case.
+        if (!alternative || !tags.insert(alternative->tag).second)
             fail(head->loc, "E_TUPLE_APPLICATIVE: expected disjoint tagged alternatives");
         if (!contains(alt, K::Var))
             continue;
-        if (!payload.empty() || alt->args.size() != 2 || !equal(alt->args.back(), field))
+        if (!payload.empty() || alternative->fields.size() != 1 ||
+            !equal(alternative->fields.front(), field))
             fail(head->loc, "E_TUPLE_APPLICATIVE: expected one tagged payload field");
-        payload = alt->args.front()->name;
+        payload = alternative->tag;
     }
     if (payload.empty())
         fail(head->loc, "E_TUPLE_APPLICATIVE: cannot identify a transferable payload");
@@ -221,16 +237,11 @@ class Expansion {
         return call;
     }
     Node all() const {
-        auto result = node(Op::Tuple, loc, {}, {node(Op::Atom, loc, "ok"), fields("Value")});
-        for (size_t i = shape->args.size(); i-- > 0;) {
-            auto ok = node(Op::Tuple, loc, {}, {node(Op::Atom, loc, "ok"), var("Value", i)});
-            auto test = node(Op::Case, loc, {}, {var("Field", i)});
-            // The error branch forwards the complete first error. All
-            // operands were evaluated once, before this function was entered.
-            test->clauses = {{loc, {ok}, {}, {result}},
-                             {loc, {var("Error", i)}, {}, {var("Error", i)}}};
-            result = std::move(test);
-        }
+        // Every operand has already been evaluated before the first test.
+        auto result = tupleAllSuccess(loc, fields("Value"));
+        for (size_t i = shape->args.size(); i-- > 0;)
+            result = tupleAllCase(loc, var("Field", i), var("Value", i), var("Error", i),
+                                  std::move(result));
         return result;
     }
     Node owningSequence() {

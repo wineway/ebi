@@ -1,0 +1,1 @@
+-spec external:counter() -> integer().

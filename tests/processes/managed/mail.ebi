@@ -1,0 +1,19 @@
+-module(mail).
+-export([main/0]).
+
+%% The root and child each use their entire managed quota concurrently.
+-spec main() -> u32().
+main() ->
+    P = self(),
+    B = gc:hint(<<1,2,3>>),
+    _Child = spawn(fun() -> child(P) end),
+    receive
+        parked -> case byte_size(B) of 3 -> 73; _ -> 0 end
+    after 250 -> 91 end.
+
+-spec child(pid()) -> u32().
+child(P) ->
+    B = gc:hint(<<0,42,255>>),
+    erlang:yield(),
+    P ! parked,
+    receive wake -> case byte_size(B) of 3 -> 1; _ -> 0 end end.

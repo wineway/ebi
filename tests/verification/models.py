@@ -31,12 +31,18 @@ def main(profile):
     models = {
         "pure": [("tests/verification/Counterexamples.v", 22)],
         "iris": [("src/rocq/Reserve.v", 0), ("tests/rocq/ReserveCases.v", 13)],
-        "storage": [("src/rocq/Storage.v", 0), ("tests/rocq/StorageCases.v", 60)],
+        "storage": [("src/rocq/Storage.v", 0), ("tests/rocq/StorageCases.v", 138)],
     }
     with tempfile.TemporaryDirectory(prefix="ebi-models-") as temp:
         for path, count in models[profile]:
             module = Path(path)
-            shutil.copyfile(ROOT / path, Path(temp) / module.name)
+            dest = Path(temp) / module.name
+            if module.name == "Storage.v":
+                # The CLI and the model cases use the same permission library.
+                permissions = ROOT / "src/rocq/ReadPermissions.v"
+                dest.write_bytes(permissions.read_bytes() + b"\n" + (ROOT / path).read_bytes())
+            else:
+                shutil.copyfile(ROOT / path, dest)
             execute(temp, [os.environ["EBI_ROCQ"], "compile", "-q", module.name],
                     ["Closed under the global context"] * count)
         execute(temp, [os.environ["EBI_ROCQCHK"], "-silent", "-o", module.stem], CHECKED)

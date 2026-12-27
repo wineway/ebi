@@ -1,0 +1,10 @@
+-module(owned_wait).
+-export_ebi([run/2]).
+
+%% The checked call has accepted both owners before the frame can grow.
+-spec run(unique(buffer()), unique(buffer())) -> byte().
+run(A, B) ->
+    erlang:yield(),
+    ok = ebi_mem:free(A),
+    ok = ebi_mem:free(B),
+    7.

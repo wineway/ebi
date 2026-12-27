@@ -68,18 +68,15 @@ SliceBound literalBytes(const Node& x) {
     return bits / 8;
 }
 
-namespace {
-bool disjoint(const SliceBound& begin, const SliceBound& count, const SliceEffect& effect) {
-    if (effect.consumes)
+bool SliceEffect::disjoint(const SliceBound& start, const SliceBound& size) const {
+    if (consumes)
         return false;
-    if (count == 0 || effect.count == 0)
+    if (count == 0 || size == 0)
         return true;
-    if (!begin || !effect.begin)
+    if (!begin || !start)
         return false;
-    return (count && *begin + *count <= *effect.begin) ||
-           (effect.count && *effect.begin + *effect.count <= *begin);
+    return (count && *begin + *count <= *start) || (size && *start + *size <= *begin);
 }
-} // namespace
 
 void SliceState::join(const SliceState& other) {
     active.insert(other.active.begin(), other.active.end());
@@ -90,14 +87,36 @@ void SliceState::join(const SliceState& other) {
 }
 
 void SliceState::exclude(const SliceLoan& loan) {
-    if (loan.conditional)
-        active.erase(loan.id);
+    if (!loan.conditional)
+        return;
+    active.erase(loan.id);
+    // A failing checked range did not acquire even a temporary permission.
+    if (loan.selection)
+        for (auto& [_, history] : effects)
+            std::erase_if(history, [&](const auto& x) { return x.selection == loan.selection; });
 }
 
 void SliceState::invalidate(ResourceId owner, const SliceEffect& effect) {
     for (auto& [id, source] : active)
-        if (source == owner)
+        if (source.owner == owner && (!effect.read || source.exclusive))
             effects[id].push_back(effect);
+}
+
+void SliceState::access(const SliceLoan& through, const SliceEffect& effect) {
+    if (!through.id)
+        return;
+    // A child exercises its parent's permission. Access through a parent
+    // while a child is still live must instead be checked against the child.
+    for (const auto& [id, loan] : active)
+        if (id != through.id && through.sameStorage(loan) && (!effect.read || loan.exclusive) &&
+            std::ranges::find(through.ancestors, id) == through.ancestors.end())
+            effects[id].push_back(effect);
+}
+
+void SliceState::suspend(const Loc& loc) {
+    for (const auto& [id, loan] : active)
+        if (loan.exclusive || !loan.ancestors.empty())
+            effects[id].push_back({loc, "suspension", true});
 }
 
 // Only reject an intervening access if an alias is used on a subsequent
@@ -110,9 +129,11 @@ void SliceState::use(const SliceLoan& loan, const SliceBound& begin, const Slice
     if (it == effects.end())
         return;
     for (auto& effect : it->second)
-        if (!disjoint(begin, count, effect))
+        if (!effect.disjoint(begin, count))
             fail(effect.loc, "E_BORROW_CONFLICT: " + effect.operation +
-                                 (effect.consumes ? " consumes" : " may overwrite") +
+                                 (effect.consumes ? " invalidates"
+                                  : effect.read   ? " may read"
+                                                  : " may overwrite") +
                                  " the buffer borrowed at " + loan.created.str() + "\n" +
                                  loan.acquired.str() + ": buffer acquired here\n" + lastUse.str() +
                                  ": view still in use here");
@@ -157,12 +178,35 @@ std::vector<SliceLoan> SliceLoans::borrow(const Node& call, const Node& arg, Sli
         auto owner = event->resource;
         auto it = parameters.find(owner);
         auto argument = it == parameters.end() ? 0u : it->second;
-        result.push_back(
-            {++nextId, owner, argument, call->loc, acquisitions.at(owner), conditional});
-        state.active.emplace(nextId, owner);
+        const bool view = !call->target && call->module == "ebi_slice";
+        const bool exclusive = view && call->text == "checked_sub_mut";
+        if (exclusive && event->action != Action::Write)
+            fail(call->loc, "E_SLICE_PERMISSION: a mutable view requires a writable buffer");
+        result.push_back({++nextId, owner, argument, call->loc, acquisitions.at(owner), conditional,
+                          exclusive, view ? call->valueId : 0});
+        state.active.emplace(nextId, result.back());
     }
     if (result.empty())
         fail(call->loc, "E_SLICE_ORIGIN: buffer view requires a live borrowed owner");
+    return result;
+}
+
+SliceLoan SliceLoans::parameter(unsigned argument, const Loc& loc, SliceState& state) {
+    SliceLoan result{++nextId, 0, argument, loc, loc, false, true};
+    state.active.emplace(result.id, result);
+    return result;
+}
+
+SliceLoan SliceLoans::reborrow(const SliceLoan& source, const Node& call, SliceState& state,
+                               bool conditional, bool exclusive) {
+    if (!source.exclusive)
+        fail(call->loc, "E_SLICE_PERMISSION: a read-only view cannot grant write access");
+    SliceLoan result{
+        ++nextId,        source.owner, source.argument, call->loc,
+        source.acquired, conditional,  exclusive,       call->target ? 0 : call->valueId,
+        source.ancestors};
+    result.ancestors.push_back(source.id);
+    state.active.emplace(result.id, result);
     return result;
 }
 
@@ -180,14 +224,23 @@ void SliceLoans::call(const Node& expr, SliceState& state) const {
                         state.invalidate(child, {expr->loc, "arena exit", true});
                 continue;
             }
-            if (event->action != Action::Move && event->action != Action::Write)
+            if (event->action != Action::Move && event->action != Action::Write &&
+                event->action != Action::Read)
                 continue;
             SliceEffect effect{expr->loc, event->source, event->action == Action::Move};
+            effect.read = event->action == Action::Read;
             if (expr->module == "ebi_mem" && expr->text == "write") {
                 effect.begin = extent(expr->args[1]);
                 effect.count = literalBytes(expr->args[2]);
+            } else if ((expr->module == "ebi_mem" && expr->text == "read") ||
+                       (expr->module == "ebi_slice" && !expr->target &&
+                        (expr->text == "checked_sub" || expr->text == "checked_sub_mut"))) {
+                effect.begin = extent(expr->args[1]);
+                effect.count = extent(expr->args[2]);
+                if (expr->module == "ebi_slice")
+                    effect.selection = expr->valueId;
             } else if (expr->module == "ebi_mem" && expr->text == "copy") {
-                effect.begin = extent(expr->args[3]);
+                effect.begin = extent(expr->args[effect.read ? 1 : 3]);
                 effect.count = extent(expr->args[4]);
             }
             state.invalidate(event->resource, effect);

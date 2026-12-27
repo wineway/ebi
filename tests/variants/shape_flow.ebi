@@ -1,0 +1,94 @@
+-module(shape_flow).
+-export_ebi([bound/2, tag/1, left_first/1, right_first/1]).
+-export_ebi([first/1, second/1, left/1, right/1, result/2, partial/1, alias/2]).
+-export_ebi([marked/1, placed/1, external/0, arity/1, item/1, overlap/1, joined/2, nested/1]).
+-specialize(wrap/1, [{A, i32()}]).
+-include("shape_external.hrl").
+-record(ok, {payload :: i32()}).
+-layout(ok, native).
+-type item(A) :: item | {item} | {item, A} | {item, A, A}.
+-type result(A) :: {ok, A} | {error, atom()}.
+
+-spec first(i32()) -> shape_left:option(i32()).
+first(I) -> {ok, I}.
+
+-spec second(i32()) -> shape_right:option(i32()).
+second(I) -> {ok, I}.
+
+-spec nested(i32()) -> result(shape_left:option(i32())).
+nested(I) -> {ok, {ok, I}}.
+
+-spec selected(M(A), A) -> M(A) when M :: shape_behavior().
+selected(_, I) -> M:pure(I).
+
+-spec left(i32()) -> shape_left:option(i32()).
+left(I) -> selected(first(I), I).
+
+-spec right(i32()) -> shape_right:option(i32()).
+right(I) -> selected(second(I), I).
+
+-spec result(i32(), atom()) -> result(i32()).
+result(0, Reason) -> {error, Reason};
+result(I, _) -> {ok, I}.
+
+-spec partial(shape_left:option(i32())) -> i32().
+partial(R) -> case R of {ok, 42} -> 1; _ -> 0 end.
+
+-spec alias(i32(), i32()) -> shape_left:option(i32()).
+alias(F, I) ->
+    R = case F of 0 -> none; _ -> {ok, I} end,
+    A = R,
+    A.
+
+-spec marked(i32()) -> #ok{}.
+marked(I) -> #ok{payload = I}.
+
+-spec placed(i32()) -> i32().
+placed(I) -> R = stack:hint({ok, I}), T = R, {ok, X} = T, X.
+
+-spec external() -> i32().
+external() -> R = shape_ext:next(), case R of {ok, _} -> 1; _ -> 0 end.
+
+-spec wrap(A) -> shape_left:option(A).
+wrap(I) -> {ok, I}.
+
+-spec item(i32()) -> item(i32()).
+item(0) -> item;
+item(1) -> {item};
+item(2) -> {item, 2};
+item(I) -> {item, I, I}.
+
+-spec arity(item(i32())) -> i32().
+arity(R) ->
+    case R of
+        item -> 0;
+        {item} -> 1;
+        {item, Y} -> Y;
+        {item, _, Z} -> Z
+    end.
+
+-spec overlap({same, 0..4} | {same, 3..8}) -> i32().
+overlap(T) -> case T of {same, X} -> X end.
+
+-spec joined(i32(), i32()) -> i32().
+joined(F, I) ->
+    R = case F of 0 -> first(I); _ -> second(I) end,
+    case R of {ok, X} -> X; none -> 0 end.
+
+-spec bound(shape_left:option(i32()), i32()) -> i32().
+bound(R, Existing) -> case R of {ok, Existing} -> 1; _ -> 0 end.
+
+-spec tag({ok, i32()}) -> ok.
+tag(R) -> {Tag, _} = R, Tag.
+
+-spec sink_left(shape_left:option(i32())) -> i32().
+sink_left(_) -> 1.
+
+-spec sink_right(shape_right:option(i32())) -> i32().
+sink_right(_) -> 0.
+
+-spec left_first(i32()) -> i32().
+left_first(I) -> R = {ok, I}, sink_left(R), sink_right(R).
+
+-spec right_first(i32()) -> i32().
+right_first(I) -> R = {ok, I}, sink_right(R), sink_left(R).

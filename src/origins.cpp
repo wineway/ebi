@@ -359,7 +359,8 @@ bool Checker::requireAggregateArms(const Node& expr, const Ty& expected, const E
 // The length of a vector and the shape of a map give no bounds on their
 // members. Check each visible constructor, or use only the domain guaranteed
 // by a previously checked input. A synthetic site never evaluates a member.
-bool Checker::requireContainer(const Node& expr, const Ty& actual, const Ty& expected, Env& env) {
+bool Checker::requireContainer(const Node& expr, const Ty& actual, const Ty& expected, Env& env,
+                               IndexCheck indexCheck) {
     auto indexed = [](const Ty& t) {
         return contains(t, K::Fin) || contains(t, K::Nat) || contains(t, K::Index) || contains(t, K::Val) ||
                contains(t, K::Vector);
@@ -396,7 +397,9 @@ bool Checker::requireContainer(const Node& expr, const Ty& actual, const Ty& exp
             unknown(expected);
         if (expected->kind == K::Vector) {
             Subst unused;
-            indices(expected, actual, expr, unused, env, false);
+            // A projected field can have a private witness at the enclosing
+            // value ID. Preserve the caller's proof scope for its length.
+            indices(expected, actual, expr, unused, env, false, indexCheck);
         }
         auto source = aggregateSource(expr, env);
         if (source && source->op == Op::Cons) {

@@ -1,0 +1,15 @@
+-module(slice_put).
+-export_ebi([put/5]).
+-export([run/4]).
+-spec put(borrow_mut(buffer()), u64(), u64(), u64(), u8()) -> ok | {error,bounds}.
+put(B, O, N, I, V) ->
+    case ebi_slice:checked_sub_mut(B, O, N) of
+        {ok,S} -> ebi_slice:put(S, I, V);
+        {error,bounds} -> {error,bounds}
+    end.
+
+-spec run(u64(), u64(), u64(), u8()) -> binary().
+run(O, N, I, V) ->
+    {ok,B} = heap:zalloc(5),
+    _ = put(B, O, N, I, V),
+    ebi_mem:freeze(B).

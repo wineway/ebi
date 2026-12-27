@@ -88,6 +88,16 @@ In the first version, the right-hand side of `C := replace(C,V)` must be a direc
 
 During argument evaluation, the original holder remains responsible for each resource until handoff. If an exception occurs after handoff, the recipient is responsible. Check a conditional mismatch as a normal exit. Each owner carried by the result may be handed off only once. Clean up the remaining local resources in order. The actual transfers on each exit determine which resources remain accessible outside the block. Borrow escape, duplicate cleanup, and restoration of a consumed binding after an exception or mismatch are forbidden.
 
+<a id="exclusive-slice-loans"></a>
+
+## Exclusive slice loans
+
+A view's logical slice type alone cannot grant permission to write. Track the originating buffer, its generation, the visible interval, permission and any parent loan. Aliases share a loan. Reading, writing, moving or disposing of the source while an overlapping exclusive loan is live conflicts with that loan. Two disjoint loans may remain active together. Unknown boundaries cannot establish disjointness. An empty range does not overlap another range, but a live view still requires its backing storage.
+
+A writable view can temporarily lend a subrange for reading or writing. During the reborrow, the parent cannot make conflicting accesses to that subrange. Access through the child does not invalidate the parent. Restore access after the final possible use of the child and all its aliases. A failed range check delivers no loan. Track normal, exceptional and cleanup paths independently.
+
+Private and checked functions may require an explicit `borrow_mut(slice(u8()))` or its fixed-length form. The call requires a writable argument with an invariant element type and compatible length. Check overlapping arguments together. A read-only parameter never restores write access, even if the original argument was writable. Do not return an exclusive view, hide it in a value, capture it, send it or keep it across an unsupported suspension.
+
 ## Scope of a borrow
 
 - Multiple read-only borrows may coexist. A mutable borrow grants exclusive access to its range and prohibits overlapping borrows and ownership transfers. Subranges proven disjoint may be borrowed mutably in parallel. A read-only borrow cannot be upgraded. See [Numbers and layout](04-numbers-layout.md) for invariance in writable positions.

@@ -91,7 +91,7 @@ V* Emitter::stackDestination(const RuntimeNode& node, const Ty& physical) {
     propagate(b.CreateSelect(b.CreateIsNull(status), b.getInt32(Success), processError(status)),
               false);
     auto* destination = b.CreateLoad(b.getPtrTy(), out, "stack.slot");
-    owners.push_back({Value::StackSlot, destination, b.getTrue()});
+    owners.push_back({Value::StackSlot, destination, b.getTrue(), nullptr, afterScopes.size()});
     return destination;
 }
 

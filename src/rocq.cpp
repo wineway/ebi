@@ -3,6 +3,8 @@
 #include "ebi/rocq_config.hpp"
 #include "ebi/rocq_memory.hpp"
 #include "ebi/rocq_process.hpp"
+#include "rocq_model.hpp"
+#include "rocq_vectors.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -18,14 +20,16 @@ void Document::add(std::string code, Loc loc, std::string errorCode) {
     text += '\n';
 }
 
-void Document::claim(std::string name, std::string fullType, Loc loc, std::string errorCode) {
+void Document::claim(std::string name, std::string fullType, Loc loc, std::string errorCode,
+                     std::string universes) {
     if (name.empty() || fullType.empty() ||
         name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") !=
             std::string::npos)
         fail(loc, "E_PROOF_EVIDENCE: invalid Rocq declaration");
     if (!claims
              .emplace(name,
-                      Claim{std::move(fullType), line, {loc, std::move(errorCode)}, text.size()})
+                      Claim{std::move(fullType), line, {loc, std::move(errorCode)}, text.size(),
+                            std::move(universes)})
              .second)
         fail(loc, "E_PROOF_EVIDENCE: duplicate Rocq declaration " + name);
 }
@@ -61,11 +65,18 @@ Document auditSource(const Document& model, const std::string& module,
     // theorems are checked against the trace in their statement.
     Document audit;
     audit.add(config::arithmetic);
+    if (model.vectors)
+        audit.add(config::vectors);
     audit.add("Require " + module + ".");
     for (std::string name :
          {"ebi_add", "ebi_mul", "ebi_sub", "ebi_index_sub", "ebi_div", "ebi_rem"})
         audit.add("Definition same_" + name + " : @" + module + "." + name + " = @" + name +
                   " := eq_refl.");
+    if (model.vectors)
+        for (std::string name : {"Fields", "ETuple", "tuple", "fields", "ebi_tuple_fields",
+                                 "ebi_tuple_eqb"})
+            audit.add("Definition same_" + name + " : @" + module + "." + name + " = @" + name +
+                      " := eq_refl.");
     audit.add("Import " + module + ".");
     // A fresh scope per declaration keeps references to its dependencies
     // identical to the ones in the original. Rebinding earlier functions
@@ -74,7 +85,7 @@ Document auditSource(const Document& model, const std::string& module,
     // Each dependency is itself checked against its own frozen body below.
     std::map<std::size_t, std::string> starts;
     for (const auto& [name, claim] : model.claims)
-        if (name != model.memory &&
+        if (!model.memory.contains(name) &&
             (claim.offset >= pureEnd || !starts.emplace(claim.offset, name).second))
             fail(claim.site.source, "E_PROOF_EVIDENCE: invalid Rocq declaration boundary");
     for (auto it = starts.begin(); it != starts.end(); ++it) {
@@ -86,26 +97,29 @@ Document auditSource(const Document& model, const std::string& module,
                       scope + ".",
                   model.claims.at(name).site.source, "E_ROCQ_AUDIT");
     }
-    if (!model.memory.empty())
-        audit.add(model.memory == "ebi_memory_reserve" ? config::reserveAudit
-                                                       : config::storageAudit,
-                  model.claims.at(model.memory).site.source, "E_ROCQ_AUDIT");
+    bool reserve{}, storage{};
+    for (auto& [name, kind] : model.memory) {
+        auto& loaded = kind == MemoryModel::Reserve ? reserve : storage;
+        if (loaded)
+            continue;
+        audit.add(kind == MemoryModel::Reserve ? config::reserveAudit : config::storageAudit,
+                  model.claims.at(name).site.source, "E_ROCQ_AUDIT");
+        loaded = true;
+    }
     for (auto& [name, claim] : model.claims) {
-        auto code = "Definition checked_" + name + " : " + claim.type + " := @" + module + "." +
-                    name + ".\nGoal 0 = 0. idtac \"EBI_AUDIT " + name + "\". reflexivity. Qed.\n" +
-                    "Print Assumptions checked_" + name + ".";
-        if (name != model.memory)
+        std::string binder = claim.universes.empty() ? "Definition " : "Polymorphic Definition ";
+        auto code = binder + "checked_" + name + claim.universes + " : " + claim.type + " := @" +
+                    module + "." + name + ".\nGoal 0 = 0. idtac \"EBI_AUDIT " + name +
+                    "\". reflexivity. Qed.\n" + "Print Assumptions checked_" + name + ".";
+        if (!model.memory.contains(name))
             code += "\nDefinition same_" + name + " : @" + module + "." + name + " = @Frozen_" +
                     name + "." + name + " := eq_refl.";
         audit.add(std::move(code), claim.site.source, "E_ROCQ_AUDIT");
     }
     audit.add("Goal 0 = 0. idtac \"EBI_AUDIT_DONE\". reflexivity. Qed.");
     // Model data comes last and is never consumed as an axiom report.
-    if (model.signedModel)
-        audit.add("Open Scope Z_scope.");
     if (!model.model.empty())
-        audit.add("Goal 0 = 0. let value := eval vm_compute in (" + model.model +
-                  ") in idtac \"EBI_MODEL\" value. reflexivity. Qed.");
+        audit.add(modelQuery(model));
     return audit;
 }
 
@@ -122,22 +136,8 @@ void auditDeclarations(const Document& model, const std::string& output, ProofRe
     }
     if (i == rows.size() || rows[i++] != "EBI_AUDIT_DONE")
         throw Error("E_ROCQ_AUDIT: incomplete Rocq assumption report\n" + output);
-    if (!model.model.empty()) {
-        constexpr std::string_view prefix = "EBI_MODEL ";
-        if (i == rows.size() || !rows[i].starts_with(prefix))
-            throw Error("E_ROCQ_MODEL: missing model evaluation");
-        auto value = rows[i++].substr(prefix.size());
-        // In the fixed Z notation a negative literal prints as (-123).
-        // Do not accept an expression, an overflowed host integer or a
-        // second line. Preserve the full precision in Ebi's decimal form.
-        bool negative = model.signedModel && value.starts_with("(-") && value.ends_with(')');
-        if (negative)
-            value = value.substr(2, value.size() - 3);
-        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
-            (value.front() == '0' && (negative || value.size() > 1)))
-            throw Error("E_ROCQ_MODEL: unexpected evaluation result");
-        report.model = negative ? "-" + value : value;
-    }
+    if (!model.model.empty())
+        report.model = decodeModel(model, rows, i);
     if (i != rows.size())
         throw Error("E_ROCQ_AUDIT: unexpected Rocq output\n" + output);
 }
@@ -178,7 +178,8 @@ void checkContext(const Result& checked) {
         auto site = model.locations.upper_bound(line);
         if (site == model.locations.begin())
             break;
-        auto& [loc, code] = std::prev(site)->second;
+        --site;
+        const auto& [loc, code] = site->second;
         if (code.empty() || loc.file.empty()) {
             if (result.output.contains("Cannot find a physical path bound to logical path"))
                 throw Error("E_ROCQ_LIBRARY: cannot load proof libraries" +
@@ -191,10 +192,19 @@ void checkContext(const Result& checked) {
         if (auditing)
             fail(loc,
                  "E_ROCQ_AUDIT: expected definition or type was not certified\n" + result.output);
-        auto reason = code == "E_MEMORY_PROOF" ? (model.memory == "ebi_memory_reserve"
-                                                      ? "cannot establish reserve-v1"
-                                                      : "cannot establish storage operation")
-                                               : "cannot establish source obligation";
+        std::string reason = "cannot establish source obligation";
+        if (code == "E_LAW_PROOF") {
+            for (const auto& [law, name] : model.laws)
+                if (model.claims.at(name).line == site->first)
+                    reason = "cannot establish " + law;
+        }
+        if (code == "E_MEMORY_PROOF") {
+            const bool reserve = std::ranges::any_of(model.memory, [&](auto& claim) {
+                return claim.second == MemoryModel::Reserve &&
+                       model.claims.at(claim.first).site.source == loc;
+            });
+            reason = reserve ? "cannot establish reserve-v1" : "cannot establish storage operation";
+        }
         std::string msg = "Rocq verification failed\n";
         auto add = [&](const Loc& origin) {
             msg += origin.str() + ": error: " + code + ": " + reason + "\n";
@@ -257,13 +267,26 @@ struct Module {
 ProofReport discharge(const VerificationUnit& unit, const Options& opts) {
     Document model;
     model.add(config::arithmetic);
-    if (!unit.inductives.empty())
-        fail(unit.inductives.front()->loc, "E_ROCQ_UNSUPPORTED: inductive definitions");
+    model.vectors = needsVectors(unit);
+    if (model.vectors)
+        model.add(config::vectors);
     emitPure(unit, opts, model);
+    for (const auto& plan : unit.laws)
+        emitLaws(plan, model);
     const auto pureEnd = model.text.size();
-    if (unit.memory) {
-        model.add(unit.memory->model == MemoryModel::Reserve ? config::reserve : config::storage);
-        emitMemory(*unit.memory, model);
+    bool reserve{}, storage{};
+    for (size_t i = 0; i < unit.memory.size(); ++i) {
+        const auto& plan = *unit.memory[i];
+        if (plan.model == MemoryModel::Reserve) {
+            if (!reserve)
+                model.add(config::reserve);
+            reserve = true;
+        } else if (!storage) {
+            for (auto section : config::storage)
+                model.add(section);
+            storage = true;
+        }
+        emitMemory(plan, model, memoryDeclaration(unit.memory, i));
     }
     if (!opts.rocqFile.empty())
         writeFile(opts.rocqFile, model.text);
@@ -296,9 +319,11 @@ ProofReport discharge(const VerificationUnit& unit, const Options& opts) {
     verifier.unchanged();
     report.goals = std::move(model.goals);
     report.definitions = std::move(model.definitions);
-    report.memory = std::move(model.memory);
-    if (unit.memory && opts.nativeOptions.contains("--link-runtime"))
-        report.checkedMemorySource = std::move(model.text);
+    report.laws = std::move(model.laws);
+    for (const auto& [name, _] : model.memory)
+        report.memory.insert(name);
+    if (!unit.memory.empty() && opts.nativeOptions.contains("--link-runtime"))
+        report.checkedMemorySource = std::make_shared<const std::string>(std::move(model.text));
     return report;
 }
 } // namespace ebi::rocq

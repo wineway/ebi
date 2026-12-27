@@ -1,0 +1,16 @@
+-module(bind_dynamic).
+-export([choose/2]).
+
+-spec bind(M(A), fun((A) -> M(B))) -> M(B) when M :: monad().
+bind(R, F) -> M:bind(R, F).
+
+-spec positive(i32()) -> bind_result:result(boolean()).
+positive(I) -> {ok, I > 0}.
+
+-spec negative(i32()) -> bind_result:result(boolean()).
+negative(I) -> {ok, I < 0}.
+
+-spec choose(i32(), i32()) -> bind_result:result(boolean()).
+choose(Flag, I) ->
+    F = case Flag of 0 -> fun positive/1; _ -> fun negative/1 end,
+    bind(bind_result:pure(I), F).

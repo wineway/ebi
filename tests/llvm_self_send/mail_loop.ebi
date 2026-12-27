@@ -1,0 +1,34 @@
+-module(mail_loop).
+-export([from_host/0, from_second/0, start/0, switched/0, marked/0]).
+
+-spec read() -> non_neg_integer().
+read() -> receive zero -> 0; one -> 1 end.
+
+-spec alternate() -> non_neg_integer().
+alternate() -> receive two -> 2; five -> 5 end.
+
+-spec diff(fun(() -> non_neg_integer())) -> integer().
+diff(Next) ->
+    First = Next(),
+    Last = Next(),
+    First - Last.
+
+-spec from_host() -> integer().
+from_host() -> diff(fun read/0).
+
+-spec from_second() -> integer().
+from_second() -> diff(fun alternate/0).
+
+-spec start() -> integer().
+start() ->
+    zero = self() ! zero,
+    from_host().
+
+-spec switched() -> integer().
+switched() ->
+    self() ! five,
+    self() ! two,
+    from_second().
+
+-spec marked() -> boolean().
+marked() -> (self() ! marked) =:= marked.

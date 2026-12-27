@@ -5,7 +5,9 @@ endif()
 message(STATUS "Ebi AOT: LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_DIR})")
 add_library(ebi_llvm STATIC backend.cpp binding.cpp runtime_binding.cpp link_code.cpp lower.cpp operations.cpp control.cpp reductions.cpp resources.cpp cells.cpp cell_audit.cpp
     transfers.cpp update_ir.cpp update_code.cpp update_descriptor.cpp update_report.cpp indices.cpp stack.cpp stack_arrays.cpp frame_audit.cpp stack_variants.cpp
-    stack_contracts.cpp receive.cpp exceptions.cpp waiters.cpp continuation.cpp invoke.cpp selection.cpp)
+    stack_contracts.cpp receive.cpp exceptions.cpp waiters.cpp wait_callbacks.cpp continuation.cpp resident.cpp invoke.cpp selection.cpp
+    host_integer.cpp list_lookup.cpp sequences.cpp sequence_plan.cpp cell_segments.cpp processes.cpp
+    variant_abi.cpp variant_audit.cpp callback_variants.cpp variant_values.cpp variant_calls.cpp variant_fusion.cpp)
 if(EBI_ENABLE_RUNTIME)
     target_compile_definitions(ebi_llvm PRIVATE EBI_WITH_RUNTIME=1)
     if(EBI_ENABLE_GC)
@@ -54,11 +56,29 @@ if(EBI_ENABLE_RUNTIME)
         target_sources(ebi_llvm PRIVATE "${binding_header}")
         target_include_directories(ebi_llvm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_compile_definitions(ebi_llvm PRIVATE EBI_NATIVE_BINDINGS=1)
+        # The launcher is a separate object, never a member of the reviewed
+        # runtime archive. An installed compiler carries its own startup code.
+        add_library(ebi_startup OBJECT ../standalone/runner.cpp)
+        target_include_directories(ebi_startup PRIVATE "${runtime_source}" "../processes")
+        target_compile_features(ebi_startup PRIVATE cxx_std_20)
+        target_compile_options(ebi_startup PRIVATE -fPIE -Wall -Wextra -Wpedantic -Wshadow)
+        if(EBI_ENABLE_GC)
+            target_compile_definitions(ebi_startup PRIVATE EBI_ENABLE_GC=1)
+        endif()
+        set(startup_header "${CMAKE_CURRENT_BINARY_DIR}/startup_object.hpp")
+        add_custom_command(OUTPUT "${startup_header}"
+            COMMAND "${CMAKE_COMMAND}" "-DOBJECT=$<TARGET_OBJECTS:ebi_startup>"
+                "-DPROCESSES=$<TARGET_FILE:ebi_processes>"
+                "-DOUTPUT=${startup_header}" -P "${PROJECT_SOURCE_DIR}/cmake/EmbedStartup.cmake"
+            DEPENDS ebi_startup "$<TARGET_OBJECTS:ebi_startup>" ebi_processes
+                "${PROJECT_SOURCE_DIR}/cmake/EmbedStartup.cmake"
+            VERBATIM)
+        target_sources(ebi_llvm PRIVATE "${startup_header}" standalone.cpp standalone_image.cpp)
         target_link_libraries(ebi_llvm PRIVATE ${CMAKE_DL_LIBS})
         set(EBI_NATIVE_BINDINGS ON PARENT_SCOPE)
     endif()
 endif()
-target_include_directories(ebi_llvm PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_include_directories(ebi_llvm PRIVATE "${PROJECT_SOURCE_DIR}/include" "../runtime")
 target_include_directories(ebi_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_options(ebi_llvm PRIVATE -std=c++2c -Wall -Wextra -Wpedantic -Wshadow -Wno-missing-field-initializers)
 # The driver and LLVM lowering share analyses. Re-scan the core
@@ -79,6 +99,15 @@ if(BUILD_TESTING)
     target_include_directories(test_frame_audit SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
     target_link_libraries(test_frame_audit PRIVATE ebi_core ebi_llvm LLVM)
     add_test(NAME frame_audit COMMAND test_frame_audit "${PROJECT_SOURCE_DIR}/tests/frame_audit.ll")
+    add_executable(test_variant_audit "${PROJECT_SOURCE_DIR}/tests/variant_audit.cpp")
+    target_include_directories(test_variant_audit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(test_variant_audit SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+    target_link_libraries(test_variant_audit PRIVATE ebi_core ebi_llvm LLVM)
+    add_test(NAME variant_audit COMMAND test_variant_audit)
+    add_executable(test_sequence_plan "${PROJECT_SOURCE_DIR}/tests/sequence_plan.cpp")
+    target_include_directories(test_sequence_plan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_sequence_plan PRIVATE ebi_core)
+    add_test(NAME sequence_plan COMMAND test_sequence_plan)
 endif()
 if(EBI_SANITIZE)
     target_compile_options(ebi_llvm PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)

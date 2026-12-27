@@ -1,5 +1,6 @@
 // D19. Exercise real generated calls, with an optional second link that
 // records every stack operation at the boundary of the runtime library.
+#include "../llvm_frames.hpp"
 #include "ebi_mailbox.h"
 
 #include <algorithm>
@@ -98,21 +99,37 @@ struct Trial {
     ebi_rt_mailbox_stats mail() const {
         ebi_rt_mailbox_stats m{};
         check(ebi_rt_v1_mailbox_stats(&m, ctx) == EBI_RT_OK);
-        check(m.suspensions == m.pending + m.resumes + m.cancellations);
+        check(!m.saved_bytes && m.suspensions == m.pending + m.resumes + m.cancellations);
         return m;
     }
 
     void send(const char* atom) const { check(ebi_rt_v1_send_atom(ctx, atom) == EBI_RT_OK); }
 
+    Status deliver(const char* atom, Word* out) const {
+        const auto frames = parkedFrames(ctx, 1);
+        std::thread sender([&] {
+            send(atom);
+            check(ebi_rt_v1_resume(out, ctx) == EBI_RESUME_NOT_OWNER);
+        });
+        sender.join();
+        const auto m = mail();
+        check(*out == unset && m.pending && m.queued == 1 && !m.saved_bytes);
+        check(sameFrameStats(frames, frameStats(ctx)));
+        return ebi_rt_v1_resume(out, ctx);
+    }
+
     void parked(Status status, unsigned frames, unsigned completed) const {
         check(status == waiting);
         auto m = mail();
-        check(m.pending && m.saved_bytes && m.resumes == completed && m.receives == completed);
+        check(m.pending && !m.saved_bytes && m.resumes == completed && m.receives == completed);
+        const auto resident = parkedFrames(ctx, 1);
+        check(resident.pushes == 1);
         auto s = stack();
         check(s.frames == frames && s.used_bytes == 2 * frames && !s.native_pushes);
         Word untouched = unset;
         check(ebi_rt_v1_resume(&untouched, ctx) == waiting && untouched == unset);
         check(mail().suspensions == m.suspensions && stack().process_pushes == s.process_pushes);
+        check(sameFrameStats(resident, frameStats(ctx)));
     }
 
     void finish(Status status, Word value, Status expected, Word result, std::string_view trace,
@@ -132,6 +149,7 @@ struct Trial {
                 --depth;
             }
         }
+        auto f = releasedFrames(ctx, cancelled);
         check(depth == cancelled && s.exit_reclaims == cancelled);
         check(s.process_pushes + s.native_pushes == pushes && s.peak_bytes == 2 * peak);
         check(s.limit_failures == failures && !s.used_bytes && !s.frames);
@@ -148,7 +166,9 @@ struct Trial {
         std::cout << current << ' ' << s.mode << ' ' << status << ' ' << value << ' '
                   << s.process_pushes << ' ' << s.native_pushes << ' ' << s.peak_bytes << ' '
                   << s.limit_failures << ' ' << s.exit_reclaims << ' ' << m.receives << ' '
-                  << m.suspensions << ' ' << m.resumes << ' ' << m.cancellations << '\n';
+                  << m.suspensions << ' ' << m.resumes << ' ' << m.cancellations << ' '
+                  << f.peak_bytes << ' ' << f.pushes << ' ' << f.pops << ' ' << f.exit_reclaims
+                  << '\n';
     }
 };
 
@@ -227,21 +247,18 @@ void delivery(uint64_t mode) {
         if (body) {
             t.parked(code, 2, 0);
             check(first == unset);
-            t.send(body);
-            // The first callback runs on a new worker. A second callback
-            // returns to this thread, always with another destination.
-            std::thread worker([&] { code = ebi_rt_v1_resume(&second, t.ctx); });
-            worker.join();
+            code = t.deliver(body, &second);
             check(first == unset);
         }
         if (handler || cancel) {
             t.parked(code, path == Path::nested ? 2 : 1, body != nullptr);
             check(second == unset);
-            if (cancel)
+            if (cancel) {
                 check(ebi_rt_v1_context_exit(t.ctx) == EBI_RT_OK);
-            else
-                t.send(handler);
-            code = ebi_rt_v1_resume(&last, t.ctx);
+                code = ebi_rt_v1_resume(&last, t.ctx);
+            } else {
+                code = t.deliver(handler, &last);
+            }
             check(first == unset && second == unset);
         } else {
             last = second;

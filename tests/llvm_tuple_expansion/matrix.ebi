@@ -1,0 +1,109 @@
+-module(matrix).
+-export([ordinary/2,empty/0,optional/3,custom/4,mixed/5,heterogeneous/5,bytes_all/0,bytes_ap/0]).
+
+-spec field(u32(),i32()) -> result:result(i32()).
+field(N,I) ->
+    {ok,B} = heap:zalloc(N),
+    ebi_mem:free(B),
+    case I of
+        11 -> {error,e1};
+        12 -> {error,e2};
+        13 -> {error,e3};
+        14 -> {error,e4};
+        _ -> {ok,I}
+    end.
+
+%% These ordinary functions have the same names as the two built-ins.
+-spec tuple_all(i32()) -> result:result(i32()).
+tuple_all(X) -> field(1,X).
+
+-spec tuple_sequence(i32()) -> result:result(i32()).
+tuple_sequence(X) -> field(2,X).
+
+-spec ordinary(i32(),i32()) -> result:result(i32()).
+ordinary(A,B) ->
+    case tuple_all(A) of
+        {ok,_} -> tuple_sequence(B);
+        {error,R} -> {error,R}
+    end.
+
+-spec empty_option() -> option:option({}).
+empty_option() -> sequence:sequence({}).
+
+-spec empty() -> i32().
+empty() -> case empty_option() of {some,{}} -> 83; none -> 0 end.
+
+-spec maybe_value(i32()) -> option:option(i32()).
+maybe_value(0) -> none;
+maybe_value(X) -> {some,X}.
+
+-spec options(i32(),i32()) -> option:option({i32(),i32()}).
+options(A,B) -> sequence:sequence({maybe_value(A),maybe_value(B)}).
+
+-spec optional(i32(),i32(),i32()) -> i32().
+optional(A,B,Pos) ->
+    case options(A,B) of
+        {some,{X,Y}} -> case Pos of 1 -> X; _ -> Y end;
+        none -> 0
+    end.
+
+-spec item(u32(),i32()) -> choice:choice(i32()).
+item(N,I) ->
+    case field(N,I) of
+        {ok,99} -> {fail,abort};
+        {ok,98} -> {fail,bad};
+        {ok,X} -> {keep,X};
+        {error,R} -> {fail,R}
+    end.
+
+-spec choose(i32(),i32(),i32()) -> choice:choice({i32(),i32(),i32()}).
+choose(A,B,C) -> sequence:sequence({item(1,A),item(2,B),item(3,C)}).
+
+-spec custom(i32(),i32(),i32(),i32()) -> result:result(i32()).
+custom(A,B,C,Pos) ->
+    case choose(A,B,C) of
+        {keep,{X,Y,Z}} -> {ok,case Pos of 1 -> X; 2 -> Y; _ -> Z end};
+        {fail,R} -> {error,R}
+    end.
+
+-spec pack(i32(),i32(),i32(),i32()) -> result:result({{i32(),{i32()}},boolean(),i32()}).
+pack(A,B,C,D) -> result:all({{ok,{A,{B}}},{ok,C > 0},field(3,D)}).
+
+-spec via_ap(i32(),i32(),i32(),i32()) -> result:result({{i32(),{i32()}},boolean(),i32()}).
+via_ap(A,B,C,D) -> sequence:sequence({{ok,{A,{B}}},{ok,C > 0},field(3,D)}).
+
+-spec mixed(i32(),i32(),i32(),i32(),i32()) -> result:result(i32()).
+mixed(A,B,C,D,Pos) ->
+    case pack(A,B,C,D) of
+        {ok,{{X,{Y}},T,Z}} -> {ok,case Pos of
+            1 -> X; 2 -> Y; 3 -> case T of true -> 1; false -> 0 end; _ -> Z end};
+        {error,R} -> {error,R}
+    end.
+
+-spec heterogeneous(i32(),i32(),i32(),i32(),i32()) -> result:result(i32()).
+heterogeneous(A,B,C,D,Pos) ->
+    case via_ap(A,B,C,D) of
+        {ok,{{X,{Y}},T,Z}} -> {ok,case Pos of
+            1 -> X; 2 -> Y; 3 -> case T of true -> 1; false -> 0 end; _ -> Z end};
+        {error,R} -> {error,R}
+    end.
+
+-spec literal_result() -> result:result({i32(),binary(),atom()}).
+literal_result() -> result:all({{ok,7},{ok,<<65,0,66>>},{ok,ready}}).
+
+-spec literal_option() -> option:option({i32(),binary(),atom()}).
+literal_option() -> sequence:sequence({{some,8},{some,<<65,66>>},{some,ready}}).
+
+-spec bytes_all() -> i32().
+bytes_all() ->
+    case literal_result() of
+        {ok,{X,B,ready}} -> case byte_size(B) of 3 -> X; _ -> 0 end;
+        _ -> 0
+    end.
+
+-spec bytes_ap() -> i32().
+bytes_ap() ->
+    case literal_option() of
+        {some,{X,B,ready}} -> case byte_size(B) of 2 -> X; _ -> 0 end;
+        _ -> 0
+    end.

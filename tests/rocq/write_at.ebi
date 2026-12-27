@@ -1,0 +1,21 @@
+-module(write_at).
+-export_ebi([set/3]).
+-export([run/2, probe/3]).
+-spec set(unique(buffer()), u64(), binary()) -> buffer().
+set(B, Offset, Data) ->
+    ok = ebi_mem:write(B, Offset, Data),
+    B.
+
+-spec run(u64(), binary()) -> binary().
+run(O, D) ->
+    {ok, B} = heap:zalloc(4),
+    C = set(B, O, D),
+    ebi_mem:freeze(C).
+
+-spec probe(u64(), binary(), u64()) -> {ok, binary()} | {error, atom()}.
+probe(O, D, P) ->
+    {ok, B} = heap:alloc(5),
+    ok = ebi_mem:write(B, 0, <<1>>),
+    ok = ebi_mem:write(B, 4, <<5>>),
+    C = set(B, O, D),
+    ebi_mem:read(C, P, 1).

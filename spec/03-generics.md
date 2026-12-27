@@ -79,7 +79,19 @@ The types `A`, `B`, and `C` may differ. Both `bind/2` calls must use the same im
 
 The operation name `pure/1` alone establishes no proof of purity, termination, or interface laws. Derived operations undergo the same [callback and effect checks](07-functions-effects.md) as handwritten functions. Verification of [interface laws](09-proof-erasure.md) for selected definitions begins in V2.4.
 
+A module can request `-lawful(monad, [option/1]).` alongside `-behaviour(monad, [option/1]).`. Select the exported constructor and checked operations in that exact module. This request adds proof obligations for the selected implementation and both inherited interfaces. It does not take part in instance resolution or add a parameter to a call. A plain instance remains callable under the usual rules without the request.
+
+In `ap(M(fun((A) -> B)), M(A))`, a callback nested inside a constructor can determine both element types. Match the candidate arm by its tag and arity and infer type variables from the function fields. A match at this step only supplies candidates. Check all alternatives and the complete instantiated signature, including contravariance of callback inputs, before accepting the call.
+
 [Effect inference](07-functions-effects.md#inference) propagates calls and captures separately for each selected instance. The internal `Comp[ε,T]` plays no role in constructor unification or behavior selection. If `miss()` returns `{error,missing}`, the sequence `miss(), mark(7)` still runs `mark(7)`. In an explicit `result:bind(miss(), fun mark/1)` call, the selected implementation handles the error branch and may skip the callback. The static upper bound may include the callback’s side effects. By the time `action:pure(pop())` constructs a value, `pop()` has already run. Pass `fun pop/0` to defer execution.
+
+<a id="variant-bind"></a>
+
+### Static bind selection
+
+The compiler may share a branch operation for a `case`, a `maybe` block and a statically selected `bind/2`. It must first establish that the successful pattern covers its entire alternative, the continuation runs exactly once there, and every other alternative passes through unchanged without calling it. Evaluate arguments in source order, including construction of the callback on a failure path. Preserve all effects, exceptions and cleanup. A callback count bound or a matching type alone cannot establish this behavior.
+
+For `none | {ok,A}` mapped to `none | {ok,B}`, the failure edge carries only `none`. For a result with an error tuple, preserve its tag, payload and restrictions. Convert only the active alternative to the output [representation](04-numbers-layout.md#variants). A user-defined operation that records an event, rewrites an error or repeats a callback must keep that behavior. Named constructor identity and the selected implementation survive specialization even when their layouts coincide.
 
 ## Partial application, monomorphization, and specialization
 
@@ -153,6 +165,8 @@ Both `all/1` and `sequence/1` always take a single tuple. Only calls that resolv
 | `sequence({})` with expected type `option({})` or `result({})` | `{some,{}}` or `{ok,{}}`, respectively, as determined by `M:pure({})` |
 
 `tuple_all/1` accepts only resolved types that satisfy the unary Result contract above. For a nonempty tuple, `tuple_sequence/1` uses `pure/1` to lift a constructor function that takes one field at a time, then combines the fields in order using `ap/2`. The selected Applicative determines how to combine errors. The compiler generates intermediate signatures from the fields and result, then rechecks them. V2.2 and later retain length and shape obligations. V2.3 supports dependent fields and recursion over sequences. V2.4 can verify round-trip and first-error properties for any finite length.
+
+An implementation may request [proofs of the collecting operation](09-proof-erasure.md#tuple-laws) with `-lawful(tuple_all, [all/1]).` The request names the actual function. Renaming the function and its request together does not change the properties. The `tuple_sequence` operation still obeys the chosen Applicative, which may have a different error policy.
 
 ## Expansion does not transfer unique fields
 

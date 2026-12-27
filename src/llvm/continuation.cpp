@@ -8,7 +8,7 @@ void Emitter::Continuation::add(V* value) {
         return;
     if (index.try_emplace(value, values.size()).second) {
         values.push_back(value);
-        types.push_back(value->getType());
+        emitter.resident->reserve(value);
     }
 }
 
@@ -22,6 +22,9 @@ V* Emitter::Continuation::get(V* value) const {
 
 Emitter::Continuation::Continuation(Emitter& outer, const RuntimeNode& node, const Env& env)
     : emitter(outer), loc(node->loc), scopes(outer.afterScopes) {
+    if (!outer.resident)
+        reject(loc, "missing resident layout for a suspending operation");
+    state = outer.resident->base(outer.current->function);
     auto& flow = *outer.current->source.flow;
     if (outer.current->callerSlot())
         forwarded = outer.current->function->getArg(0);
@@ -87,34 +90,41 @@ Emitter::Continuation::Continuation(Emitter& outer, const RuntimeNode& node, con
     }
 }
 
-void Emitter::Continuation::pack() {
-    auto& builder = emitter.b;
-    frame = llvm::StructType::get(emitter.context, types, true);
-    bytes = emitter.output.getDataLayout().getTypeAllocSize(frame).getFixedValue();
-    state = llvm::ConstantPointerNull::get(builder.getPtrTy());
-    if (!bytes)
-        return;
-    state = emitter.temporary(frame);
-    for (unsigned i = 0; i < values.size(); ++i)
-        builder.CreateAlignedStore(values[i], builder.CreateStructGEP(frame, state, i),
-                                   llvm::Align(1));
+V* Emitter::Continuation::schedule(llvm::StringRef name, llvm::ArrayRef<V*> inputs,
+                                   llvm::ArrayRef<V*> callbacks) {
+    llvm::SmallVector<V*> args(inputs);
+    args.push_back(state);
+    const unsigned sizeIndex = args.size();
+    args.push_back(emitter.b.getInt64(0));
+    args.append(callbacks.begin(), callbacks.end());
+    auto* call = llvm::cast<llvm::CallInst>(emitter.runtimeCall(name, args));
+    emitter.resident->registrations.emplace_back(call, sizeIndex);
+    return call;
 }
 
 llvm::json::Object Emitter::Continuation::report(llvm::json::Object info) {
     info["bindings"] = std::move(kept);
-    info["saved_bytes"] = bytes;
+    const auto& layout = emitter.output.getDataLayout();
+    llvm::json::Array slots;
+    uint64_t bytes = 0;
+    for (auto* value : values) {
+        slots.push_back(emitter.resident->offsets.at(value));
+        bytes += layout.getTypeAllocSize(value->getType()).getFixedValue();
+    }
+    info["slot_offsets"] = std::move(slots);
+    info["live_bytes"] = bytes;
+    info["saved_bytes"] = 0;
+    info["state_storage"] = "process-stack";
     info["cleanup_count"] = emitter.owners.size();
-    // Cleanup-only roots must survive too. Derive offsets from the actual
-    // packed frame, which may also contain unaligned scalars and stack slots.
+    // A cleanup-only root needs its actual offset in the shared activation.
     llvm::json::Array offsets;
     for (const auto& held : emitter.owners) {
         if (held.kind != Value::ByteRoot)
             continue;
         auto it = index.find(held.identity);
-        if (it == index.end() || !types[it->second]->isIntegerTy(64))
+        if (it == index.end() || !held.identity->getType()->isIntegerTy(64))
             reject(loc, "cannot save a byte heap root in the continuation");
-        auto* layout = emitter.output.getDataLayout().getStructLayout(frame);
-        offsets.push_back(layout->getElementOffset(it->second).getFixedValue());
+        offsets.push_back(emitter.resident->offsets.at(held.identity));
     }
     if (!offsets.empty())
         info["byte_root_offsets"] = std::move(offsets);
@@ -144,9 +154,7 @@ void Emitter::Continuation::start(llvm::Function* fn, llvm::Function* callee,
             actual.push_back(arg);
             continue;
         }
-        unsigned i = index.at(arg);
-        actual.push_back(builder.CreateAlignedLoad(
-            types[i], builder.CreateStructGEP(frame, fn->getArg(2), i), llvm::Align(1)));
+        actual.push_back(emitter.resident->reload(builder, fn->getArg(2), arg));
     }
     builder.CreateRet(builder.CreateCall(callee, actual));
 }
@@ -162,15 +170,17 @@ void Emitter::Continuation::resume(llvm::Function* fn, const std::function<void(
     emitter.current = &continuation;
     emitter.runtimeContext = fn->getArg(1);
     builder.SetInsertPoint(emitter.block("entry"));
-    for (unsigned i = 0; i < types.size(); ++i)
-        values[i] = builder.CreateAlignedLoad(
-            types[i], builder.CreateStructGEP(frame, fn->getArg(2), i), llvm::Align(1));
+    for (auto*& value : values)
+        value = emitter.resident->reload(builder, fn->getArg(2), value);
     for (auto& release : emitter.owners) {
         release.identity = get(release.identity);
         release.acquired = get(release.acquired);
         release.slot = nullptr;
     }
     auto restore = [&](auto&& self, Value& value) -> void {
+        // Only logical fields cross a wait. A private physical operand
+        // belongs to the old invocation, even if its layout is unchanged.
+        value.physical = nullptr;
         value.data = get(value.data);
         value.length = get(value.length);
         if (value.kind == Value::Aggregate && value.data)

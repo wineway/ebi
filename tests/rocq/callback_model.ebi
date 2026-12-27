@@ -1,0 +1,32 @@
+-module(callback_model).
+-export([main/0]).
+-total([main/0, tap/1, again/2, nested/1, forward/1, tick/0, inc/1]).
+-proof([witness/1]).
+
+-spec witness(ebi:nat(N)) -> ebi:eq(N, N).
+witness(_) -> ebi:refl().
+
+-spec tick() -> ebi:nat().
+tick() -> 6.
+
+-spec inc(ebi:nat()) -> ebi:nat().
+inc(N) -> N + 1.
+
+%% Exercise a proof argument supplied both directly and through a binding.
+-spec tap(fun(() -> ebi:nat())) -> ebi:nat().
+tap(F) -> witness(F()), X = F(), witness(X), X.
+
+-spec again(fun((ebi:nat()) -> ebi:nat()), ebi:nat(N)) -> ebi:nat(0).
+again(F, N) -> A = F(N), B = F(N), A - B.
+
+-spec nested(fun((ebi:nat()) -> ebi:nat())) -> ebi:nat().
+nested(F) -> F(F(2)).
+
+-spec forward(fun((ebi:nat()) -> ebi:nat())) -> ebi:nat().
+forward(G) -> nested(G).
+
+-spec main() -> ebi:nat(19).
+main() ->
+    A = fun tick/0,
+    B = fun inc/1,
+    tap(A) + tick() + forward(B) + again(B, 5) + (fun inc/1)(2).

@@ -148,10 +148,10 @@ reserve(N) ->
     options.action = "verify";
     options.sources.push_back(source);
     auto runtime = lower(checkProgram(program, options));
-    options.memoryFile = manifest;
+    options.memoryFiles = {manifest};
     VerificationUnit original(program, options);
-    expect(!original.pure() && original.memory, "wrong verification scope");
-    auto& plan = *original.memory;
+    expect(!original.pure() && original.memory.size() == 1, "wrong verification scope");
+    auto& plan = *original.memory.at(0);
     expect(plan.valueId == 8 && plan.resource == 1 && plan.success == 10 && plan.failure == 16,
            "unexpected source bindings");
     expect(statement(plan) == "forall n : nat, let v2 := (ebi_add n 1) in "
@@ -178,15 +178,15 @@ reserve(N) ->
     group.pop_back();
     group.front().resource++;
     VerificationUnit foreign(program, options);
-    expect(statement(*foreign.memory).ends_with("true 2"),
+    expect(statement(*foreign.memory.at(0)).ends_with("true 2"),
            "replaced an unrelated cleanup with the expected owner");
 
     // Delete the executable cleanup, leaving both the effect summary and
     // the Drop event unchanged. This must generate a no-release execution.
     contract->cleanups.clear();
     VerificationUnit leaked(program, options);
-    rejected("E_MEMORY_LOWERING:", [&] { rocq::checkMemoryLowering(*leaked.memory, runtime); });
-    expect(statement(*leaked.memory).ends_with("false 0"), "inferred a release from a stale event");
+    rejected("E_MEMORY_LOWERING:", [&] { rocq::checkMemoryLowering(*leaked.memory.at(0), runtime); });
+    expect(statement(*leaked.memory.at(0)).ends_with("false 0"), "inferred a release from a stale event");
     expect(statement(plan).ends_with("true 1"), "lost the original frozen plan");
     std::cout << "PASS reserve-v1 source and Runtime IR mutations\n";
     if (kernel) {
@@ -205,12 +205,12 @@ reserve(N) ->
             } catch (const Error& e) {
                 if (!std::string_view(e.what()).contains(plan.allocation.str() +
                                                          ": error: E_MEMORY_PROOF:") ||
-                    !std::string_view(e.what()).contains(statement(*unit.memory)))
+                    !std::string_view(e.what()).contains(statement(*unit.memory.at(0))))
                     throw;
                 if (argc == 3)
                     writeFile(dir / (file.stem().string() + ".log"), e.what());
             }
-            expect(readFile(options.rocqFile).contains(statement(*unit.memory)),
+            expect(readFile(options.rocqFile).contains(statement(*unit.memory.at(0))),
                    "missing diagnostic model of the failed allocation proof");
         };
         rejectProof(foreign, "WrongOwner.v");

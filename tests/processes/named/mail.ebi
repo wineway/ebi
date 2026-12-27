@@ -1,0 +1,25 @@
+-module(mail).
+-export([main/0]).
+
+%% Three owners may hold their own allocations at the same time.
+-spec main() -> u32().
+main() ->
+    {ok,H} = heap:zalloc(2),
+    _First = spawn(fun good/0),
+    _Second = spawn(fun bad/0),
+    true = erlang:yield(),
+    true = erlang:yield(),
+    ok = ebi_mem:free(H),
+    19.
+
+-spec good() -> u32().
+good() ->
+    {ok,H} = heap:zalloc(4),
+    true = erlang:yield(),
+    ok = ebi_mem:free(H),
+    6.
+
+-spec bad() -> u32().
+bad() ->
+    {ok,_H} = heap:zalloc(4),
+    erlang:error(badarg).

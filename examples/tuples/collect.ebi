@@ -1,0 +1,23 @@
+-module(collect).
+-export([larger/2, first_error/0]).
+
+-spec pair(i32(), i32()) -> result:result({i32(), i32(), {boolean()}}).
+pair(X, Y) -> result:all({{ok, X}, {ok, Y}, {ok, {X > Y}}}).
+
+-spec larger(i32(), i32()) -> i32().
+larger(X, Y) ->
+    case pair(X, Y) of
+        {ok, {A, _, {true}}} -> A;
+        {ok, {_, B, {false}}} -> B;
+        {error, _} -> 0
+    end.
+
+-spec rejected() -> result:result({i32(), i32(), {boolean()}}).
+rejected() -> result:all({{ok, 7}, {error, missing}, {error, invalid}}).
+
+-spec first_error() -> atom().
+first_error() ->
+    case rejected() of
+        {error, Reason} -> Reason;
+        {ok, _} -> unexpected
+    end.

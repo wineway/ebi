@@ -17,7 +17,15 @@ clang++-21 -std=c++20 examples/demo_main.cpp out/demo.o -o build/demo
 build/demo
 ```
 
-The last command should print `42`. By default, `build` writes `out/demo.o` and `out/demo.abi.json`. The [host program](examples/demo_main.cpp) allocates a result slot according to the ABI and checks the return status. Link each native program with a compatible host to run it.
+The last command should print `42`. By default, `build` writes `out/demo.o` and `out/demo.abi.json`. The [host program](examples/demo_main.cpp) allocates a result slot according to the ABI and checks the return status.
+
+For a [standalone executable](docs/standalone.md), use the runtime archive that was built with this compiler. The same program prints `42` when launched directly.
+
+```sh
+build/native/ebi build examples/demo.ebi --standalone \
+    --link-runtime build/native/src/runtime/libebi_runtime.a -o out/demo
+out/demo/demo.run
+```
 
 The compiler provides three commands, `check`, `verify`, and `build`. You can build ordinary modules with no proof obligations directly.
 
@@ -34,8 +42,12 @@ build/native/ebi check tests/drop_cases/packet.ebi --emit-interface -o build/int
 
 - `--dump-core` shows source signatures, type bindings, permissions, callback requirements, [inferred effects](docs/contracts.md#inferred-effects), specializations, and proof obligations. In the example, `saved/0` constructs a function value with `now=∅`. Invoking that value has the effect `result.call={receive}`.
 - `--dump-runtime` shows the operations and control flow that remain after erasure, including the values live at each suspension point. [Proofs and erasure](docs/proofs.md) explains when the compiler preserves argument evaluation.
-- `--emit-interface` packages the library's **complete source code** and a normalized summary in an `.ebii` file. The base format is v2. Batches that include uninitialized allocations, checked buffer inputs, typed heap objects, or update summaries use v3. Rebuild invalidated libraries and their clients together from source. `check --emit-interface` publishes checked source alone. `build --emit-interface` also publishes native objects. Clients load and revalidate the package with `-I build/interfaces`. See [separate compilation and resource transfer](docs/interfaces.md).
+- `--emit-interface` packages the library's **complete source code** and a normalized summary in an `.ebii` file. The base format is v2. Batches that include uninitialized allocations, checked buffer inputs, typed heap objects, or update summaries use v3. A package with a memory contract uses [v4](docs/interfaces.md#memory-replay) and requires consumers to repeat the Iris check. Rebuild invalidated libraries and their clients together from source. `check --emit-interface` publishes checked source alone. `build --emit-interface` also publishes native objects. Clients load and revalidate the package with `-I build/interfaces`. See [separate compilation and resource transfer](docs/interfaces.md).
 - `build -o build/release --emit-rocq build/release/Model.v` publishes the model and build artifacts together. A failure leaves the last successful release intact. To inspect the original proposition when a proof fails, use `verify --emit-rocq Model.v` or put the diagnostic file outside the build output directory.
+
+## Native variants and external inputs
+
+Use [the variant examples](docs/variants.md) to compare `case`, `maybe` and a specialized generic bind. The LLVM reports show which calls were specialized, which tags survived optimization and how private arguments cross a call. An [explicit integer adapter](docs/interfaces.md#host-integer) also lets a host supply an untrusted value to a guarded index operation.
 
 ## Typed heap objects and updates
 
@@ -70,13 +82,14 @@ python3 -B tools/rocq/toolchain.py install build/rocq
 cmake --preset iris
 cmake --build --preset iris --parallel 4
 build/ri-iris/ebi verify examples/arithmetic.ebi --model --emit-rocq build/Arithmetic.v
+build/ri-iris/ebi verify examples/vectors.ebi --model
 build/ri-iris/ebi verify tests/rocq/local_size.ebi --prover rocq \
     --verify-memory tests/rocq/local_size.memory --dump-core
 build/ri-iris/ebi verify examples/heap/heap_demo.ebi --prover rocq \
     --verify-memory examples/heap/swap.memory --dump-core
 ```
 
-`--prover rocq` is the default. `--model` evaluates the verified entry point in the arithmetic example and should print `42`. For other builds, set the toolchain location with `-DEBI_ROCQ_ROOT=/path/to/toolchain` or specify the tools with `EBI_ROCQ` and `EBI_ROCQCHK`. Verification fails if tools are missing, a check fails, or the program falls outside the supported subset. See the [verification guide](docs/rocq.md).
+`--prover rocq` is the default. `--model` evaluates the verified entry point in the arithmetic example and should print `42`. The vector example returns `[{1,3},{2,2},{3,1}]`. See [all six total examples](docs/rocq.md#model-examples). For other builds, set the toolchain location with `-DEBI_ROCQ_ROOT=/path/to/toolchain` or specify the tools with `EBI_ROCQ` and `EBI_ROCQCHK`. Verification fails if tools are missing, a check fails, or the program falls outside the supported subset. See the [verification guide](docs/rocq.md).
 
 ## Run the tests
 
@@ -120,9 +133,9 @@ ctest --preset native -R '^(native_library|llvm_resources|native_.*)$'
 
 The host should print `EBI`. Change the last argument from 3 to 2 to leave too little quota for a three-byte packet. The entry point then reports a match failure. The zero direct transfer cost in `build/relay/relay.allocation.json` applies only to the checked `deliver/1`. Creating and freezing the packet still incur allocation and copying costs.
 
-## Synchronous execution and resumption on another thread
+## Synchronous execution and resumption on the owning fiber
 
-Use the `native` preset above to run the [example that waits for a message](docs/native-stack.md). The same object file chooses between the process data stack and the worker thread's native stack based on the host's scheduling guarantees and the available space. Values live across `receive` or `erlang:yield/0` stay with the process. By default, scheduling capabilities are unknown, so execution uses the process data stack.
+Use the `native` preset above to run the [example that waits for a message](docs/native-stack.md). A function that may suspend keeps its own region objects and retained caller result slots on the process data stack. Values needed across `receive` or `erlang:yield/0` occupy stable frame slots. The runtime can resume from those slots without copying a native stack or packing a payload. A proven synchronous callee can use the worker's native stack for nonescaping local objects before or after a wait when scheduling, work and space permit. Another thread can deliver a message. Only the original system fiber can resume or retire the process. [Process groups](docs/standalone.md#process-groups) use a local queue with no work stealing.
 
 ```sh
 build/native/ebi build examples/stack/worker.ebi --backend llvm --emit-llvm --opt-report --allocation-report -O3 -o build/worker
@@ -130,7 +143,7 @@ clang++-21 -std=c++20 -Isrc/runtime examples/stack/main.cpp build/worker/worker.
 build/run-worker
 ```
 
-Both modes should report `result=6` and `remaining=0`. The output also counts uses of each stack in each mode. The [measurement guide](benchmarks/native/stack/README.md) describes paired comparisons under the same scheduling policy.
+Both modes should report `result=6` and `remaining=0`. With sufficient headroom the nonpreemptive run reports `process=1 native=2`. The preemptive run reports `process=3 native=0`. The [measurement guide](benchmarks/native/stack/README.md) covers ordinary calls, stack placement, yields and complete wait cycles.
 
 ## Further reading
 

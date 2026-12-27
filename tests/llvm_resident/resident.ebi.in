@@ -1,0 +1,26 @@
+-module(resident).
+-export([prime/0, run/2, deep/1]).
+
+-spec prime() -> byte().
+prime() -> erlang:yield(), 7.
+
+-spec leaf(byte(), byte()) -> 0..510.
+leaf(X, Y) ->
+    erlang:yield(),
+    receive
+        go -> X + Y;
+        stop -> 0
+    end.
+
+-spec middle(byte(), byte()) -> 0..765.
+middle(X, Y) ->
+    A = leaf(X, Y),
+    A + X.
+
+-spec run(byte(), byte()) -> 0..1530.
+run(X, Y) ->
+    A = middle(X, Y),
+    B = middle(Y, X),
+    A + B.
+
+%% The test appends an acyclic chain starting at deep/1.

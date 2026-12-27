@@ -1,0 +1,11 @@
+-module(cell_after).
+-export_ebi([guarded/2]).
+-export([run/2]).
+
+-spec guarded(u32(), u32()) -> u32().
+guarded(X,N) ->
+    {ok,C} = ebi_heap:alloc(X),
+    try ebi_heap:load(C) div N after ebi_heap:free(C) end.
+
+-spec run(u32(), u32()) -> u32().
+run(X,N) -> guarded(X,N).

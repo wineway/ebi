@@ -27,6 +27,8 @@ bool mayParkHere(const RuntimeFunction& fn) {
 }
 
 bool needsMailbox(const RuntimeProgram& program) {
+    if (program.sendsMessages || needsProcesses(program))
+        return true;
     return std::ranges::any_of(program.modules, [](const auto& module) {
         return std::ranges::any_of(module.functions, mayParkHere);
     });
@@ -58,10 +60,12 @@ bool runtimeSymbol(llvm::StringRef name) {
         "ebi_rt_v1_arena_alloc",   "ebi_rt_v1_arena_close",    "ebi_rt_v1_stack_push",
         "ebi_rt_v1_stack_pop",     "ebi_rt_v1_sync_enter",     "ebi_rt_v1_sync_leave",
         "ebi_rt_v1_stack_read",    "ebi_rt_v1_stack_write",    "ebi_rt_v1_stack_copy",
-        "ebi_rt_v1_process_enter", "ebi_rt_v1_process_leave",  "ebi_rt_v1_receive",
-        "ebi_rt_v1_invoke",        "ebi_rt_v1_yield",          "ebi_rt_v1_cell_alloc",
+        "ebi_rt_v1_process_enter", "ebi_rt_v1_process_leave",  "ebi_rt_v1_receive_frame",
+        "ebi_rt_v1_invoke_frame",  "ebi_rt_v1_yield_frame",    "ebi_rt_v1_cell_alloc",
+        "ebi_rt_v1_frame_cursor",  "ebi_rt_v1_frame_grow",     "ebi_rt_v1_frame_shrink",
         "ebi_rt_v1_cell_load",     "ebi_rt_v1_cell_store",     "ebi_rt_v1_cell_take",
-        "ebi_rt_v1_cell_free"};
+        "ebi_rt_v1_cell_free",     "ebi_rt_v1_send_atom",   "ebi_rt_v1_self_pid",
+        "ebi_rt_v1_spawn",         "ebi_rt_v1_send_pid"};
     return std::ranges::any_of(symbols, [&](const auto* symbol) { return name == symbol; });
 }
 
@@ -104,7 +108,7 @@ V* Emitter::processError(V* status) {
 void Emitter::acquire(const Value& value, V* acquired, V* slot) {
     if (value.kind == Value::Buffer || value.kind == Value::Cell || value.kind == Value::Bytes ||
         value.kind == Value::Arena || value.kind == Value::ByteRoot)
-        owners.push_back({value.kind, value.data, acquired, slot});
+        owners.push_back({value.kind, value.data, acquired, slot, afterScopes.size()});
 }
 
 void Emitter::transfer(const Value& value, const Loc& loc) {
@@ -148,7 +152,7 @@ void Emitter::stop(V* status) {
     if (!afterScopes.empty())
         return completeScope(nullptr, status, current->source.loc);
     unwind();
-    b.CreateRet(status);
+    returnStatus(status);
 }
 void Emitter::failBlock(Block* failure, V* status) {
     llvm::IRBuilderBase::InsertPointGuard saved(b);
@@ -178,7 +182,7 @@ void Emitter::discard(const RuntimeNode& term, const Value& result) {
 }
 
 Value Emitter::bytes(const RuntimeNode& node) {
-    if (!contextual)
+    if (!contextual && (!tupleScope || node->gc))
         reject(node->loc, "binary data requires the resource ABI");
     std::string data;
     for (auto& field : node->args) {
@@ -192,8 +196,11 @@ Value Emitter::bytes(const RuntimeNode& node) {
     }
     auto* ptr = b.CreateGlobalString(data, "binary");
     auto* count = b.getInt64(data.size());
-    if (!node->gc)
-        return {Value::Bytes, ptr, false, count, node->type};
+    if (!node->gc) {
+        Value literal{Value::Bytes, ptr, false, count, node->type};
+        literal.literalBytes = true;
+        return literal;
+    }
     // The constant supplies the initializer only. No address of the literal
     // or the movable payload becomes part of the value or its continuation.
     auto* slot = temporary(b.getInt64Ty());
@@ -237,7 +244,7 @@ V* Emitter::resourceStatus(V* raw, bool alloc, bool bounds, bool regional) {
     mapStatus(EBI_RT_NOT_OWNER, NotOwner);
     mapStatus(EBI_RT_CLOSED, Closed);
     mapStatus(EBI_RT_TRAP, ResourceTrap);
-    propagate(status, alloc || bounds);
+    propagate(status, alloc || bounds, /*runtimeOnly=*/true);
     return status;
 }
 
@@ -281,7 +288,6 @@ Value Emitter::memory(const RuntimeNode& node, const Values& args) {
     if (alloc || snapshot) {
         repr = storage(payload, loc);
         slot = temporary(repr);
-        b.CreateStore(llvm::Constant::getNullValue(repr), slot);
         operands.push_back(slot);
     }
     operands.push_back(runtimeContext);
@@ -344,12 +350,12 @@ Value Emitter::memory(const RuntimeNode& node, const Values& args) {
         return atomValue("ok");
     if (!slot)
         return {Value::Command, status};
-    auto value = unpack(payload, b.CreateLoad(repr, slot), nullptr, loc);
+    auto [value, success] = readPayload(payload, repr, slot, alloc || bounds ? status : nullptr, loc);
     if (opening)
         value.kind = Value::Arena;
     // An arena owns its children collectively. No per-child destructor.
     if (!regional)
-        acquire(value, b.CreateIsNull(status), slot);
+        acquire(value, success, slot);
     return name == "freeze" ? value : Value::ok(status, value);
 }
 } // namespace ebi::aot

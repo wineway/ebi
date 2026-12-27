@@ -1,0 +1,5 @@
+-module(sequence).
+-export_ebi([sequence/1]).
+
+-spec sequence(ebi:tuple_map(M,Ts)) -> M(Ts) when M :: applicative().
+sequence(Xs) -> ebi:tuple_sequence(Xs).

@@ -24,14 +24,7 @@ pair() -> witness(pop()), pop().
 """
 
 
-def test(work):
-    ebi = Path(sys.argv[1]).resolve()
-    native = len(sys.argv) > 2
-    (work / "retained.ebi").write_text(SOURCE)
-    if native:
-        command = [ebi, "build", "retained.ebi", "-o", "release", "--emit-rocq", "release/Model.v"]
-    else:
-        command = [ebi, "verify", "retained.ebi", "--emit-rocq", "Model.v"]
+def inspect(work, command):
     p = subprocess.run([*command, "--dump-core", "--dump-runtime"], cwd=work,
                        text=True, capture_output=True, timeout=600)
     if p.returncode or "Sanitizer" in p.stderr or "runtime error:" in p.stderr:
@@ -43,29 +36,44 @@ def test(work):
     assert pair.count(" call pop -> retained:pop/0") == 2, pair
     assert "body[0] call pop " in pair and "body[1] call pop " in pair
     print("PASS effectful proof argument retained once before the second call")
-    if not native:
+
+
+def test(work):
+    ebi = Path(sys.argv[1]).resolve()
+    (work / "retained.ebi").write_text(SOURCE)
+    if len(sys.argv) == 2:
+        inspect(work, [ebi, "verify", "retained.ebi", "--emit-rocq", "Model.v"])
         return
+    command = [ebi, "build", "retained.ebi", "-o", "release", "--emit-rocq", "release/Model.v"]
     host = Host([ebi, *sys.argv[2:5], work, *sys.argv[5:]])
     host.compile(Path(__file__).resolve().parent / "rocq/retained.cpp", work / "host.o")
-    host.link(work / "probe", work / "host.o", work / "release/retained.o")
-    actual = host.run(work / "probe").splitlines()
-    assert actual == ["1", "0", "99"] * 2, actual
-    print("PASS LLVM receive counts and order under both scheduler modes")
+    reference = None
+    for level in range(4):
+        extra = ["--prover", "rocq", "--backend", "llvm", "--no-normalization-cache"] if level & 1 else []
+        inspect(work, [*command, f"-O{level}", *extra])
+        model = (work / "release/Model.v").read_bytes()
+        if reference is None:
+            reference = model
+        assert model and model == reference, f"proof changed at O{level}"
+        host.link(work / "probe", work / "host.o", work / "release/retained.o")
+        actual = host.run(work / "probe").splitlines()
+        assert actual == ["1", "0", "99"] * 2, (level, actual)
+        print(f"PASS O{level} LLVM receive counts and order under both scheduler modes")
 
     def snapshot():
         return {p.relative_to(work): p.read_bytes()
                 for p in (work / "release").rglob("*") if p.is_file()}
 
-    # self/0 remains outside the native target. Lowering must not replace
-    # the previous model, native object or ABI on this error path.
+    # The atom mailbox cannot carry a tuple. Preserve the previous
+    # release when the sender fails after verification.
     previous = snapshot()
     assert set(previous) == {Path("release") / n for n in ("Model.v", "retained.o", "retained.abi.json")}
     sender = SOURCE.replace("[pair/0]", "[main/0]") + """-spec main() -> byte().
-main() -> self() ! zero, self() ! one, pair().
+main() -> Pid = self(), Pid ! zero, Pid ! {one, 1}, pair().
 """
     (work / "retained.ebi").write_text(sender)
     p = subprocess.run(command, cwd=work, capture_output=True, text=True, timeout=600)
-    assert p.returncode == 1 and "E_LLVM_UNSUPPORTED" in p.stderr and "self/0" in p.stderr, p.stderr
+    assert p.returncode == 1 and "E_LLVM_UNSUPPORTED" in p.stderr and "literal atom" in p.stderr, p.stderr
     assert snapshot() == previous, "partial publication after LLVM rejection"
     print("PASS model, object and ABI rollback after LLVM rejection")
 

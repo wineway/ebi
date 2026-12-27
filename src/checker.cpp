@@ -94,7 +94,10 @@ void freeTypes(const Ty& t,std::set<std::string>& vars) {
 }
 bool shapeFits(const Ty& actual,const Ty& formal) {
     if (pureVariable(formal)) return true;
-    if (formal->kind==K::Product && actual->kind==K::Product) {
+    // A variant payload may itself be a generic callback. Infer from its
+    // domain and range before applying the full function subtyping check.
+    if (formal->kind==actual->kind &&
+        (formal->kind==K::Product || (formal->kind==K::Fun && contains(formal,K::Var)))) {
         if (formal->args.size()!=actual->args.size()) return false;
         for (size_t i=0;i<formal->args.size();++i)
             if (!shapeFits(actual->args[i],formal->args[i])) return false;
@@ -243,6 +246,12 @@ Ty Checker::valueOf(const Node& x,const Env& env,bool original) {
         if (actual.size()==inputs.size())
             return ty(K::App,x->target->key.first,std::move(actual),x->target->module,x->loc);
     }
+    // A total definition must justify the result of this particular Apply.
+    // The callback pass checks the target before Rocq resolves the local ID.
+    // Never use the ID as an inference rewrite or a standalone assumption.
+    if (original && x->op==Op::Apply && current && current->pure() && x->valueId && !x->origin &&
+        x->type && equal(x->type,natural()))
+        return ty(K::Meta,"value#"+std::to_string(x->valueId),{},{},x->loc);
     // A call-site substitution is also the source of an explicit proof.
     // Preserve the operation even when its inference view can drop +0.
     if (x->op==Op::BinaryOp && (x->text=="+" || x->text=="-" || x->text=="*") &&
@@ -517,7 +526,7 @@ void Checker::require(const Node& e,const Ty& actual,const Ty& expected,Env& env
     if (indexed && requireAggregateArms(e,originalB,env)) return;
     if (indexed && container && a->kind!=K::Union &&
         requireContainer(e,originalA->kind==a->kind?originalA:a,
-                         originalB->kind==b->kind?originalB:b,env)) return;
+                         originalB->kind==b->kind?originalB:b,env,check)) return;
     if (b->kind==K::Product && a->kind==K::Product && a->args.size()==b->args.size() &&
         (e->op==Op::Tuple || indexed)) {
         auto& fields=originalA->kind==K::Product ? originalA->args : a->args;

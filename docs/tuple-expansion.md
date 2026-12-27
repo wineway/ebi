@@ -4,6 +4,26 @@ At the type level, `ebi:tuple_map(M, Ts)` preserves the number and order of fiel
 `{integer(), binary()}`, the input type is `{M(integer()), M(binary())}`.
 `ebi:tuple_sequence/1` combines the fields in order to produce `M(Ts)`. Each call takes a single tuple.
 
+## Proving collection for arbitrary lengths
+
+The [Result implementation](../examples/tuples/result.ebi) adds `-lawful(tuple_all, [all/1]).` to the checked export. The [client](../examples/tuples/collect.ebi) collects two integers and a nested Boolean tuple. Another call supplies two different failures. The [host](../examples/tuples/main.cpp) checks 25 comparisons and verifies that the first failure wins. It gets the batch-specific atom ID from the ABI report.
+
+Use the [Rocq build environment](rocq.md#building-from-a-clean-directory) and run these commands from the repository root.
+
+```sh
+out=build/tuple-laws
+"$EBI" build examples/tuples/collect.ebi -o "$out" -O2 \
+    --emit-llvm --emit-interface --emit-rocq "$out/Tuples.v" --dump-core --dump-runtime
+c++ -std=c++20 examples/tuples/main.cpp "$out"/*.o -o "$out/demo"
+missing=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["atoms"]["missing"])' \
+    "$out/collect.abi.json")
+"$out/demo" "$missing"
+```
+
+The compiler checks ten declarations for the template. The [four laws](../spec/09-proof-erasure.md#tuple-laws) cover the mapped length, round trip of all successes, the converse characterization of success and the exact first error. The induction ranges over finite lists of types and keeps the outer tuple intact, including at length zero. Each concrete expansion is also checked for the order of its branches, fields and bindings before and after erasure. Imports repeat verification from source.
+
+Without the explicit request, ordinary collection needs no proof tools. The [native suite](../tests/llvm_tuple_expansion.py) compares both modes, including all 31 combinations of success and failure at lengths zero through four. It checks the behavior of a custom Applicative separately. The first-error law for `tuple_all` cannot override that implementation's choice in `tuple_sequence`.
+
 ## Borrowing fields or taking ownership
 
 Save these definitions as `sequence.ebi`. Both versions can be used together. For ordinary data, use

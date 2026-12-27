@@ -74,3 +74,7 @@ If every branch of a `case` returns `option:pure(...)`, a subsequent call to `ge
 In a value expression, `M:next(X)` can also use an ordinary module variable. The compiler verifies that every possible module publicly exports `next/1` and leaves the module choice to the runtime. If the compiler cannot determine the set of modules, or if any target has only `-export_ebi`, the checker reports `E_CHECKED_ENTRY`.
 
 The named type `option(A)` resolves to a type declaration. The expression `ebi:app(option, A)` first looks for a function of the same name and arity. If it finds none, it looks for a visible unary type constructor. Type-level functions still require verification. The checker validates value indices and type results separately against the signature.
+
+## Native specialization of a bind
+
+The [variant guide](variants.md) shows how to compare a generic `M:bind/2` call with `case` and `maybe`. The compiler follows the selected behavior instance, preserves argument evaluation and keeps any custom failure behavior.
