@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/ebi-logo-dark.svg">
+    <img src="docs/brand/ebi-logo.svg" alt="Ebi logo" width="240">
+  </picture>
+</p>
+
 # Ebi
 
 Ebi is an experimental statically typed language with Erlang syntax. Its C++26 compiler uses LLVM to compile ahead of time to native object files for Linux x86-64. [Rocq](docs/rocq.md) checks dependent types and proofs. Ebi also uses Iris to verify supported memory contracts.
