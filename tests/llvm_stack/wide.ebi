@@ -1,0 +1,12 @@
+-module(wide).
+-export([wide/2]).
+-type interval() :: {byte(), byte()}.
+
+-spec span(local(interval())) -> integer().
+span({Lo, Hi}) -> Hi - Lo.
+
+-spec wide(byte(), byte()) -> boolean().
+wide(Lo, Hi) when is_integer(Lo), Lo >= 0, Lo =< 255,
+                  is_integer(Hi), Hi >= 0, Hi =< 255 ->
+    Pair = stack:hint({Lo, Hi}),
+    span(Pair) > 64.

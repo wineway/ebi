@@ -1,0 +1,15 @@
+-module(inline_rec).
+-export([main/0,change/2]).
+-record(state, {left :: u8(), right :: u8()}).
+-layout(state, native).
+
+
+-spec change(u8(),u8()) -> u16().
+change(A, B) ->
+    S0 = #state{left=A,right=B},
+    S1 = S0#state{left=B},
+    S2 = S1#state{left=A},
+    S2#state.left + S2#state.right.
+
+-spec main() -> u16().
+main() -> change(40,2).

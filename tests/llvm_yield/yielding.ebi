@@ -1,0 +1,101 @@
+-module(yielding).
+-export([pause/0, bound/0, returned/0, around/2, twice/2, slot/2,
+         via/2, drain/0, stages/2, replace/2]).
+-type point() :: {byte(), byte()}.
+
+-spec pause() -> byte().
+pause() ->
+    erlang:yield(),
+    7.
+
+-spec bound() -> boolean().
+bound() -> Result = erlang:yield(), Result.
+
+-spec returned() -> boolean().
+returned() -> erlang:yield().
+
+-spec sync(byte(), byte()) -> 0..510.
+sync(X, Y) ->
+    Temp = stack:hint({X, Y}),
+    {A, B} = Temp,
+    A + B.
+
+-spec around(byte(), byte()) -> 0..1020.
+around(X, Y) ->
+    P = stack:hint({X, Y}),
+    First = sync(X, Y),
+    true = erlang:yield(),
+    {A, B} = P,
+    First + sync(B, A).
+
+-spec twice(byte(), byte()) -> 0..65535.
+twice(X, Y) ->
+    P = stack:hint({X, Y}),
+    erlang:yield(),
+    {A, B} = P,
+    Q = stack:hint({B, A}),
+    true = erlang:yield(),
+    {C, D} = Q,
+    {E, F} = P,
+    C * 128 + D + E + F.
+
+-spec make(byte(), byte()) -> local(point()).
+make(X, Y) ->
+    try
+        P = stack:hint({Y, X}),
+        P
+    after
+        true = erlang:yield()
+    end.
+
+-spec slot(byte(), byte()) -> 0..65535.
+slot(X, Y) ->
+    Base = stack:hint({X, Y}),
+    Point = make(X, Y),
+    {A, _} = Base,
+    {B, _} = Point,
+    A * 256 + B.
+
+-spec child(byte(), byte()) -> 0..510.
+child(X, Y) ->
+    Q = stack:hint({X, Y}),
+    erlang:yield(),
+    receive
+        ready -> {A, B} = Q, A + B
+    end.
+
+-spec via(byte(), byte()) -> 0..65535.
+via(X, Y) ->
+    P = stack:hint({Y, X}),
+    V = child(X, Y),
+    erlang:yield(),
+    {A, _} = P,
+    V * 64 + A.
+
+-spec drain() -> byte().
+drain() ->
+    receive
+        old -> 71;
+        late -> 72
+    end.
+
+-spec stages(byte(), byte()) -> byte().
+stages(X, D) ->
+    {ok, H} = ebi_mem:alloc(3),
+    P = stack:hint({X, D}),
+    try
+        erlang:yield(),
+        {A, B} = P,
+        A div B
+    after
+        true = erlang:yield(),
+        ebi_mem:free(H)
+    end.
+
+-spec replace(byte(), byte()) -> byte().
+replace(X, D) ->
+    try X div D
+    after
+        erlang:yield(),
+        1 = X
+    end.

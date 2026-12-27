@@ -1,0 +1,15 @@
+-module(renewset).
+-export([main/0]).
+
+-spec set(unique(buffer()), binary()) -> buffer().
+set(_Previous, Data) ->
+    {ok, B} = ebi_mem:alloc(1),
+    ok = ebi_mem:write(B, 0, Data),
+    B.
+
+-spec main() -> binary().
+main() ->
+    {ok, B0} = ebi_mem:alloc(1),
+    B1 = set(B0, <<41>>),
+    B2 = set(B1, <<42>>),
+    ebi_mem:freeze(B2).

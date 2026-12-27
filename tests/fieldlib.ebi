@@ -1,0 +1,43 @@
+-module(fieldlib).
+-export([main/0,same/2,reverse/2,tied/2,only/1]).
+-export([chain/4,choose/3,conflict/2,rev/3]).
+-total([entry/2, lifted/1, fields/1, vialist/1, sized/1, tag/1, pair/1, exact/1]).
+-total([chain/4, choose/3, conflict/2, rev/3]).
+
+-spec fields(ebi:nat(N)) -> {ebi:nat(N),ebi:fin(ebi:add(N,1))}.
+fields(N) -> {N,N}.
+-spec tag(ebi:nat(N)) -> {ok,ebi:fin(ebi:add(N,1))}.
+tag(N) -> T={ok,N}, T.
+-spec vialist(ebi:nat(N)) -> [ebi:fin(ebi:add(N,1))].
+vialist(N) -> [N].
+-spec sized(ebi:nat(N)) -> ebi:vec(1,ebi:fin(ebi:add(N,1))).
+sized(N) -> [N].
+-spec pair(ebi:nat(N)) -> ebi:sigma(ebi:nat(K),ebi:fin(ebi:add(K,1))).
+pair(N) -> {N,N}.
+-spec exact(ebi:nat(N)) -> ebi:val(N,ebi:fin(ebi:add(N,1))).
+exact(N) -> N.
+-spec entry(ebi:nat(N),{ebi:fin(N)}) -> integer().
+entry(_,_) -> 42.
+-spec lifted(ebi:nat(N)) -> integer().
+lifted(N) -> T={N}, entry(N+1,T).
+-spec same(ebi:nat(N),ebi:val(I,ebi:nat(N))) -> integer().
+same(_,I) -> I.
+-spec reverse(ebi:val(I,ebi:nat(N)),ebi:nat(N)) -> integer().
+reverse(I,_) -> I.
+-spec tied(ebi:val(I,ebi:nat(N)),ebi:nat(I)) -> integer().
+tied(I,_) -> I.
+-spec only(ebi:val(I,ebi:nat(0))) -> integer().
+only(I) -> I.
+
+% J becomes known after processing the second alias. The first needs another pass.
+-spec chain(ebi:val(I,ebi:index(J)),ebi:val(J,ebi:index(N)),ebi:nat(N),ebi:le(1,I)) -> integer().
+chain(_,_,_,_) -> 42.
+-spec choose(ebi:nat(N),ebi:fin(I),ebi:val(I,ebi:index(N))) -> integer().
+choose(_,_,_) -> 42.
+-spec conflict(ebi:val(I,ebi:index(0)),ebi:val(I,ebi:index(1))) -> integer().
+conflict(_,_) -> 42.
+-spec rev(ebi:nat(I),ebi:val(I,ebi:index(N)),ebi:le(2,N)) -> integer().
+rev(_,_,_) -> 42.
+
+-spec main() -> term().
+main() -> {fields(2),tag(2),vialist(2),sized(2),pair(2),exact(2),lifted(2)}.

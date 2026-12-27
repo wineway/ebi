@@ -1,0 +1,11 @@
+-module(updates).
+-export([main/0,add2/1]).
+
+-spec add2(u8()) -> u16().
+add2(X0) ->
+    X1 = X0 + 1,
+    X2 = X1 + 1,
+    X2.
+
+-spec main() -> u16().
+main() -> add2(40).

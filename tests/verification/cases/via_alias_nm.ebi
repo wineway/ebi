@@ -1,0 +1,5 @@
+-module(checked).
+-type either(N,M) :: ebi:fin(N) | ebi:fin(M).
+-proof([member/3]).
+-spec member(ebi:nat(N), ebi:nat(M), ebi:val(I, either(N,M))) -> ebi:lt(I, N).
+member(_,_,_) -> ebi:auto().

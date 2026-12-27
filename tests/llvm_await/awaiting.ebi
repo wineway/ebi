@@ -1,0 +1,103 @@
+-module(awaiting).
+-export([outer/2, pair/2, leaf/2, scalar/2, twice/2, guarded/2, route/2, chain/2, closing/2]).
+-type point() :: {byte(), byte()}.
+
+-spec waiter(byte(), byte()) -> local(point()).
+waiter(X, Y) ->
+    receive
+        ready -> stack:hint({X, Y});
+        swap -> stack:hint({Y, X})
+    end.
+
+%% Temp must be released before waiter parks in the forwarded result slot.
+-spec helper(byte(), byte()) -> local(point()).
+helper(X, Y) ->
+    Temp = stack:hint({Y, X}),
+    {A, B} = Temp,
+    waiter(A, B).
+
+-spec outer(byte(), byte()) -> 0..4294967295.
+outer(X, Y) ->
+    P = stack:hint({X, Y}),
+    Middle = helper(X, Y),
+    {A, B} = P,
+    {C, D} = Middle,
+    A * 16777216 + B * 65536 + C * 256 + D.
+
+-spec pair(byte(), byte()) -> 0..65535.
+pair(X, Y) ->
+    {A, B} = waiter(X, Y),
+    A * 256 + B.
+
+-spec leaf(byte(), byte()) -> byte().
+leaf(X, Y) ->
+    receive
+        take -> X;
+        divide -> X div Y;
+        step -> receive finish -> X div Y end
+    end.
+
+-spec middle(byte(), byte()) -> 0..510.
+middle(X, Y) ->
+    N = leaf(X, Y),
+    N + Y.
+
+-spec scalar(byte(), byte()) -> 0..65535.
+scalar(X, Y) ->
+    M = middle(X, Y),
+    M * 128 + X.
+
+-spec twice(byte(), byte()) -> 0..65535.
+twice(X, Y) ->
+    A = leaf(X, Y),
+    B = leaf(Y, A),
+    A * 256 + B.
+
+%% The catch reuses the failed body's two bytes under an exact quota.
+-spec guarded(byte(), byte()) -> 0..65535.
+guarded(X, Y) ->
+    P = stack:hint({X, Y}),
+    try
+        Temp = stack:hint({Y, X}),
+        M = middle(X, Y),
+        {C, D} = Temp,
+        M + C + D
+    catch
+        error:badarith ->
+            {A, B} = P,
+            Copy = stack:hint({B, A}),
+            {E, F} = Copy,
+            F * 256 + E
+    end.
+
+-spec hidden(byte(), byte()) -> byte().
+hidden(X, Y) ->
+    receive take -> Y end.
+
+-spec route(byte(), byte()) -> byte().
+route(X, Y) ->
+    case X of
+        0 -> hidden(X, Y);
+        _ -> leaf(X, Y)
+    end.
+
+%% The first call discards its scalar. Both slots are new on resumption.
+-spec chain(byte(), byte()) -> 0..4294967295.
+chain(X, Y) ->
+    leaf(X, Y),
+    P = stack:hint({Y, X}),
+    {A, B} = waiter(X, Y),
+    {C, D} = P,
+    C * 16777216 + D * 65536 + A * 256 + B.
+
+%% A successful cleanup preserves the pending result or error.
+-spec closing(byte(), byte()) -> 0..65535.
+closing(X, Y) ->
+    P = stack:hint({X, Y}),
+    try
+        {A, B} = P,
+        1 = B,
+        A * 256 + B
+    after
+        leaf(X, Y)
+    end.

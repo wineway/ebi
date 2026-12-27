@@ -1,0 +1,8 @@
+-module(checked).
+-export([main/0]).
+-total([main/0]).
+-proof([member/3]).
+-spec member(ebi:nat(N), ebi:nat(M), ebi:val(I, ebi:fin(M) | ebi:fin(N))) -> ebi:eq(I, I).
+member(_,_,_) -> ebi:refl().
+-spec main() -> ebi:nat().
+main() -> member(1, 0, 0), 42.

@@ -1,0 +1,45 @@
+-module(bufslots).
+-export([snapshot/0, part/2, echo/1, duplicate/1, failed_write/0, empty/0, consume/0]).
+
+-spec make_buffer() -> local(buffer()).
+make_buffer() ->
+    B = stack:hint(ebi_mem:buffer(256)),
+    B.
+
+-spec snapshot() -> {ok,binary()} | {error,bounds}.
+snapshot() -> B = make_buffer(), ebi_mem:read(B, 0, 256).
+
+-spec consume() -> 0..1.
+consume() -> _ = make_buffer(), 1.
+
+-spec part(u16(), u16()) -> {ok,binary()} | {error,bounds}.
+part(Start, Count) -> B = make_buffer(), ebi_mem:read(B, Start, Count).
+
+-spec writable() -> local(borrow_mut(buffer())).
+writable() -> stack:hint(ebi_mem:buffer(4)).
+
+-spec echo(binary()) -> {ok,binary()} | {error,bounds}.
+echo(Data) ->
+    B = writable(),
+    ok = ebi_mem:write(B, 0, Data),
+    ebi_mem:read(B, 0, 4).
+
+-spec duplicate(binary()) -> {ok,binary()} | {error,bounds}.
+duplicate(Data) ->
+    A = writable(),
+    B = writable(),
+    ok = ebi_mem:write(A, 0, Data),
+    ok = ebi_mem:copy(A, 1, B, 2, 2),
+    ebi_mem:read(B, 0, 4).
+
+-spec failed_write() -> {ok,binary()} | {error,bounds}.
+failed_write() ->
+    B = writable(),
+    ok = ebi_mem:write(B, 2, <<9,8>>),
+    {error,bounds} = ebi_mem:write(B, 3, <<5,4>>),
+    ebi_mem:read(B, 0, 4).
+
+-spec empty() -> {ok,binary()} | {error,bounds}.
+empty() ->
+    B = stack:hint(ebi_mem:buffer(0)),
+    ebi_mem:read(B, 0, 0).

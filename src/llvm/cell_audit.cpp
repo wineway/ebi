@@ -1,0 +1,229 @@
+#include "../runtime/ebi_runtime.h"
+#include "ebi/heap.hpp"
+#include "ebi/layout.hpp"
+#include "lower.hpp"
+#include "update_model.hpp"
+
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
+
+namespace ebi::aot {
+namespace {
+struct Format {
+    std::string operation, identity, widths;
+    uint64_t size{};
+    unsigned alignment{};
+    auto operator<=>(const Format&) const = default;
+};
+
+struct Site {
+    std::string function;
+    Loc loc;
+    Format format;
+    bool finalizer{};
+    unsigned binding{};
+    std::vector<unsigned> releases;
+    std::map<const llvm::BasicBlock*, const llvm::CallBase*> blocks;
+};
+
+void collect(std::map<unsigned, Site>& sites, const RuntimeClauses& clauses,
+             const std::string& name, unsigned wordBits, bool inAfter = false,
+             std::vector<unsigned> releases = {}) {
+    auto visit = [&](auto&& self, const RuntimeNode& e, bool finalizer) -> void {
+        if (e->op == Op::Call && !e->target && e->module == "ebi_heap") {
+            auto t = heapPayload(e->type, e->args.front()->type, e->text == "alloc");
+            if (!t)
+                fail(e->loc, "E_CELL_ARTIFACT: missing checked payload");
+            auto layout = solveLayout(t, layoutAbi(wordBits), e->loc);
+            Format f{e->text, heapIdentity(t), heapWidths(t), layout.size.get_ui(),
+                     layout.alignment};
+            auto& first = e->args.front();
+            auto binding = e->text != "alloc" && first->op == Op::Var ? first->binding : 0;
+            Site site{name, e->loc, std::move(f), finalizer, binding, releases, {}};
+            if (!e->valueId || !sites.emplace(e->valueId, std::move(site)).second)
+                fail(e->loc, "E_CELL_ARTIFACT: missing or duplicated operation identity");
+        }
+        // A leading free of a bound owner cannot be bypassed by an
+        // exception while evaluating the finalizer or its argument.
+        unsigned release = 0;
+        if (e->op == Op::Try && e->args.size() == 3 && !e->args[2]->args.empty()) {
+            auto& first = e->args[2]->args.front();
+            if (first->op == Op::Call && !first->target && first->module == "ebi_heap" &&
+                first->text == "free" && first->args.front()->op == Op::Var)
+                release = first->valueId;
+        }
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            if (release && i < 2)
+                releases.push_back(release);
+            self(self, e->args[i], finalizer || (e->op == Op::Try && i == 2));
+            if (release && i < 2)
+                releases.pop_back();
+        }
+        if (!e->clauses.empty())
+            collect(sites, e->clauses, name, wordBits, finalizer, releases);
+    };
+    for (auto& clause : clauses)
+        for (auto& e : clause.body)
+            visit(visit, e, inAfter);
+}
+
+// A finalizer is emitted on the normal continuation and on unwind edges.
+// The copies for a single syntactic operation must be mutually exclusive.
+// Check actual control flow, independently of block names and JSON reports.
+void checkCopies(unsigned id, const Site& site) {
+    if (site.blocks.empty())
+        fail(site.loc, "E_CELL_ARTIFACT: missing cell operation v" + std::to_string(id));
+    if (site.blocks.size() == 1)
+        return;
+    auto reject = [&] {
+        fail(site.loc, "E_CELL_ARTIFACT: repeated cell operation v" + std::to_string(id));
+    };
+    if (!site.finalizer)
+        reject();
+    std::set<const llvm::BasicBlock*> visited;
+    std::vector<const llvm::BasicBlock*> work;
+    for (auto& [block, _] : site.blocks)
+        work.push_back(block);
+    while (!work.empty()) {
+        auto* block = work.back();
+        work.pop_back();
+        for (auto* next : llvm::successors(block)) {
+            if (site.blocks.contains(next))
+                reject();
+            if (visited.insert(next).second)
+                work.push_back(next);
+        }
+    }
+}
+
+// Starting at a protected operation, no return (including an exception
+// status) may be reachable without executing the unconditional release.
+void checkRelease(const Site& use, unsigned id, const Site& release) {
+    auto index = use.format.operation == "load" || use.format.operation == "take" ? 2u : 1u;
+    for (auto& [start, call] : use.blocks) {
+        std::set<const llvm::BasicBlock*> visited;
+        std::vector<const llvm::BasicBlock*> work{start};
+        while (!work.empty()) {
+            auto* block = work.back();
+            work.pop_back();
+            if (!visited.insert(block).second)
+                continue;
+            auto it = release.blocks.find(block);
+            if (it != release.blocks.end() && (block != start || call->comesBefore(it->second))) {
+                if (use.binding && use.binding == release.binding &&
+                    call->getArgOperand(index) != it->second->getArgOperand(1))
+                    fail(release.loc,
+                         "E_CELL_ARTIFACT: wrong owner in after v" + std::to_string(id));
+                continue;
+            }
+            if (llvm::succ_empty(block))
+                fail(release.loc, "E_CELL_ARTIFACT: exit skips after v" + std::to_string(id));
+            for (auto* next : llvm::successors(block))
+                work.push_back(next);
+        }
+    }
+}
+
+unsigned siteId(const llvm::CallBase& call) {
+    auto* id = call.getMetadata("ebi.cell");
+    if (!id || id->getNumOperands() != 1)
+        return 0;
+    auto* number = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(id->getOperand(0));
+    return number && number->getBitWidth() == 32 ? number->getZExtValue() : 0;
+}
+
+// Recompute the correspondence from the checked runtime tree and the actual
+// immutable operands passed to the runtime. Ignore reports and global names.
+Format inspect(const llvm::CallBase& call, llvm::StringRef op, const Loc& loc) {
+    auto require = [&](bool ok) {
+        if (!ok)
+            fail(loc, "E_CELL_ARTIFACT: invalid descriptor or ABI for cell_" + op.str());
+    };
+    bool read = op == "load" || op == "take";
+    bool write = op == "store";
+    bool alloc = op == "alloc";
+    require(read || write || alloc || op == "free");
+    unsigned count = (read || write || alloc) ? 4 : 3;
+    require(call.arg_size() == count && call.getType()->isIntegerTy(32) &&
+            call.getCallingConv() == llvm::CallingConv::C && !call.getFunctionType()->isVarArg());
+    for (unsigned i = 0; i < count; ++i) {
+        auto* type = call.getArgOperand(i)->getType();
+        require(!alloc && i == (read ? 2u : 1u) ? type->isIntegerTy(64) : type->isPointerTy());
+    }
+    auto* data = llvm::dyn_cast<llvm::GlobalVariable>(call.getArgOperand(read ? 3 : 2));
+    require(data && data->isConstant() && data->hasLocalLinkage() && data->hasInitializer());
+    auto* desc = llvm::dyn_cast<llvm::ConstantStruct>(data->getInitializer());
+    require(desc && desc->getNumOperands() == 5 && !desc->getType()->isPacked());
+    auto number = [&](unsigned i) {
+        auto* n = llvm::dyn_cast<llvm::ConstantInt>(desc->getOperand(i));
+        require(n && n->getBitWidth() == (i == 2 ? 64u : 32u));
+        return n->getZExtValue();
+    };
+    auto text = [&](unsigned i) {
+        auto* s = llvm::dyn_cast<llvm::GlobalVariable>(desc->getOperand(i));
+        llvm::StringRef bytes;
+        require(s && s->isConstant() && s->hasLocalLinkage() &&
+                llvm::getConstantStringInfo(s, bytes, false) &&
+                bytes.consume_back(llvm::StringRef("\0", 1)) && !bytes.contains('\0'));
+        return bytes.str();
+    };
+    require(number(0) == EBI_RT_CELL_V1);
+    return {op.str(), text(3), text(4), number(2), static_cast<unsigned>(number(1))};
+}
+} // namespace
+
+bool update::Claim::matches(const llvm::CallInst& call) const {
+    auto format = inspect(call, "store", location());
+    return write.write && siteId(call) == write.write && format.identity == write.identity &&
+           format.widths == write.widths && format.size == bytes && format.alignment == alignment;
+}
+
+bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized) {
+    std::map<unsigned, Site> sites;
+    for (auto& module : program.modules)
+        for (auto& fn : module.functions)
+            collect(sites, fn.clauses, symbol(module.name, fn.key), program.wordBits);
+    std::set<Format> formats;
+    for (auto& [_, site] : sites)
+        formats.insert(site.format);
+    for (const auto& fn : ir)
+        for (auto& inst : llvm::instructions(fn)) {
+            auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
+            if (!call)
+                continue;
+            auto* target = call->getCalledFunction();
+            auto op = target ? target->getName() : llvm::StringRef();
+            bool cell = op.consume_front("ebi_rt_v1_cell_");
+            if (!cell && !call->getMetadata("ebi.cell"))
+                continue;
+            unsigned id = siteId(*call);
+            auto* site = sites.contains(id) ? &sites.at(id) : nullptr;
+            auto& loc = site ? site->loc : program.modules.front().loc;
+            auto reject = [&] {
+                fail(loc,
+                     "E_CELL_ARTIFACT: changed cell operation or layout at v" + std::to_string(id));
+            };
+            if (!cell || !target->isDeclaration())
+                reject();
+            auto actual = inspect(*call, op, loc);
+            // Optimization can inline, merge or delete calls. If a merge
+            // discards attribution, still require a known descriptor and ABI.
+            if (!site && optimized && !call->getMetadata("ebi.cell") && formats.contains(actual))
+                continue;
+            if (!site || site->format != actual ||
+                (!optimized && (fn.getName() != site->function ||
+                                !site->blocks.emplace(call->getParent(), call).second)))
+                reject();
+        }
+    if (!optimized)
+        for (auto& [id, site] : sites) {
+            checkCopies(id, site);
+            for (unsigned release : site.releases)
+                checkRelease(site, release, sites.at(release));
+        }
+    return !sites.empty();
+}
+} // namespace ebi::aot

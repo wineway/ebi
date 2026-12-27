@@ -1,0 +1,14 @@
+-module(families).
+-export([count/1, main/0]).
+-export_type([chain/2]).
+-inductive([chain/2]).
+-type chain(N, A) :: ebi:ctor(nil, chain(0, A))
+                   | ebi:ctor({link, A, chain(M, A)}, chain(ebi:succ(M), A)).
+
+-total([count/1, main/0]).
+-spec count(chain(N, A)) -> ebi:nat(N).
+count(nil) -> 0;
+count({link, _, Xs}) -> 1 + count(Xs).
+
+-spec main() -> ebi:nat().
+main() -> count({link, 7, {link, 9, nil}}).

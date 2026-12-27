@@ -1,0 +1,21 @@
+EBI-INTERFACE 2
+7
+oldpair
+397
+compiler 0.2.0 contract 2
+logical ABI ebi-v1 word=64 layout=linux-x86_64
+module "oldpair"
+checked "oldpair:inspect/1" contract v2 ({ebi:borrow(ebi_mem:buffer()), ebi:borrow(ebi_mem:buffer())}) -> ok
+  effects pure=0 total=0 throw=1 diverge=1 validate-return=0
+  parameter 1 permission=borrow local=0 once=0
+  result permission=value local=0 once=0
+  inferred "oldpair:inspect/1" now=∅ child=∅
+
+DEFINITIONS
+11
+oldpair.ebi
+108
+-module(oldpair).
+-export_ebi([inspect/1]).
+-spec inspect({buffer(),buffer()}) -> ok.
+inspect({_,_}) -> ok.

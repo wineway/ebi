@@ -1,0 +1,3 @@
+-module(direct).
+-spec keep(ebi:nat(N)) -> ebi:nat(N).
+keep(N) -> 0 + N.

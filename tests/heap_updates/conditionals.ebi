@@ -1,0 +1,74 @@
+-module(conditionals).
+-export([patterns/1, delimiters/1, alias/1, map/1, fallback/0, transfer/1, hidden/0, scoped/1]).
+
+-spec maybe(integer()) -> integer().
+maybe(N) -> N.
+
+-spec patterns(integer()) -> tuple().
+patterns(N) ->
+    {maybe -1 ?= N, negative end,
+     maybe (+1) ?= N, positive end,
+     maybe (0) ?= N, zero end,
+     case N of _ -> maybe(N) end}.
+
+-spec delimiters(integer()) -> tuple().
+delimiters(N) ->
+    {maybe -1 end, maybe (N) end, maybe -N end,
+     case N of _ -> maybe (N) end,
+     case N of _ -> maybe (N) end end,
+     begin case N of _ -> maybe(N) end end,
+     maybe ok ?= ok, maybe(N) end}.
+
+-spec map(#{key := integer()}) -> integer().
+map(M) -> maybe #{key := V} ?= M, V end.
+
+-spec alias(integer()) -> tuple().
+alias(X) ->
+    Old = X,
+    Before = fun() -> X end,
+    X := X + 1,
+    Saved = fun() -> X end,
+    X := X + 1,
+    {Old, Before(), Saved(), X}.
+
+-spec scoped(boolean()) -> tuple().
+scoped(Flag) ->
+    X = 1,
+    Y = maybe
+            case Flag of true -> N = 2; false -> N = 3 end,
+            X := N + X,
+            true ?= Flag,
+            X
+        end,
+    N = 10,
+    {X,Y,N}.
+
+-spec returned() -> {ok, cell_owner:counter()} | {error, atom()}.
+returned() ->
+    maybe {error,Reason} ?= cell_owner:make(), {error,Reason} end.
+
+-spec fallback() -> {ok,u32()} | {error,atom()}.
+fallback() ->
+    maybe
+        {ok,C} ?= returned(),
+        {ok,ebi_heap:take(C)}
+    end.
+
+-spec transfer(atom()) -> atom().
+transfer(Tag) ->
+    {ok,C} = cell_owner:make(),
+    maybe
+        ok ?= Tag,
+        C := cell_owner:replace(C,42),
+        42 = ebi_heap:take(C),
+        done
+    end.
+
+-spec hidden() -> false.
+-check({hidden/0, [pure]}).
+hidden() ->
+    maybe ok ?= false,
+          self() ! unreachable,
+          ebi_mem:alloc(10),
+          false
+    end.

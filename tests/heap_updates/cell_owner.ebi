@@ -1,0 +1,20 @@
+-module(cell_owner).
+-export_ebi([make/0, replace/2, read/1, write/2, checked/2]).
+-export_type([counter/0, box/1]).
+-type box(T) :: ebi_heap:cell(T).
+-type counter() :: box(u32()).
+
+-spec make() -> {ok, counter()} | {error, atom()}.
+make() -> ebi_heap:alloc(41).
+
+-spec read(counter()) -> u32().
+read(C) -> ebi_heap:load(C).
+
+-spec write(borrow_mut(counter()), u32()) -> ok.
+write(C, N) -> ebi_heap:store(C, N).
+
+-spec replace(unique(counter()), u32()) -> counter().
+replace(C, N) -> ok = write(C, N), C.
+
+-spec checked(unique(counter()), u32()) -> counter().
+checked(C, N) -> 1 div N, C.

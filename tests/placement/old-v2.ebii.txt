@@ -1,0 +1,36 @@
+EBI-INTERFACE 2
+3
+old
+992
+compiler 0.2.0 contract 2
+logical ABI ebi-v1 word=64 layout=linux-x86_64
+module "old"
+checked "old:close/1" contract v2 (ebi:unique(ebi_mem:buffer())) -> ok
+  effects pure=0 total=0 throw=1 diverge=1 validate-return=0
+  parameter 1 permission=unique local=0 once=0
+  result permission=value local=0 once=0
+  inferred "old:close/1" now={resource} child=∅
+checked "old:close_pair/2" contract v2 (ebi:unique(ebi_mem:buffer()), ebi:unique(ebi_mem:buffer())) -> ok
+  effects pure=0 total=0 throw=1 diverge=1 validate-return=0
+  parameter 1 permission=unique local=0 once=0
+  parameter 2 permission=unique local=0 once=0
+  result permission=value local=0 once=0
+  inferred "old:close_pair/2" now={drop,resource} child=∅
+checked "old:inspect/1" contract v2 (ebi:borrow(ebi_mem:buffer())) -> ok
+  effects pure=0 total=0 throw=1 diverge=1 validate-return=0
+  parameter 1 permission=borrow local=0 once=0
+  result permission=value local=0 once=0
+  inferred "old:inspect/1" now={resource} child=∅
+
+DEFINITIONS
+7
+old.ebi
+323
+-module(old).
+-export_ebi([close/1, close_pair/2, inspect/1]).
+-spec close(unique(buffer())) -> ok.
+close(B) -> ebi_mem:free(B).
+-spec close_pair(unique(buffer()),unique(buffer())) -> ok.
+close_pair(X,Y) -> ok=ebi_mem:free(X), ebi_mem:free(Y).
+-spec inspect(buffer()) -> ok.
+inspect(B) -> {ok,_} = ebi_mem:read(B,0,1), ok.

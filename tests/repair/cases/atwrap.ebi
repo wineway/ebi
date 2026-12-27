@@ -1,0 +1,11 @@
+-module(atwrap).
+-include("ext.hrl").
+-export([main/0]).
+-total([index/2]).
+-spec index(ebi:vec(N, A), ebi:fin(N)) -> A.
+index([X|_], 0) -> X;
+index([_|Xs], I) when I > 0 -> index(Xs, I - 1).
+-spec main() -> atom().
+main() -> index([ok], from_ext()).
+-spec from_ext() -> 0.
+from_ext() -> ext:pos().

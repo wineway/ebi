@@ -1,0 +1,8 @@
+-module(literal).
+-export([main/0]).
+-total([main/0]).
+-proof([zero_sub/1]).
+-spec zero_sub(ebi:nat(N)) -> ebi:eq(ebi:sub(0,1),0).
+zero_sub(_) -> ebi:auto().
+-spec main() -> non_neg_integer().
+main() -> zero_sub(1), 42.

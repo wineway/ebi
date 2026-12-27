@@ -1,0 +1,12 @@
+-module(effect).
+-export([main/0]).
+-proof([witness/1]).
+-total([via/1]).
+-spec witness(ebi:nat(N)) -> ebi:eq(N, N).
+witness(_) -> ebi:refl().
+-spec via(fun(() -> ebi:nat())) -> ebi:nat().
+via(F) -> witness(F()), 42.
+-spec ping() -> non_neg_integer().
+ping() -> io:format("ping~n", []), 1.
+-spec main() -> non_neg_integer().
+main() -> via(fun ping/0).

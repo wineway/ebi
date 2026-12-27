@@ -1,0 +1,11 @@
+-module(bench_order).
+-export([value/1]).
+-record(order, {id       :: u64(),
+                price    :: u64(),
+                quantity :: u32(),
+                flags    :: u16(),
+                side     :: u8()}).
+-layout(order, native).
+
+-spec value(borrow(#order{})) -> u128().
+value(#order{price = P, quantity = Q}) -> P * Q.

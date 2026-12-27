@@ -1,0 +1,8 @@
+-module(plus_r).
+-export([main/0]).
+-total([main/0]).
+-proof([plus_zero/1]).
+-spec plus_zero(ebi:nat(N)) -> ebi:eq(ebi:add(N, 0),N).
+plus_zero(_) -> ebi:refl().
+-spec main() -> ebi:nat().
+main() -> plus_zero(5), 42.

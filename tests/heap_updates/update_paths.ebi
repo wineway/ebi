@@ -1,0 +1,39 @@
+-module(update_paths).
+-export([versions/0, bounded/1, add2/1, previous/2]).
+
+-spec set(unique(buffer()), binary()) -> buffer().
+set(B, Data) ->
+    ok = ebi_mem:write(B, 0, Data), B.
+
+-spec versions() -> binary().
+versions() ->
+    {ok, B} = ebi_mem:alloc(1),
+    B := set(B, <<41>>),
+    B := set(B, <<42>>),
+    ebi_mem:freeze(B).
+
+-spec at_one(binary(), unique(buffer())) -> buffer().
+at_one(Data, B) ->
+    Value = Data,
+    Alias = B,
+    ok = ebi_mem:write(Alias, 1, Value),
+    Alias.
+
+-spec bounded(binary()) -> binary().
+bounded(Data) ->
+    {ok, B} = ebi_mem:alloc(3),
+    ok = ebi_mem:write(B, 0, <<7,8,9>>),
+    B := at_one(Data, B),
+    ebi_mem:freeze(B).
+
+-spec add2(u8()) -> u16().
+add2(X) -> X := X+1, X := X+1, X.
+
+-record(state, {left :: u8(), right :: u8()}).
+-layout(state, native).
+-spec previous(u8(),u8()) -> u16().
+previous(A, B) ->
+    S = #state{left=A,right=B},
+    Before = S,
+    S := S#state{left=B,right=A},
+    Before#state.left + S#state.left.

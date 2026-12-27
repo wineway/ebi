@@ -1,0 +1,7 @@
+-module(unsafe_view).
+-export([wait/1]).
+
+-spec wait(binary()) -> byte().
+wait(Data) ->
+    B = stack:hint(ebi_mem:buffer(4)),
+    receive ready -> ok = ebi_mem:write(B, 0, Data), 1 end.

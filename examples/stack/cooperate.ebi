@@ -1,0 +1,8 @@
+-module(cooperate).
+-export([main/0]).
+
+-spec main() -> 7.
+main() ->
+    true = erlang:yield(),
+    erlang:yield(),
+    7.

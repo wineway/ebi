@@ -1,0 +1,11 @@
+-module(narrow).
+-export([main/0, describe/1]).
+
+-spec describe(integer() | binary() | closed) -> non_neg_integer().
+describe(X) when is_integer(X), X >= 0 -> X;
+describe(X) when is_integer(X) -> 0;
+describe(X) when is_binary(X) -> byte_size(X);
+describe(closed) -> 0.
+
+-spec main() -> non_neg_integer().
+main() -> describe(40) + describe(<<"ok">>).

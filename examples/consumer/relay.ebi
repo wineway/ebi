@@ -1,0 +1,12 @@
+-module(relay).
+-export([main/0]).
+-check({deliver/1, [zero_alloc]}).
+
+-spec deliver(unique(buffer())) -> buffer().
+deliver(Packet) -> Packet.
+
+-spec main() -> binary().
+main() ->
+    {ok, Buffer} = packet:encode(<<69, 66, 73>>),
+    Delivered = deliver(Buffer),
+    ebi_mem:freeze(Delivered).

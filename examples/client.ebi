@@ -1,0 +1,6 @@
+-module(client).
+-export([main/0]).
+
+-spec main() -> [{integer(), atom()}].
+main() ->
+    vectors:zip([1,2,3], [a,b,c]).

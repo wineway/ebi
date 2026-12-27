@@ -1,0 +1,157 @@
+-module(rooted).
+-ebi([arena]).
+-export([probe/0, empty/0, short/0, pair/0, ignored/0, regional/0, tail/1,
+         parked/0, nested/0, mixed/1, into_raw/0, catch_before/1, catch_after/1,
+         catch_child/0, waiting_child/0, handler/2, cleaning/1, copy_after/1]).
+
+-spec probe() -> binary().
+probe() ->
+    B = gc:hint(<<7,9>>),
+    erlang:yield(),
+    {ok,H} = heap:zalloc(byte_size(B)),
+    ok = ebi_mem:write(H, 0, B),
+    ebi_mem:freeze(H).
+
+-spec empty() -> binary().
+empty() ->
+    B = gc:hint(<<>>),
+    {ok,H} = heap:zalloc(byte_size(B)),
+    ok = ebi_mem:write(H, 0, B),
+    ebi_mem:freeze(H).
+
+-spec short() -> binary().
+short() ->
+    B = gc:hint(<<10,20>>),
+    erlang:yield(),
+    {ok,H} = heap:zalloc(1),
+    ok = ebi_mem:write(H, 0, B),
+    ebi_mem:freeze(H).
+
+-spec pair() -> non_neg_integer().
+pair() ->
+    A = gc:hint(<<0,255>>),
+    B = gc:hint(<<1>>),
+    erlang:yield(),
+    byte_size(A) + erlang:byte_size(B).
+
+-spec ignored() -> byte().
+ignored() ->
+    _B = gc:hint(<<1>>),
+    42.
+
+-spec regional() -> {ok,binary()} | {error,atom()}.
+regional() ->
+    B = gc:hint(<<4,0,5>>),
+    arena 4 of A ->
+        {ok,H} = arena:zalloc(A,4),
+        ok = ebi_mem:write(H,1,B),
+        ebi_mem:read(H,0,4)
+    end.
+
+-spec tail(u8()) -> byte().
+tail(0) -> 1;
+tail(N) when N > 0 ->
+    _B = gc:hint(<<42>>),
+    tail(N-1).
+
+-spec parked() -> non_neg_integer().
+parked() ->
+    B = gc:hint(<<1,2>>),
+    _Hold = gc:hint(<<3>>),
+    receive ready -> byte_size(B) end.
+
+-spec pause() -> byte().
+pause() -> erlang:yield(), 5.
+
+-spec nested() -> non_neg_integer().
+nested() ->
+    B = gc:hint(<<42>>),
+    N = pause(),
+    N + byte_size(B).
+
+-spec mixed(u8()) -> non_neg_integer().
+mixed(X) ->
+    B = gc:hint(<<7>>),
+    erlang:yield(),
+    X + byte_size(B).
+
+-spec into_raw() -> binary().
+into_raw() ->
+    B = gc:hint(<<0,255>>),
+    {ok,H} = heap:alloc(2),
+    ok = ebi_mem:write(H, 0, B),
+    ebi_mem:freeze(H).
+
+-spec catch_before(u8()) -> non_neg_integer().
+catch_before(D) ->
+    B = gc:hint(<<7,9>>),
+    try _ = 1 div D, byte_size(B)
+    catch error:badarith -> byte_size(B) + 1
+    end.
+
+-spec catch_after(u8()) -> non_neg_integer().
+catch_after(D) ->
+    B = gc:hint(<<7,9>>),
+    try erlang:yield(), _ = 1 div D, byte_size(B)
+    catch error:badarith -> byte_size(B) + 1
+    end.
+
+-spec child() -> non_neg_integer().
+child() -> C = gc:hint(<<4>>), byte_size(C).
+
+-spec catch_child() -> non_neg_integer().
+catch_child() ->
+    B = gc:hint(<<7,9>>),
+    try child() catch error:system_limit -> byte_size(B) end.
+
+-spec delayed() -> non_neg_integer().
+delayed() -> erlang:yield(), child().
+
+-spec waiting_child() -> non_neg_integer().
+waiting_child() ->
+    B = gc:hint(<<7,9>>),
+    try delayed() catch error:system_limit -> byte_size(B) end.
+
+%% An inner slot must be released before the handler parks. The outer
+%% slot and root must survive until the handler and finalizer have run.
+-spec handler(u8(),u8()) -> non_neg_integer().
+handler(D,E) ->
+    B = gc:hint(<<7,9>>),
+    Outer = stack:hint({D,E}),
+    try
+        Temp = stack:hint({E,D}),
+        {_,X} = Temp,
+        1 div X
+    catch
+        error:badarith ->
+            receive retry ->
+                {_,Y} = Outer,
+                byte_size(B) + (1 div Y)
+            end
+    after
+        _ = byte_size(B)
+    end.
+
+-spec cleaning(u8()) -> non_neg_integer().
+cleaning(D) ->
+    B = gc:hint(<<7,9>>),
+    try 1 div D
+    after erlang:yield(), _ = byte_size(B)
+    end.
+
+%% Reuse the failed body's entire manual quota after migration.
+-spec copy_after(u8()) -> binary().
+copy_after(D) ->
+    B = gc:hint(<<7,9>>),
+    try
+        {ok,H} = heap:zalloc(2),
+        _ = 1 div D,
+        ok = ebi_mem:write(H, 0, B),
+        ebi_mem:freeze(H)
+    catch
+        error:badarith ->
+            erlang:yield(),
+            {ok,T} = heap:zalloc(2),
+            ok = ebi_mem:write(T, 0, B),
+            ebi_mem:freeze(T)
+    end.

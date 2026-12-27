@@ -1,0 +1,11 @@
+-module(client).
+-export([main/0]).
+-spec take(unique(cell_owner:box(u32()))) -> u32().
+take(C) -> ebi_heap:take(C).
+
+-spec main() -> {u32(),u32()}.
+main() ->
+    {ok,C} = cell_owner:make(),
+    Before = cell_owner:read(C),
+    C := cell_owner:replace(C,42),
+    {Before,take(C)}.

@@ -1,0 +1,25 @@
+-module(properties).
+-export([plus/2, main/0]).
+-total([plus/2, main/0]).
+-proof([right_identity/1, double_identity/1, commutes_with_one/1]).
+
+-spec plus(ebi:nat(), ebi:nat()) -> ebi:nat().
+plus(0, M) -> M;
+plus(N, M) -> 1 + plus(N - 1, M).
+
+-spec right_identity(ebi:nat(N)) -> ebi:eq(ebi:app(plus, N, 0), N).
+right_identity(N) -> ebi:induction(N).
+
+-spec double_identity(ebi:nat(N)) ->
+    ebi:eq(ebi:app(plus, ebi:app(plus, N, 0), 0), N).
+double_identity(N) ->
+    ebi:rewrite(right_identity(N), right_identity(N)).
+
+-spec commutes_with_one(ebi:nat(N)) -> ebi:eq(ebi:add(1, N), ebi:add(N, 1)).
+commutes_with_one(_) -> ebi:auto().
+
+-spec main() -> ebi:nat().
+main() ->
+    double_identity(42),
+    commutes_with_one(5),
+    plus(20, 22).

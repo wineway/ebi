@@ -1,0 +1,12 @@
+-module(value_effect).
+-export([main/0]).
+-total([diff/1]).
+-spec diff(fun(() -> ebi:nat())) -> ebi:nat(0).
+diff(F) -> F() - F().
+-spec pop() -> non_neg_integer().
+pop() -> receive zero -> 0; one -> 1 end.
+-spec main() -> non_neg_integer().
+main() ->
+    self() ! zero,
+    self() ! one,
+    diff(fun pop/0).

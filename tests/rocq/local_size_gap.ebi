@@ -1,0 +1,9 @@
+-module(local_size_gap).
+-export([reserve/1]).
+-spec reserve(ebi:nat(N)) -> {ok,ebi:nat(ebi:add(N,1))} | {error,atom()}.
+reserve(N) ->
+    C = N + 1,
+    case ebi_mem:alloc(N) of
+        {ok,_B} -> {ok,C};
+        {error,R} -> {error,R}
+    end.

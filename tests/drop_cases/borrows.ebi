@@ -1,0 +1,115 @@
+-module(borrows).
+-ebi([arena]).
+-export([selected/1, projected/0, mutable/0, named/0, child/0, callback/0,
+         merged/1, moved/0, unrelated/0]).
+
+-spec fresh(non_neg_integer()) -> buffer().
+fresh(N) ->
+    {ok, B} = ebi_mem:alloc(N),
+    B.
+
+-spec view(local(buffer())) -> local(buffer()).
+view(B) -> B.
+
+-spec pass(unique(buffer())) -> buffer().
+pass(B) -> B.
+
+-spec choose(boolean(), local(buffer()), local(buffer())) -> local(buffer()).
+choose(true, A, _) -> A;
+choose(false, _, B) -> B.
+
+-spec selected(boolean()) -> binary().
+selected(Flag) ->
+    A = fresh(2),
+    B = fresh(3),
+    ok = ebi_mem:write(A, 0, <<1>>),
+    ok = ebi_mem:write(B, 0, <<2>>),
+    V = choose(Flag, A, B),
+    {ok, Value} = ebi_mem:read(V, 0, 1),
+    ok = ebi_mem:free(A),
+    ok = ebi_mem:free(B),
+    Value.
+
+-spec second({local(buffer()), local(buffer())}) -> local(buffer()).
+second({_, B}) -> B.
+
+-spec wrap(local(buffer())) -> {borrowed, local(buffer())}.
+wrap(B) -> {borrowed, view(B)}.
+
+-spec projected() -> binary().
+projected() ->
+    A = fresh(2),
+    B = fresh(3),
+    ok = ebi_mem:write(B, 0, <<7>>),
+    {borrowed, V} = wrap(second({A, B})),
+    ok = ebi_mem:free(A),
+    {ok, Value} = ebi_mem:read(V, 0, 1),
+    ok = ebi_mem:free(B),
+    Value.
+
+-spec change(local(borrow_mut(buffer()))) -> local(borrow_mut(buffer())).
+change(B) -> B.
+
+-spec mutable() -> binary().
+mutable() ->
+    B = fresh(2),
+    W = change(B),
+    ok = ebi_mem:write(W, 0, <<1>>),
+    R = view(W),
+    {ok, <<1>>} = ebi_mem:read(R, 0, 1),
+    ok = ebi_mem:write(W, 1, <<2>>),
+    ebi_mem:freeze(B).
+
+-spec named() -> binary().
+named() ->
+    V = view(B = fresh(2)),
+    {ok, Value} = ebi_mem:read(V, 0, 2),
+    ok = ebi_mem:free(B),
+    Value.
+
+-spec child() -> {ok,binary()} | {error,atom()}.
+child() ->
+    arena 2 of A ->
+        {ok, B} = ebi_mem:alloc(A, 2),
+        ok = ebi_mem:write(B, 0, <<4>>),
+        V = view(B),
+        ebi_mem:read(V, 0, 1)
+    end.
+
+-spec callback() -> binary().
+callback() ->
+    B = fresh(2),
+    F = fun view/1,
+    V = F(B),
+    {ok, Value} = ebi_mem:read(V, 0, 1),
+    ok = ebi_mem:free(B),
+    Value.
+
+-spec merged(boolean()) -> binary().
+merged(Flag) ->
+    case Flag of
+        true -> B = fresh(2), V = view(B), ok;
+        false -> B = fresh(3), V = view(B), ok
+    end,
+    {ok, Value} = ebi_mem:read(V, 0, 2),
+    ok = ebi_mem:free(B),
+    Value.
+
+-spec moved() -> binary().
+moved() ->
+    B = fresh(2),
+    V = view(B),
+    {ok, _} = ebi_mem:read(V, 0, 1),
+    Next = pass(B),
+    W = view(Next),
+    {ok, Value} = ebi_mem:read(W, 0, 2),
+    ok = ebi_mem:free(Next),
+    Value.
+
+-spec unrelated() -> binary().
+unrelated() ->
+    B = fresh(2),
+    V = second({fresh(3), B}),
+    {ok, Value} = ebi_mem:read(V, 0, 2),
+    ok = ebi_mem:free(B),
+    Value.

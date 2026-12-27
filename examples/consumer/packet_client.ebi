@@ -1,0 +1,7 @@
+-module(packet_client).
+-export([main/0]).
+
+-spec main() -> binary().
+main() ->
+    {ok, Buffer} = packet:encode(<<69, 66, 73>>),
+    ebi_mem:freeze(Buffer).

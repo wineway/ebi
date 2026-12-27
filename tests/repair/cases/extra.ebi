@@ -1,0 +1,7 @@
+-module(extra).
+-export([main/0]).
+-type user() :: #{id := integer(), name := binary()}.
+-spec accept(user()) -> ok.
+accept(_) -> ok.
+-spec main() -> ok.
+main() -> accept(#{id => 1, name => <<65>>, extra => make_ref()}).

@@ -1,0 +1,20 @@
+-module(worker).
+-export([wait_sum/2]).
+-type point() :: {byte(), byte()}.
+
+-spec make_point(byte(), byte()) -> local(point()).
+make_point(X, Y) -> stack:hint({X, Y}).
+
+-spec sum(byte(), byte()) -> 0..510.
+sum(X, Y) ->
+    {A, B} = stack:hint({X, Y}),
+    A + B.
+
+-spec wait_sum(byte(), byte()) -> 0..1020.
+wait_sum(X, Y) ->
+    P = make_point(X, Y),
+    First = sum(X, Y),
+    receive
+        ready -> {A, B} = P, First + sum(B, A);
+        cancel -> 0
+    end.

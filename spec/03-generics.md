@@ -1,0 +1,166 @@
+# 03 Generics, type constructors, derivation, and tuple expansion
+
+[Specification](README.md) · [Previous — Static types and pattern matching](02-types.md) · [Next — Numbers and layout](04-numbers-layout.md)
+
+This chapter draws on `approved-plan.md`, section 2 (lines 212–405), section 4 (lines 1124–1151), and section 6 (lines 1663–1681). The higher-kinded type syntax in V1.4 and specialization, derivation, and expansion in V1.5 are planned Ebi extensions. V1.4 can check several modules in a single compilation. Separate compilation becomes a requirement in V1.5. V2.2 extends these features to constant indices and proofs about shapes.
+
+## Type parameters and constructor parameters
+
+`A` denotes an ordinary type of kind `Type`. A unary constructor `M` has kind `Type → Type`. Applying it to a type yields an ordinary type. The following function can return its input unchanged for instances that permit copying or sharing.
+
+```erlang
+-spec keep(M(A)) -> ebi:app(M, A).
+keep(X) -> X.
+```
+
+The two spellings in type positions denote the same application. Substitution for `M` and `A` uses binding identity and preserves the semantic identity of the constructor and the order of its arguments. Both spellings share instances and retain their own diagnostic locations. In an ordinary expression, `M(A)` still calls a function value.
+
+| Form in a type or proposition | Resolution rule |
+|---|---|
+| `option(T)` | Look up the type constructor directly |
+| `ebi:app(option, T)` | If a function of the same name and arity exists, use ordinary function resolution and report an error if the function check fails. Otherwise the compiler may select a visible unary type constructor |
+| `M(A)`, `ebi:app(M, A)` | Infer the constructor’s kind from its declaration or use. Keep the application intact while uninstantiated, without guessing a concrete container |
+| `ebi:app(payload, K)`, `ebi:app(plus, N, 0)` | Use the function signature to identify value indices and the result category. See [Dependent types](08-dependent-types.md) |
+
+The target’s visibility, arity, parameter categories, and application result must all be compatible with the use. Reject attempts to use `integer()` as a unary constructor, an unapplied `M` as an ordinary type, or `M(A,B)` in a unary position. Also reject confusion between types and value indices or conflicting kinds for the same variable. Diagnostics should identify the declaration and use sites and give the expected and actual kinds. Ordinary higher-kinded types alone require no proof assistant installation.
+
+When a formal parameter is a map with required constant keys, the compiler can infer type parameters from the corresponding fields of the argument. Match fields by key, allowing reordering and extra fields. Every reachable alternative of a union argument must satisfy the required key constraints. Check the whole argument after inference. Unknown keys, missing keys, or incompatible values cannot establish a successful match. This rule also applies to success values in [conditional matches](01-syntax.md#versions) and branches that return the original value.
+
+## Generic behaviors and static calls
+
+Passing a constructor alone requires no behavior. Declare an interface before calling abstract operations. The callbacks in an interface share `M`, and each callback quantifies its own ordinary type parameters. The existing `-behaviour(Name).` form remains compatible.
+
+```erlang
+-module(monad).
+-kind M :: type() -> type().
+-callback pure(A) -> M(A).
+-callback bind(M(A), fun((A) -> M(B))) -> M(B).
+```
+
+The implementing module substitutes its own type constructor for `M` and provides the corresponding `-spec` declarations, function bodies, and `-export` or `-export_ebi` declarations. This checked interface works with ordinary values.
+
+```erlang
+-module(option).
+-behaviour(monad, [option/1]).
+-export_ebi([pure/1, bind/2]).
+-export_type([option/1]).
+-type option(A) :: none | {some, A}.
+
+-spec pure(A) -> option(A).
+pure(V) -> {some, V}.
+
+-spec bind(option(A), fun((A) -> option(B))) -> option(B).
+bind({some, V}, Next) -> Next(V);
+bind(none, _) -> none.
+```
+
+Another module can define `result(A)` as `{ok, A} | {error, atom()}`. Its `pure/1` wraps a successful value. On error, `bind/2` preserves the reason and skips the callback. The following caller works with either implementation.
+
+```erlang
+-spec chain(M(A), fun((A) -> M(B)), fun((B) -> M(C))) -> M(C)
+    when M :: monad().
+chain(Start, F, G) ->
+    Mid = M:bind(Start, F),
+    M:bind(Mid, G).
+```
+
+The types `A`, `B`, and `C` may differ. Both `bind/2` calls must use the same implementation. If the input and callbacks determine that `M` is `option:option/1`, both calls select `option:bind/2`. When `Start = none`, neither callback runs. If `M` is `result:result/1`, both calls select `result:bind/2`. When the first step produces `{error, bad}`, the second skips `G` and returns that error.
+
+1. Check the definition against the abstract interface. Then use the arguments, callback signatures, and expected result together to determine the named constructor. Select only declarations checked in the constructor’s defining module or the corresponding derived implementation.
+2. Never guess the implementation from `none`, the shape of a tuple, or load order. If there is insufficient information, require a signature containing a named constructor. If a value variable of the same name causes ambiguity, require a rename. Ordinary module variables keep their existing meaning.
+3. Reject missing exports or callbacks, attempts to narrow a generic `bind/2` to integers alone, and mixed constructors. V1 permits one active implementation per constructor per interface. For duplicate declarations or a conflict with a derived implementation, report both source locations.
+4. LLVM lowering must preserve the statically selected call target and instance. Continue checking against that implementation after inlining or specialization. Kinds, constructor parameters, and static constraints produce no runtime dictionaries or extra arguments. Retain every callback that must actually execute.
+
+| Interface | Core operations and relationships |
+|---|---|
+| Functor | `map(fun((A) -> B), M(A)) -> M(B)` |
+| Applicative | Provides `pure(A) -> M(A)` and `ap(M(fun((A) -> B)), M(A)) -> M(B)`, along with Functor. Derive `map(F,X)` from `ap(pure(F),X)` |
+| Monad | The minimal implementation provides `pure/1` and `bind/2`. Register the derived Applicative and Functor. Derive `map(F,X)` from `bind(X, fun(A) -> pure(F(A)) end)` and `ap(MF,X)` from `bind(MF, fun(F) -> map(F,X) end)` |
+
+The operation name `pure/1` alone establishes no proof of purity, termination, or interface laws. Derived operations undergo the same [callback and effect checks](07-functions-effects.md) as handwritten functions. Verification of [interface laws](09-proof-erasure.md) for selected definitions begins in V2.4.
+
+[Effect inference](07-functions-effects.md#inference) propagates calls and captures separately for each selected instance. The internal `Comp[ε,T]` plays no role in constructor unification or behavior selection. If `miss()` returns `{error,missing}`, the sequence `miss(), mark(7)` still runs `mark(7)`. In an explicit `result:bind(miss(), fun mark/1)` call, the selected implementation handles the error branch and may skip the callback. The static upper bound may include the callback’s side effects. By the time `action:pure(pop())` constructs a value, `pop()` has already run. Pass `fun pop/0` to defer execution.
+
+## Partial application, monomorphization, and specialization
+
+```erlang
+-type result(E, A) :: {ok, A} | {error, E}.
+-type file_result(A) :: result(enoent | eacces, A).
+```
+
+The alias `file_result/1` fixes the error type and can serve a unary interface. Its defining module can declare `-behaviour(monad, [file_result/1]).`. The arity of `result/2` itself is incompatible. The alias must preserve the error constraint, so it excludes `{error, timeout}`. Each generic algebraic data type declares its own parameter order.
+
+```erlang
+-specialize(id/1, [{A, integer()}, {A, binary()}]).
+-spec id(A) -> A.
+id(X) -> X.
+```
+
+- Automatic monomorphization generates instances from the resolved types and implementations. The example explicitly requests two additional instances, one for integers and one for binaries. The call `id(ok)` remains valid. For multiple parameters, group each complete set of bindings together, as in `[[{A, integer()}, {B, atom()}]]`.
+- Variable names come from the corresponding `-spec`. Reuse identical complete instances. For unknown, conflicting, missing, or invalid bindings, point to both the request and the signature. The compiler must be able to verify the generated result for an explicit request and explain any failure to generate it. It may inline code or merge equivalent machine code.
+- Automatic partial specialization may resolve just `A` in `transform(A,B)`. Continue to check `B` against the generic contract without guessing its layout, destruction requirements, or effects. Explicit requests still require complete bindings. If automatic instantiation or recursive expansion reaches its limit, reuse only a checked implementation satisfying every constraint. Otherwise, report the chain of instantiations.
+- When identifying instances, consider function identity, arguments, constructors, implementations, tuple shapes, usage modes, numeric formats, layouts, result origins, and known indices. Recheck instances when an interface, generic definition, implementation, or derivation dependency changes. Crossing a module boundary must never cause the compiler to reselect an implementation based on spelling.
+- In V2.2, a `dot/2` function taking two `vec(N, integer())` inputs can request `-specialize(dot/2, [{N, 4}, {N, 8}, {N, 16}]).`. A proof of equal lengths and a known length of 4 allow selection of that instance. Length 3 or a proof of equal lengths alone still permits the general path. Reject negative indices and lengths known to differ. Listing a length in the attribute cannot prove length equality for a caller.
+
+All versions preserve the original function body, clause order, arity, input domain, and resource constraints. Specialization makes no guarantees about vectorization, loop unrolling, or zero allocation. V1 and V2 provide no separate `template` syntax, partial specialization rules for user-supplied replacement implementations, or arbitrary compile-time program generation. The empty list `[]` belongs to several list types at once and still matches according to ordinary function clause semantics.
+
+Each checked instance determines the payload of a [typed heap object](10-library.md#heap) and must satisfy the [fixed storage constraints](04-numbers-layout.md#cell-layout). The compiler cannot generate an access while a type parameter remains unresolved or when only the size is known. Expanding a type alias preserves the original declaration identity, layout, and permissions. The type `cell(T)` is invariant in `T`. Permission to copy `T` grants no permission to copy its owner.
+
+[Conditional matching](01-syntax.md#versions) branches directly on values. Explicit calls to `M:bind/2` still dispatch according to the declared behavior and its concrete implementation.
+
+## Built-in derivation
+
+```erlang
+-type user() :: #{id := integer(), name := binary()}.
+-derive(user, [encode, decode, compare]).
+```
+
+The V1.5 proposal generates the following local functions and their signatures. The module decides whether to export them. Diagnose unknown derivations, collisions with an existing name and arity, unsupported fields, and nested resource handles, borrows, or local references at compile time.
+
+| Generated function | Verifiable behavior |
+|---|---|
+| `encode_user/1` | Returns `{ok, Binary}` on success. An undeclared field produces `{error, Reason}` to prevent silent data loss |
+| `decode_user/1` | Returns `{ok, User}` on success. Validates the version, fields, types, and lengths. Truncated or excess data produces an error. Encoding and decoding error reasons are atoms |
+| `compare_user/2` | Compares only `id` and `name`, in that declaration order, and returns `lt`, `eq`, or `gt` |
+
+Every successfully encoded value must decode to its original value. Byte sequences fixed by the protocol must be identical across optimization levels and compatible independent builds. Each build must be able to decode the other’s output. The format requires a version and fixed test vectors. The main plan has yet to specify the byte format. Native layout and map iteration order cannot define the format.
+
+## Variadic generics preserve fixed arity
+
+`Ts` denotes an ordered sequence of tuple field types. At the **type level**, `ebi:tuple_map(M, Ts)` applies a unary constructor to each field while preserving order and tuple boundaries. For example, `{}` maps to `{}`, `{A}` to `{M(A)}`, and `{A,B}` to `{M(A),M(B)}`. The next two examples belong to different modules.
+
+```erlang
+-export_ebi([all/1]).
+-spec all(ebi:tuple_map(result, Ts)) -> result(Ts).
+all(Xs) -> ebi:tuple_all(Xs).
+```
+
+```erlang
+-export_ebi([sequence/1]).
+-spec sequence(ebi:tuple_map(M, Ts)) -> M(Ts)
+    when M :: applicative().
+sequence(Xs) -> ebi:tuple_sequence(Xs).
+```
+
+Both `all/1` and `sequence/1` always take a single tuple. Only calls that resolve to these two **built-in value operations** trigger expansion. Ordinary functions with the same names keep their existing meaning. Neither `tuple()` alone nor a runtime length determines the static shape. Constructors need not be invertible. Use the expected result to fill in missing information, then reject any remaining ambiguity about field types, length, or implementation. Dynamic calls or function references with unresolved instances require a named monomorphic wrapper.
+
+| Input with a resolved instance and shape | Output |
+|---|---|
+| `result:all({})` | `{ok,{}}` |
+| `result:all({{ok,7}})` | `{ok,{7}}` |
+| `result:all({{ok,7},{ok,<<65>>},{ok,ready}})` | `{ok,{7,<<65>>,ready}}` |
+| `result:all({{error,a},{ok,7},{error,b}})` | `{error,a}`. Select the leftmost error. Every input element has already been evaluated once in order |
+| `sequence({})` with expected type `option({})` or `result({})` | `{some,{}}` or `{ok,{}}`, respectively, as determined by `M:pure({})` |
+
+`tuple_all/1` accepts only resolved types that satisfy the unary Result contract above. For a nonempty tuple, `tuple_sequence/1` uses `pure/1` to lift a constructor function that takes one field at a time, then combines the fields in order using `ap/2`. The selected Applicative determines how to combine errors. The compiler generates intermediate signatures from the fields and result, then rechecks them. V2.2 and later retain length and shape obligations. V2.3 supports dependent fields and recursion over sequences. V2.4 can verify round-trip and first-error properties for any finite length.
+
+## Expansion does not transfer unique fields
+
+An input with no explicit permission in this chapter only borrows the restricted resources it contains. The function `id/1` cannot return ownership of a borrowed resource, and `all/1` cannot move a borrowed field. Define a separate checked version when ownership must transfer.
+
+```erlang
+-spec all_owned(unique(ebi:tuple_map(result, Ts))) -> result(Ts).
+all_owned(Xs) -> ebi:tuple_all(Xs).
+```
+
+On success, transfer each field once. On error or exception, clean up acquired resources that have yet to be delivered, including successful fields already received after the first error in field order. Leave fields that the operation has yet to acquire in place and do not destroy them. A resource-aware `sequence/1` must also declare explicitly that it takes ownership of the aggregate. The behavior, implementation, wrapper, and intermediate callbacks must each declare ownership wherever they take it, as in `fun((unique(A)) -> M(B))`. Check skipped, repeated, and retained callbacks against their actual contracts. Creating a wrapper can incur a separate cost. [The transfer itself requires no additional allocation](05-ownership.md).

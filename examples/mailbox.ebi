@@ -1,0 +1,23 @@
+-module(mailbox).
+-export([main/0]).
+
+-spec loop(integer()) -> ok.
+loop(State) ->
+    receive
+        {add, N} when is_integer(N) -> loop(State + N);
+        {read, Sender} when is_pid(Sender) ->
+            Sender ! {value, State},
+            loop(State);
+        stop -> ok
+    end.
+
+-spec main() -> integer() | timeout.
+main() ->
+    Pid = spawn(fun() -> loop(0) end),
+    Pid ! {add, 42},
+    Pid ! {read, self()},
+    Pid ! stop,
+    receive
+        {value, X} when is_integer(X) -> X
+    after 1000 -> timeout
+    end.

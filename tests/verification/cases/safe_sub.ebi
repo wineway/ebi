@@ -1,0 +1,8 @@
+-module(safe_sub).
+-export([main/0]).
+-total([main/0]).
+-proof([cancel/1]).
+-spec cancel(ebi:nat(N)) -> ebi:eq(ebi:sub(ebi:add(N,1),1),N).
+cancel(_) -> ebi:auto().
+-spec main() -> ebi:nat().
+main() -> cancel(2), 42.

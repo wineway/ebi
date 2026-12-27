@@ -1,0 +1,129 @@
+-module(cells).
+-export([cross/0, byte/2, automatic/0, ignored/0, dropped/0, unwind/1, effect/1,
+         mixed/1, explicit/2, record/0, recover/0, init_failure/0, versions/0, failed_match/0, forward/0]).
+-record(sample, {tag :: u8(), count :: u32()}).
+-layout(sample, native).
+
+-spec cross() -> {u32(), u32(), u32()}.
+cross() ->
+    {ok, C} = cell_owner:make(),
+    X = cell_owner:read(C),
+    ok = cell_owner:write(C, 42),
+    Y = cell_owner:read(C),
+    C := cell_owner:replace(C, 43),
+    {X, Y, ebi_heap:take(C)}.
+
+-spec byte(u8(), u8()) -> {u8(), u8()}.
+byte(X, Y) ->
+    {ok, C} = ebi_heap:alloc(X),
+    First = ebi_heap:load(C),
+    ok = ebi_heap:store(C, Y),
+    Last = ebi_heap:load(C),
+    ok = ebi_heap:free(C),
+    {First, Last}.
+
+-spec automatic() -> ok.
+automatic() ->
+    {ok, C} = cell_owner:make(),
+    ebi_heap:store(C, 0).
+
+-spec ignored() -> ok.
+ignored() -> cell_owner:make(), ok.
+
+-spec dropped() -> ok | u32() | {error, atom()}.
+dropped() ->
+    maybe
+        {ok, C} ?= cell_owner:make(),
+        41 ?= ebi_heap:load(C),
+        ok
+    end.
+
+-spec unwind(atom()) -> u32().
+unwind(When) ->
+    {ok,C} = cell_owner:make(),
+    C := cell_owner:checked(C, case When of before_entry -> error(before_entry);
+                                           in_call -> 0;
+                                           _ -> 1 end),
+    try ebi_heap:take(C)
+    after
+        case When of after_take -> error(after_take); _ -> ok end
+    end.
+
+-spec mark(atom(), u32()) -> u32().
+mark(Tag, X) -> self() ! Tag, X.
+
+-spec effect(atom()) -> {ok, u32()} | {error, atom()}.
+effect(When) ->
+    maybe
+        {ok,C} ?= ebi_heap:alloc(mark(initial, case When of init_error -> error(init_error);
+                                                          _ -> 41 end)),
+        ok = ebi_heap:store(C, mark(next, case When of store_error -> error(store_error);
+                                                      _ -> 42 end)),
+        {ok, ebi_heap:take(C)}
+    end.
+
+-spec mixed(u32()) -> {u32(), binary() | atom()}.
+mixed(N) ->
+    {ok, C} = ebi_heap:alloc(N),
+    V = case ebi_mem:alloc(1) of
+        {ok,B} -> ebi_mem:freeze(B);
+        {error,Reason} -> Reason
+    end,
+    {ebi_heap:take(C), V}.
+
+-spec explicit(u32(), u32()) -> {ok, {u32(), u32()}} | {error, atom()}.
+explicit(Initial, Next) ->
+    case ebi_heap:alloc(Initial) of
+        {ok, C} ->
+            Before = ebi_heap:load(C),
+            C1 = cell_owner:replace(C, Next),
+            {ok, {Before, ebi_heap:take(C1)}};
+        Error -> Error
+    end.
+
+-spec record() -> {#sample{}, #sample{}}.
+record() ->
+    S = #sample{tag = 1, count = 41},
+    {ok, C} = ebi_heap:alloc(S),
+    Snapshot = ebi_heap:load(C),
+    ebi_heap:store(C, Snapshot#sample{count = 42}),
+    {Snapshot, ebi_heap:take(C)}.
+
+-spec recover() -> #sample{}.
+recover() ->
+    {ok,C} = ebi_heap:alloc(#sample{tag = 1, count = 41}),
+    try ebi_heap:store(C, error(before_store))
+    catch error:before_store -> ok end,
+    ebi_heap:take(C).
+
+-spec failing() -> {ok, ebi_heap:cell(#sample{})} | {error,atom()}.
+failing() -> ebi_heap:alloc(error(before_alloc)).
+
+-spec init_failure() -> ok.
+init_failure() -> failing(), ok.
+
+-spec versions() -> binary().
+versions() ->
+    {ok, B} = ebi_mem:alloc(1),
+    B := set(B, <<41>>),
+    B := set(B, <<42>>),
+    ebi_mem:freeze(B).
+
+-spec set(unique(buffer()), binary()) -> buffer().
+set(B, Data) -> ok = ebi_mem:write(B, 0, Data), B.
+
+-spec failed_match() -> ok.
+failed_match() ->
+    {ok, B} = ebi_mem:alloc(1),
+    B := set(B, <<1,2>>),
+    ebi_mem:free(B).
+
+-spec identity() -> {ok, cell_owner:counter()} | {error, atom()}.
+identity() -> maybe {ok,_} ?= cell_owner:make() end.
+
+-spec forward() -> u32() | {error, atom()}.
+forward() ->
+    maybe
+        {ok, C} ?= identity(),
+        ebi_heap:take(C)
+    end.

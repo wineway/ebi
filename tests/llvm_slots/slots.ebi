@@ -1,0 +1,104 @@
+-module(slots).
+-export([chain/2, by_case/3, by_if/3, spin/3, exchange/3, sum/3, nested/2, finish/3, fault/3]).
+-type point() :: {byte(),byte()}.
+
+-spec make(byte(),byte()) -> local(point()).
+make(X,Y) -> P = stack:hint({X,Y}), Q = P, Q.
+
+-spec reverse(byte(),byte()) -> local(point()).
+reverse(X,Y) -> make(Y,X).
+
+-spec forward(byte(),byte()) -> local(point()).
+forward(X,Y) -> P = reverse(X,Y), Q = P, Q.
+
+-spec chain(byte(),byte()) -> 0..65535.
+chain(X,Y) -> {A,B} = forward(X,Y), A * 256 + B.
+
+-spec case_point(boolean(),byte(),byte()) -> local(point()).
+case_point(Flag,X,Y) ->
+    case Flag of
+        true -> stack:hint({X,Y});
+        false -> forward(X,Y)
+    end.
+
+-spec by_case(boolean(),byte(),byte()) -> 0..65535.
+by_case(F,X,Y) -> {A,B} = case_point(F,X,Y), A * 256 + B.
+
+-spec if_point(boolean(),byte(),byte()) -> local(point()).
+if_point(Flag,X,Y) ->
+    if
+        Flag -> forward(X,Y);
+        true -> stack:hint({X,Y})
+    end.
+
+-spec by_if(boolean(),byte(),byte()) -> 0..65535.
+by_if(F,X,Y) -> {A,B} = if_point(F,X,Y), A * 256 + B.
+
+-spec rotate(u32(),byte(),byte()) -> local(point()).
+rotate(0,X,Y) -> stack:hint({X,Y});
+rotate(N,X,Y) when N > 0 -> rotate(N-1,Y,X).
+
+-spec spin(u32(),byte(),byte()) -> 0..65535.
+spin(N,X,Y) -> {A,B} = rotate(N,X,Y), A * 256 + B.
+
+-spec swap(u32(),byte(),byte()) -> local(point()).
+swap(0,X,Y) -> make(X,Y);
+swap(N,X,Y) when N > 0 ->
+    Temp = stack:hint({Y,X}),
+    {A,B} = Temp,
+    swap(N-1,A,B).
+
+-spec exchange(u32(),byte(),byte()) -> 0..65535.
+exchange(N,X,Y) -> {A,B} = swap(N,X,Y), A * 256 + B.
+
+-spec a(u32(),byte(),byte()) -> local(point()).
+a(0,X,Y) -> stack:hint({X,Y});
+a(N,X,Y) when N > 0 ->
+    Temp = stack:hint({Y,X}),
+    {A,B} = Temp,
+    b(N-1,A,B).
+
+-spec b(u32(),byte(),byte()) -> local(point()).
+b(0,X,Y) -> stack:hint({X,Y});
+b(N,X,Y) when N > 0 -> a(N-1,Y,X).
+
+-spec sum(u32(),byte(),byte()) -> 0..65535.
+sum(N,X,Y) -> {A,B} = a(N,X,Y), A * 256 + B.
+
+-spec two_live(byte(),byte()) -> local(point()).
+two_live(X,Y) ->
+    Temp = make(X,Y),
+    {A,B} = Temp,
+    Answer = forward(A,B),
+    {C,_} = Temp,
+    _ = 100 div C,
+    Answer.
+
+-spec nested(byte(),byte()) -> 0..65535.
+nested(X,Y) -> {A,B} = two_live(X,Y), A * 256 + B.
+
+-spec protected(byte(),byte(),byte()) -> local(point()).
+protected(X,Y,D) ->
+    try forward(X,Y)
+    after
+        Temp = stack:hint({D,X}),
+        {Divisor,_} = Temp,
+        _ = 1 div Divisor,
+        ok
+    end.
+
+-spec finish(byte(),byte(),byte()) -> 0..65535.
+finish(X,Y,D) -> {A,B} = protected(X,Y,D), A * 256 + B.
+
+-spec construct(byte(),byte(),byte()) -> local(point()).
+construct(X,Y,D) ->
+    try
+        _ = 1 div D,
+        forward(X,Y)
+    after
+        _ = stack:hint({X,Y}),
+        ok
+    end.
+
+-spec fault(byte(),byte(),byte()) -> 0..65535.
+fault(X,Y,D) -> {A,B} = construct(X,Y,D), A * 256 + B.

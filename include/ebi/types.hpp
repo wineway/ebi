@@ -1,0 +1,73 @@
+#pragma once
+
+#include "ebi/source.hpp"
+
+#include <gmpxx.h>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+
+namespace ebi {
+// Syntax types and resolved types share their tree shape. Names are resolved
+// before checking. Value variables and computations remain explicit in Core.
+enum class K {
+    Name, Var, Meta, Value, Level, Any, Bottom, Atom, Literal, Integer, Range,
+    Float, Binary, Bits, Pid, Port, Reference, Map, Tuple, Product, Nil, List,
+    Cons, Fun, Union, Difference, Hkt, Record, Adt, Vector, Fin, Val, Nat, Index, App, Calc,
+    Universe, Prop, Predicate, Pi, Sigma, Constructor
+};
+struct Type;
+struct LayoutSpec;
+using Ty = std::shared_ptr<const Type>;
+using Types = std::vector<Ty>;
+using Subst = std::map<std::string, Ty>;
+struct Type {
+    K kind;
+    std::string name;
+    Types args;
+    std::string module;
+    Loc loc;
+    std::shared_ptr<const LayoutSpec> layout;
+    // Expanded aliases retain the declaration that supplied a constructor.
+    // A union of heads records incompatible origins at a control-flow join.
+    // Structural subtyping still compares their actual value domains.
+    Ty application;
+};
+Ty ty(K kind, std::string name = {}, Types args = {}, std::string module = {}, Loc loc = {});
+Ty withArgs(const Ty& type, Types args);
+Ty withLayout(const Ty& type, std::shared_ptr<const LayoutSpec> layout);
+Ty withApplication(const Ty& type, const Ty& application);
+Ty atom(const std::string& value);
+Ty integer(const mpz_class& value);
+Ty range(std::optional<mpz_class> lo, std::optional<mpz_class> hi);
+Ty natural();
+Ty boolean();
+Ty list(const Ty& item);
+Ty function(Types inputs, Ty result);
+Ty value(std::string name);
+Ty calc(const std::string& op, Types args);
+Ty substitute(const Ty& t, const Subst& map);
+Ty erasedType(const Ty& t);
+Ty base(const Ty& t);
+Ty itemType(const Ty& t);
+Ty lengthOf(const Ty& t);
+Ty unionOf(Types items, Loc loc = {});
+Ty meet(const Ty& a, const Ty& b);
+Ty subtract(const Ty& a, const Ty& b);
+bool subtype(const Ty& a, const Ty& b);
+bool equal(const Ty& a, const Ty& b);
+// Additional representation checks at explicit native record boundaries.
+bool hasNativeRecord(const Ty& t);
+bool preservesRecords(const Ty& actual, const Ty& required);
+Ty requiredMapField(const Ty& map, const Ty& key);
+bool contains(const Ty& t, K kind);
+bool dependent(const Ty& t);
+bool ghost(const Ty& t);
+bool simpleInt(const Ty& t);
+std::optional<mpz_class> lower(const Ty& t);
+std::optional<mpz_class> upper(const Ty& t);
+std::string show(const Ty& t);
+std::string display(const Types& types, std::string_view sep = ", ");
+std::string witness(const Ty& t);
+}

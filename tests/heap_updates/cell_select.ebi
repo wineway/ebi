@@ -1,0 +1,118 @@
+-module(cell_select).
+-export([record/1, guarded/3, conditional/2, branch/2, consume/2, signed/2, joined/1,
+         after_case/2, nested/2, patterned/1, tagged_record/1]).
+-record(sample,{tag :: u8(), count :: u32()}).
+-layout(sample,native).
+-record(ok,{n :: u32()}).
+-layout(ok,native).
+
+-spec record(boolean()) -> {ok, #sample{}} | {error, atom()}.
+record(B) ->
+    X = case B of
+            true -> #sample{tag=1,count=41};
+            false -> #sample{tag=2,count=42}
+        end,
+    case ebi_heap:alloc(X) of
+        {error,Why} -> {error,Why};
+        {ok,C} ->
+            Y = if
+                    B -> ebi_heap:load(C);
+                    true -> #sample{tag=255,count=4294967295}
+                end,
+            ok = ebi_heap:store(C,Y),
+            {ok,ebi_heap:take(C)}
+    end.
+
+-spec guarded(boolean(), u32(), u32()) -> u32().
+guarded(B,A,N) ->
+    V = case B of true -> A; false -> N end,
+    {ok,C} = ebi_heap:alloc(V),
+    X = case ebi_heap:load(C) of
+            K when 8 div K > 1 ->
+                ok = ebi_heap:store(C,N),
+                A;
+            _ -> N
+        end,
+    ok = ebi_heap:store(C,X),
+    ebi_heap:take(C).
+
+-spec conditional(u32(), u32()) -> u32().
+conditional(A,N) ->
+    {ok,C} = ebi_heap:alloc(A),
+    X = maybe
+            0 ?= ebi_heap:load(C),
+            ok = ebi_heap:store(C,N),
+            R = ebi_heap:load(C),
+            R
+        end,
+    R = X,
+    ok = ebi_heap:store(C,R),
+    ebi_heap:take(C).
+
+-spec branch(boolean(), u32()) -> u32().
+branch(B,N) ->
+    {ok,C} = ebi_heap:alloc(N),
+    X = case B of
+            true -> 0 = ebi_heap:load(C), N;
+            false -> N
+        end,
+    ok = ebi_heap:store(C,X),
+    ebi_heap:take(C).
+
+-spec consume(boolean(), u32()) -> u32().
+consume(B,N) ->
+    {ok,C} = ebi_heap:alloc(N),
+    X = case B of true -> ebi_heap:take(C); false -> ebi_heap:take(C) end,
+    X.
+
+-spec signed(boolean(), u8()) -> -1..255.
+signed(B,N) ->
+    N := if B -> -1; true -> N end,
+    N.
+
+-spec joined(boolean()) -> u32().
+joined(B) ->
+    A = case B of true -> Y=7, 5; false -> Y=20, 10 end,
+    A+Y.
+
+-spec after_case(boolean(), u32()) -> u32().
+after_case(B,N) ->
+    {ok,C} = ebi_heap:alloc(N),
+    try
+        V = case B of
+                true -> 0 = ebi_heap:load(C), N;
+                false -> N
+            end,
+        ok = ebi_heap:store(C,V),
+        ebi_heap:load(C)
+    after
+        ebi_heap:free(C)
+    end.
+
+-spec nested(boolean(), u32()) -> u32().
+nested(B,N) ->
+    {ok,C} = ebi_heap:alloc(N),
+    ok = ebi_heap:store(C,case B of
+                               true -> if N =:= 0 -> 255; true -> N end;
+                               false -> 0
+                           end),
+    ebi_heap:take(C).
+
+-spec patterned(boolean()) -> #sample{}.
+patterned(B) ->
+    X = case B of
+            true -> #sample{tag=1,count=41};
+            false -> #sample{tag=2,count=42}
+        end,
+    R = maybe
+            #sample{tag=1} ?= X,
+            #sample{tag=3,count=43}
+        end,
+    {ok,C} = ebi_heap:alloc(R),
+    ebi_heap:take(C).
+
+-spec tagged_record(boolean()) -> u32().
+tagged_record(B) ->
+    X = case B of true -> #ok{n=3}; false -> #ok{n=9} end,
+    {ok,C} = ebi_heap:alloc(X),
+    (ebi_heap:take(C))#ok.n.

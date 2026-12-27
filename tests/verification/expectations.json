@@ -1,0 +1,469 @@
+{
+  "alias_l": {
+    "sha256": "6379d1da6cd3319db8f111fb845389fa3af0cf5ca40e11b3e720410d768c8803",
+    "goals": [
+      "alias_l.ebi:3:18 alias_l:left/1 proposition (N : non_neg_integer()) ebi:add(0, N) = N in definition alias_l:left/1"
+    ],
+    "errors": [
+      "alias_l.ebi:5:12: error: E_REFL"
+    ]
+  },
+  "alias_r": {
+    "sha256": "a66f84edb617784489a8724306afbe07eac1316c3fae70fb403bcd4ed9493d46",
+    "goals": [
+      "alias_r.ebi:3:18 alias_r:left/1 proposition (N : non_neg_integer()) ebi:add(N, 0) = N in definition alias_r:left/1"
+    ]
+  },
+  "at_auto": {
+    "sha256": "b7b9340f269145cd622b64ca6264590dd94347cb25486407ab9f352df6600fbe",
+    "goals": [
+      "at_use.ebi:3:52 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:3:36",
+      "at_use.ebi:6:24 at_use:f/1 proposition (N : non_neg_integer()) ebi:add(0, N) = N value=7"
+    ]
+  },
+  "at_bound": {
+    "sha256": "81045a1819f9dcd8a10459f6ef08f4a1b01adcc1e0429c98e60469318ad90f91",
+    "goals": [
+      "at_use.ebi:3:52 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:3:36",
+      "at_use.ebi:6:31 at_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:add(0, N) = N value=10"
+    ],
+    "errors": [
+      "at_use.ebi:6:31: error: E_REFL"
+    ]
+  },
+  "at_false": {
+    "sha256": "8192444c01751697ea90b3a8d830337f198dd28243f51f6e58479ad8fd52d555",
+    "goals": [
+      "at_use.ebi:3:52 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:3:36",
+      "at_use.ebi:6:24 at_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:add(1, N) = N value=7"
+    ],
+    "errors": [
+      "at_use.ebi:6:24: error: E_REFL"
+    ]
+  },
+  "at_formal": {
+    "sha256": "acbbb7ab335b5c59c2d2476bf374089678074fc4109b49f8947614369f34eee7",
+    "goals": [
+      "at_use.ebi:3:63 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [ebi:add(0, X) = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:3:36",
+      "at_use.ebi:6:20 at_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:add(0, N) = N value=5"
+    ],
+    "errors": [
+      "at_use.ebi:6:20: error: E_REFL"
+    ]
+  },
+  "at_length": {
+    "sha256": "98ccf090bdac839e3e2f74600e86b3f15e7dbbe03ea2b8487fb8ab6db7030b62",
+    "goals": [
+      "checked.ebi:3:52 checked:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition checked:same/3 fact[0]@checked.ebi:3:36",
+      "checked.ebi:6:43 checked:f/1 explicit reflexivity (N : non_neg_integer()) (v2 : ebi:vec(N, integer())) ebi:add(0, ebi:length(ebi:val(v2, ebi:vec(N, integer())))) = ebi:length(ebi:val(v2, ebi:vec(N, integer()))) value=9"
+    ],
+    "errors": [
+      "checked.ebi:6:43: error: E_REFL"
+    ]
+  },
+  "at_mul": {
+    "sha256": "e30074e310aa12e2a84cb8b207c3ab9d51ada9e5a37a7321aef7b65002414c1a",
+    "goals": [
+      "at_use.ebi:3:52 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:3:36",
+      "at_use.ebi:6:24 at_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:mul(N, 1) = N value=7"
+    ],
+    "errors": [
+      "at_use.ebi:6:24: error: E_REFL"
+    ]
+  },
+  "at_mul_total": {
+    "sha256": "c8526432f54669d07f63728ffead109d1991702ae340433e12b633b9c681cd01",
+    "goals": [
+      "at_use.ebi:4:52 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:4:36",
+      "at_use.ebi:7:24 at_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:mul(N, 1) = N in definition at_use:f/1 value=7"
+    ],
+    "errors": [
+      "at_use.ebi:7:24: error: E_REFL"
+    ]
+  },
+  "at_right": {
+    "sha256": "ade6ad10409c901b4b11347c3b6297fecb1f416d5d4b796c937ddb26843e74b8",
+    "goals": [
+      "at_use.ebi:3:52 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:3:36",
+      "at_use.ebi:6:24 at_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:add(N, 0) = N value=7"
+    ]
+  },
+  "at_total": {
+    "sha256": "2cfa9206e1949b6bef5f2148f4a1c2584bbe6b9d6d6ebd76cb2945c26d1de908",
+    "goals": [
+      "at_use.ebi:4:52 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:4:36",
+      "at_use.ebi:7:24 at_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:add(0, N) = N in definition at_use:f/1 value=7"
+    ],
+    "errors": [
+      "at_use.ebi:7:24: error: E_REFL"
+    ]
+  },
+  "at_use": {
+    "sha256": "b356eb2d10687d9f7ca988c76f8dc59bdb347b3ac32e100c9a1135e233dff623",
+    "goals": [
+      "at_use.ebi:3:52 at_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition at_use:same/3 fact[0]@at_use.ebi:3:36",
+      "at_use.ebi:6:24 at_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:add(0, N) = N value=7"
+    ],
+    "errors": [
+      "at_use.ebi:6:24: error: E_REFL"
+    ]
+  },
+  "at_value": {
+    "sha256": "f8567caf3b9aaeb3bc9a7fd05bc0ad9cfa638fcba206e3bde85c66f61c3b4fdc",
+    "goals": [
+      "at_value.ebi:6:24 at_value:f/1 explicit reflexivity (N : non_neg_integer()) ebi:add(0, N) = N value=7"
+    ],
+    "errors": [
+      "at_value.ebi:6:24: error: E_REFL"
+    ]
+  },
+  "at_value_total": {
+    "sha256": "e4b93c0e7eea3fd1d09e74ef9fa0769cce9998f9bfb60df99719dc0e0e940d48",
+    "goals": [
+      "at_value.ebi:6:24 at_value:f/1 explicit reflexivity (N : non_neg_integer()) ebi:add(0, N) = N in definition at_value:f/1 value=7"
+    ],
+    "errors": [
+      "at_value.ebi:6:24: error: E_REFL"
+    ]
+  },
+  "call_total": {
+    "sha256": "056079610907c138972e8b5316b58fee82323565167cfafa43fa41c0ae9d12e1",
+    "goals": [
+      "call_use.ebi:3:52 call_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition call_use:same/3 fact[0]@call_use.ebi:3:36",
+      "call_use.ebi:7:14 call_use:keep/1 (N : non_neg_integer()) ebi:add(0, N) = ebi:add(0, N) in definition call_use:keep/1 value=9",
+      "call_use.ebi:9:26 call_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:app(call_use:keep, N) = N in definition call_use:f/1 value=6"
+    ],
+    "errors": [
+      "call_use.ebi:9:26: error: E_REFL"
+    ]
+  },
+  "call_use": {
+    "sha256": "b9d6b6e19ceb2d62f541fd47adc5f0fd3af177767096331f8fb1d9b53e8bcad3",
+    "goals": [
+      "call_use.ebi:3:52 call_use:same/3 proposition (X : non_neg_integer()) (Y : non_neg_integer()) [X = Y] X = Y in definition call_use:same/3 fact[0]@call_use.ebi:3:36",
+      "call_use.ebi:7:14 call_use:keep/1 (N : non_neg_integer()) ebi:add(0, N) = ebi:add(0, N) in definition call_use:keep/1 value=9",
+      "call_use.ebi:9:26 call_use:f/1 explicit reflexivity (N : non_neg_integer()) ebi:app(call_use:keep, N) = N value=6"
+    ],
+    "errors": [
+      "call_use.ebi:9:26: error: E_REFL"
+    ]
+  },
+  "direct": {
+    "sha256": "de8742e21e8b282f36cc947a4c4130be0f5b6be5e6fea88cd022073a8535be8a",
+    "goals": [
+      "direct.ebi:3:14 direct:keep/1 (N : non_neg_integer()) N = ebi:add(0, N) value=2"
+    ]
+  },
+  "direct_guard": {
+    "sha256": "261fbb6b24db3a0b67674c98d86fb2b4c585d7309118f9634cb3fe458b9a8e87",
+    "goals": [
+      "direct_guard.ebi:5:40 direct_guard:within/2 (I : non_neg_integer()) (N : non_neg_integer()) [N > ebi:add(0, I)] I < N value=13 binding=3 fact[0]@direct_guard.ebi:5:24 value=10 binding=2"
+    ]
+  },
+  "m_first": {
+    "sha256": "7dd9eaeebf380e62962580a2d0c2c03f56e2f26dd68ea097e1f4d562fbece157",
+    "goals": [
+      "bounds.ebi:3:77 bounds:bound/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I < N in definition bounds:bound/3 bound@bounds.ebi:3:48 bound@bounds.ebi:3:61 fact[0]@bounds.ebi:3:37"
+    ],
+    "errors": [
+      "bounds.ebi:4:19: error: E_PROOF"
+    ]
+  },
+  "member_mn_ordinary_000": {
+    "sha256": "92b3286f8404ecb1e9ef85210e44a963814f7a71658d6f60c5f8e690ebda93d3",
+    "goals": [
+      "checked.ebi:4:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I = I in definition checked:member/3 bound@checked.ebi:4:49 bound@checked.ebi:4:62 fact[0]@checked.ebi:4:38",
+      "checked.ebi:7:24 checked:main/0 0 < 0 ∨ 0 < 0 value=4 bound@checked.ebi:4:49 bound@checked.ebi:4:62"
+    ],
+    "errors": [
+      "checked.ebi:7:24: error: E_INDEX_EVIDENCE"
+    ]
+  },
+  "member_mn_ordinary_010": {
+    "sha256": "6cd5bb43dc228e24e19aa1ad7a46cb8d20944cecc90d671d93f8d397fd6a4750",
+    "goals": [
+      "checked.ebi:4:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I = I in definition checked:member/3 bound@checked.ebi:4:49 bound@checked.ebi:4:62 fact[0]@checked.ebi:4:38",
+      "checked.ebi:7:24 checked:main/0 0 < 1 ∨ 0 < 0 value=4 bound@checked.ebi:4:49 bound@checked.ebi:4:62"
+    ]
+  },
+  "member_mn_ordinary_100": {
+    "sha256": "c8a0e035e5487015c6c153cb443b453ef706c2037cad6abf376d65612de40874",
+    "goals": [
+      "checked.ebi:4:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I = I in definition checked:member/3 bound@checked.ebi:4:49 bound@checked.ebi:4:62 fact[0]@checked.ebi:4:38",
+      "checked.ebi:7:24 checked:main/0 0 < 0 ∨ 0 < 1 value=4 bound@checked.ebi:4:49 bound@checked.ebi:4:62"
+    ]
+  },
+  "member_mn_ordinary_111": {
+    "sha256": "75e94993a23198030011019983d1760806e094019234a0e004fd65afa39dce65",
+    "goals": [
+      "checked.ebi:4:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I = I in definition checked:member/3 bound@checked.ebi:4:49 bound@checked.ebi:4:62 fact[0]@checked.ebi:4:38",
+      "checked.ebi:7:24 checked:main/0 1 < 1 ∨ 1 < 1 value=4 bound@checked.ebi:4:49 bound@checked.ebi:4:62"
+    ],
+    "errors": [
+      "checked.ebi:7:24: error: E_INDEX_EVIDENCE"
+    ]
+  },
+  "member_mn_total_000": {
+    "sha256": "ba3d08c5c66b72fd54e082fd427ee2a021aa910851d4dbb902defbbfcc55a644",
+    "goals": [
+      "checked.ebi:5:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I = I in definition checked:member/3 bound@checked.ebi:5:49 bound@checked.ebi:5:62 fact[0]@checked.ebi:5:38",
+      "checked.ebi:8:24 checked:main/0 0 < 0 ∨ 0 < 0 in definition checked:main/0 value=4 bound@checked.ebi:5:49 bound@checked.ebi:5:62"
+    ],
+    "errors": [
+      "checked.ebi:8:24: error: E_INDEX_EVIDENCE"
+    ]
+  },
+  "member_mn_total_010": {
+    "sha256": "f6a2792c32386323661c170b1313230262f376af227c313aaaaf4a4af225ceb7",
+    "goals": [
+      "checked.ebi:5:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I = I in definition checked:member/3 bound@checked.ebi:5:49 bound@checked.ebi:5:62 fact[0]@checked.ebi:5:38",
+      "checked.ebi:8:24 checked:main/0 0 < 1 ∨ 0 < 0 in definition checked:main/0 value=4 bound@checked.ebi:5:49 bound@checked.ebi:5:62"
+    ],
+    "model": "42"
+  },
+  "member_mn_total_100": {
+    "sha256": "378aa218f2810e8c76195e6802ce43b8cd6f52139d533fc2a283a7dfea05576a",
+    "goals": [
+      "checked.ebi:5:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I = I in definition checked:member/3 bound@checked.ebi:5:49 bound@checked.ebi:5:62 fact[0]@checked.ebi:5:38",
+      "checked.ebi:8:24 checked:main/0 0 < 0 ∨ 0 < 1 in definition checked:main/0 value=4 bound@checked.ebi:5:49 bound@checked.ebi:5:62"
+    ],
+    "model": "42"
+  },
+  "member_mn_total_111": {
+    "sha256": "d489f16e67f2b40f31a2ef6e77f745c70be9cda015cc495e18c6736c941cee93",
+    "goals": [
+      "checked.ebi:5:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I = I in definition checked:member/3 bound@checked.ebi:5:49 bound@checked.ebi:5:62 fact[0]@checked.ebi:5:38",
+      "checked.ebi:8:24 checked:main/0 1 < 1 ∨ 1 < 1 in definition checked:main/0 value=4 bound@checked.ebi:5:49 bound@checked.ebi:5:62"
+    ],
+    "errors": [
+      "checked.ebi:8:24: error: E_INDEX_EVIDENCE"
+    ]
+  },
+  "member_nm_ordinary_000": {
+    "sha256": "6723cfaa21c6709273a31c7d3f2140dbb40bd48e626e7bfcec475cdf906d8c86",
+    "goals": [
+      "checked.ebi:4:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I = I in definition checked:member/3 bound@checked.ebi:4:49 bound@checked.ebi:4:62 fact[0]@checked.ebi:4:38",
+      "checked.ebi:7:24 checked:main/0 0 < 0 ∨ 0 < 0 value=4 bound@checked.ebi:4:49 bound@checked.ebi:4:62"
+    ],
+    "errors": [
+      "checked.ebi:7:24: error: E_INDEX_EVIDENCE"
+    ]
+  },
+  "member_nm_ordinary_010": {
+    "sha256": "d707442dfd988728b137d67834ef7f43a0dbbf226689c72820c2ea8b47083dfc",
+    "goals": [
+      "checked.ebi:4:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I = I in definition checked:member/3 bound@checked.ebi:4:49 bound@checked.ebi:4:62 fact[0]@checked.ebi:4:38",
+      "checked.ebi:7:24 checked:main/0 0 < 0 ∨ 0 < 1 value=4 bound@checked.ebi:4:49 bound@checked.ebi:4:62"
+    ]
+  },
+  "member_nm_ordinary_100": {
+    "sha256": "11153ce8f7915bed35551338138e9d35dbe647fb8e246361aff8d7f3a75a029f",
+    "goals": [
+      "checked.ebi:4:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I = I in definition checked:member/3 bound@checked.ebi:4:49 bound@checked.ebi:4:62 fact[0]@checked.ebi:4:38",
+      "checked.ebi:7:24 checked:main/0 0 < 1 ∨ 0 < 0 value=4 bound@checked.ebi:4:49 bound@checked.ebi:4:62"
+    ]
+  },
+  "member_nm_ordinary_111": {
+    "sha256": "26cb9915552db9674ce543538964f0d8eb426d3ecc415a916df294ad52f8a260",
+    "goals": [
+      "checked.ebi:4:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I = I in definition checked:member/3 bound@checked.ebi:4:49 bound@checked.ebi:4:62 fact[0]@checked.ebi:4:38",
+      "checked.ebi:7:24 checked:main/0 1 < 1 ∨ 1 < 1 value=4 bound@checked.ebi:4:49 bound@checked.ebi:4:62"
+    ],
+    "errors": [
+      "checked.ebi:7:24: error: E_INDEX_EVIDENCE"
+    ]
+  },
+  "member_nm_total_000": {
+    "sha256": "8861426fad6405d23b68e929b4e1b8ee236cc948c02bff4993ebc254920d97ac",
+    "goals": [
+      "checked.ebi:5:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I = I in definition checked:member/3 bound@checked.ebi:5:49 bound@checked.ebi:5:62 fact[0]@checked.ebi:5:38",
+      "checked.ebi:8:24 checked:main/0 0 < 0 ∨ 0 < 0 in definition checked:main/0 value=4 bound@checked.ebi:5:49 bound@checked.ebi:5:62"
+    ],
+    "errors": [
+      "checked.ebi:8:24: error: E_INDEX_EVIDENCE"
+    ]
+  },
+  "member_nm_total_010": {
+    "sha256": "d5095c311a4139a9118c313c56baddbe752f5dfda2dc3748c158976f4e949e79",
+    "goals": [
+      "checked.ebi:5:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I = I in definition checked:member/3 bound@checked.ebi:5:49 bound@checked.ebi:5:62 fact[0]@checked.ebi:5:38",
+      "checked.ebi:8:24 checked:main/0 0 < 0 ∨ 0 < 1 in definition checked:main/0 value=4 bound@checked.ebi:5:49 bound@checked.ebi:5:62"
+    ],
+    "model": "42"
+  },
+  "member_nm_total_100": {
+    "sha256": "0528327862dffefdecdd9d61662220c6462572a970b3147ea7074fe65d04524b",
+    "goals": [
+      "checked.ebi:5:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I = I in definition checked:member/3 bound@checked.ebi:5:49 bound@checked.ebi:5:62 fact[0]@checked.ebi:5:38",
+      "checked.ebi:8:24 checked:main/0 0 < 1 ∨ 0 < 0 in definition checked:main/0 value=4 bound@checked.ebi:5:49 bound@checked.ebi:5:62"
+    ],
+    "model": "42"
+  },
+  "member_nm_total_111": {
+    "sha256": "0b7a5d19f48816c7622485850c18cf93b18f3c73fc05ac71393bd8597fdee1a9",
+    "goals": [
+      "checked.ebi:5:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I = I in definition checked:member/3 bound@checked.ebi:5:49 bound@checked.ebi:5:62 fact[0]@checked.ebi:5:38",
+      "checked.ebi:8:24 checked:main/0 1 < 1 ∨ 1 < 1 in definition checked:main/0 value=4 bound@checked.ebi:5:49 bound@checked.ebi:5:62"
+    ],
+    "errors": [
+      "checked.ebi:8:24: error: E_INDEX_EVIDENCE"
+    ]
+  },
+  "n_first": {
+    "sha256": "137e188fe8ee45ede4070f6b5b9448f50e6df32cfbae58265931ece349e7e7be",
+    "goals": [
+      "bounds.ebi:3:77 bounds:bound/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I < N in definition bounds:bound/3 bound@bounds.ebi:3:48 bound@bounds.ebi:3:61 fact[0]@bounds.ebi:3:37"
+    ],
+    "errors": [
+      "bounds.ebi:4:19: error: E_PROOF"
+    ]
+  },
+  "one": {
+    "sha256": "d965f2426fc5e547519a9689c14083cf1c50979f580f3131ff8e7faedffab077",
+    "goals": [
+      "one.ebi:3:28 one:wrong/1 proposition (N : non_neg_integer()) ebi:add(N, 1) = N in definition one:wrong/1"
+    ],
+    "errors": [
+      "one.ebi:4:13: error: E_PROOF"
+    ]
+  },
+  "plus_auto": {
+    "sha256": "3d055cbd133599cfb3fc8ad3b1aacf98532518dbe3d26b4acb5b4fd987e900d7",
+    "goals": [
+      "plus_auto.ebi:5:32 plus_auto:plus_zero/1 proposition (N : non_neg_integer()) ebi:add(0, N) = N in definition plus_auto:plus_zero/1"
+    ],
+    "model": "42"
+  },
+  "plus_l": {
+    "sha256": "a579240f13b67e1050094e7eae3bcc973f15ded222fe22e9131b8c3be5b42060",
+    "goals": [
+      "plus_l.ebi:5:32 plus_l:plus_zero/1 proposition (N : non_neg_integer()) ebi:add(0, N) = N in definition plus_l:plus_zero/1"
+    ],
+    "errors": [
+      "plus_l.ebi:6:17: error: E_REFL"
+    ]
+  },
+  "plus_r": {
+    "sha256": "5cfba076b17ee1becc450ee1f6ed415f6a6322166f1280868bc9e6c00919349b",
+    "goals": [
+      "plus_r.ebi:5:32 plus_r:plus_zero/1 proposition (N : non_neg_integer()) ebi:add(N, 0) = N in definition plus_r:plus_zero/1"
+    ],
+    "model": "42"
+  },
+  "prem_mn": {
+    "sha256": "a2071d5de8a2499e41dc3a6d714feecfb7c133ef59d5b5a82de7db59ca788741",
+    "goals": [
+      "premise.ebi:4:10 premise:test/3 indexSub premise (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I <= N bound@premise.ebi:3:47 bound@premise.ebi:3:60 fact[0]@premise.ebi:3:36",
+      "premise.ebi:4:24 premise:test/3 indexSub premise (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I <= N depends on #1 bound@premise.ebi:3:47 bound@premise.ebi:3:60 fact[0]@premise.ebi:3:36",
+      "premise.ebi:4:3 premise:test/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] ebi:sub(N, I) = ebi:sub(N, I) depends on #1 #2 in definition premise:test/3 bound@premise.ebi:3:47 bound@premise.ebi:3:60 fact[0]@premise.ebi:3:36"
+    ],
+    "errors": [
+      "premise.ebi:4:10: error: E_NAT_SUB",
+      "premise.ebi:4:24: error: E_NAT_SUB"
+    ]
+  },
+  "prem_nm": {
+    "sha256": "92451b55e5aff9d0cea409957a7a41db46ff094698df1ca2fee7f5e569368d73",
+    "goals": [
+      "premise.ebi:4:10 premise:test/3 indexSub premise (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I <= N bound@premise.ebi:3:47 bound@premise.ebi:3:60 fact[0]@premise.ebi:3:36",
+      "premise.ebi:4:24 premise:test/3 indexSub premise (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I <= N depends on #1 bound@premise.ebi:3:47 bound@premise.ebi:3:60 fact[0]@premise.ebi:3:36",
+      "premise.ebi:4:3 premise:test/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] ebi:sub(N, I) = ebi:sub(N, I) depends on #1 #2 in definition premise:test/3 bound@premise.ebi:3:47 bound@premise.ebi:3:60 fact[0]@premise.ebi:3:36"
+    ],
+    "errors": [
+      "premise.ebi:4:10: error: E_NAT_SUB",
+      "premise.ebi:4:24: error: E_NAT_SUB"
+    ]
+  },
+  "safe_sub": {
+    "sha256": "17a763833d1fe57226ac686a26cc3316f4856007dc5813427d62b4064c4c8101",
+    "goals": [
+      "safe_sub.ebi:5:36 safe_sub:cancel/1 indexSub premise (N : non_neg_integer()) 1 <= ebi:add(N, 1)",
+      "safe_sub.ebi:5:29 safe_sub:cancel/1 proposition (N : non_neg_integer()) ebi:sub(ebi:add(N, 1), 1) = N depends on #1 in definition safe_sub:cancel/1"
+    ],
+    "model": "42"
+  },
+  "sum_mn": {
+    "sha256": "ce67e47bee2379e1f1a1bbab682792bda031dc1efa67782a4953ad1b88006874",
+    "goals": [
+      "checked.ebi:3:78 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I < ebi:add(N, M) in definition checked:member/3 bound@checked.ebi:3:49 bound@checked.ebi:3:62 fact[0]@checked.ebi:3:38"
+    ]
+  },
+  "sum_nm": {
+    "sha256": "26702c1a9dc70465070ae5b660dc3c0406ff185cfa769e0f37167c0e95ed1d84",
+    "goals": [
+      "checked.ebi:3:78 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I < ebi:add(N, M) in definition checked:member/3 bound@checked.ebi:3:49 bound@checked.ebi:3:62 fact[0]@checked.ebi:3:38"
+    ]
+  },
+  "symbolic": {
+    "sha256": "7fea4dbddd72433dc20b230d7f43d89e31cc3e07ab90a2561abee798da5ea401",
+    "goals": [
+      "symbolic.ebi:5:38 symbolic:zero_sub/1 indexSub premise (N : non_neg_integer()) N <= 0",
+      "symbolic.ebi:5:31 symbolic:zero_sub/1 proposition (N : non_neg_integer()) ebi:sub(0, N) = 0 depends on #1 in definition symbolic:zero_sub/1"
+    ],
+    "errors": [
+      "symbolic.ebi:5:38: error: E_NAT_SUB"
+    ]
+  },
+  "union_first": {
+    "sha256": "8159e7b4a6da0a4894e5503311dde42e0e9f943ddc9573d48d87f514aea6cf27",
+    "goals": [
+      "growing.ebi:3:76 growing:bound/2 proposition (I : ebi:fin(N) | ebi:fin(ebi:add(N, 1))) (N : non_neg_integer()) [I < N ∨ I < ebi:add(N, 1)] I < N in definition growing:bound/2 bound@growing.ebi:3:36 bound@growing.ebi:3:49 fact[0]@growing.ebi:3:25"
+    ],
+    "errors": [
+      "growing.ebi:4:16: error: E_PROOF"
+    ]
+  },
+  "union_good": {
+    "sha256": "46b0f1b38a6a66e62aa30b8ab41ffe6b72a8525bd996deaa0a64f67902e5fb46",
+    "goals": [
+      "growing.ebi:3:76 growing:bound/2 proposition (I : ebi:fin(N) | ebi:fin(ebi:add(N, 1))) (N : non_neg_integer()) [I < N ∨ I < ebi:add(N, 1)] I <= N in definition growing:bound/2 bound@growing.ebi:3:36 bound@growing.ebi:3:49 fact[0]@growing.ebi:3:25"
+    ]
+  },
+  "union_good_reversed": {
+    "sha256": "6cc644bd017e95a169ca870040720ce24eb091ea88c2f250d641892d4b28e1ae",
+    "goals": [
+      "growing.ebi:3:76 growing:bound/2 proposition (I : ebi:fin(ebi:add(N, 1)) | ebi:fin(N)) (N : non_neg_integer()) [I < ebi:add(N, 1) ∨ I < N] I <= N in definition growing:bound/2 bound@growing.ebi:3:36 bound@growing.ebi:3:60 fact[0]@growing.ebi:3:25"
+    ]
+  },
+  "union_second": {
+    "sha256": "0c2ec522fd3712fb693b8059a4b1305e1602aba071c7078a2cc91812946d3d12",
+    "goals": [
+      "growing.ebi:3:76 growing:bound/2 proposition (I : ebi:fin(ebi:add(N, 1)) | ebi:fin(N)) (N : non_neg_integer()) [I < ebi:add(N, 1) ∨ I < N] I < N in definition growing:bound/2 bound@growing.ebi:3:36 bound@growing.ebi:3:60 fact[0]@growing.ebi:3:25"
+    ],
+    "errors": [
+      "growing.ebi:4:16: error: E_PROOF"
+    ]
+  },
+  "via_alias_mn": {
+    "sha256": "4525c3312f54658f227576fd516cf98e2d12f3e9dc9a483cdb5c612822b19302",
+    "goals": [
+      "checked.ebi:4:66 checked:member/3 proposition (I : ebi:fin(M) | ebi:fin(N)) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] I < N in definition checked:member/3 bound@checked.ebi:2:22 bound@checked.ebi:2:35 fact[0]@checked.ebi:4:38"
+    ],
+    "errors": [
+      "checked.ebi:5:18: error: E_PROOF"
+    ]
+  },
+  "via_alias_nm": {
+    "sha256": "575899c9c8a24f6b8844d6ee016e747f35b1586a3a434c469d2280191e5b4e7b",
+    "goals": [
+      "checked.ebi:4:66 checked:member/3 proposition (I : ebi:fin(N) | ebi:fin(M)) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] I < N in definition checked:member/3 bound@checked.ebi:2:22 bound@checked.ebi:2:35 fact[0]@checked.ebi:4:38"
+    ],
+    "errors": [
+      "checked.ebi:5:18: error: E_PROOF"
+    ]
+  },
+  "via_guard_mn": {
+    "sha256": "975a376a3fd9333cae467e1e652a1660ae9ff319cc7416b27dc2699c96b8767e",
+    "goals": [
+      "checked.ebi:5:35 checked:use/3 (I : non_neg_integer()) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] [I < N] I < N value=12 binding=3 bound@checked.ebi:4:46 bound@checked.ebi:4:59 fact[0]@checked.ebi:5:9 value=6 binding=3 fact[1]@checked.ebi:5:19 value=8 binding=3",
+      "checked.ebi:5:35 checked:use/3 (I : non_neg_integer()) (M : non_neg_integer()) (N : non_neg_integer()) [I < M ∨ I < N] [I < N] N = N value=12 binding=3 bound@checked.ebi:4:46 bound@checked.ebi:4:59 fact[0]@checked.ebi:5:9 value=6 binding=3 fact[1]@checked.ebi:5:19 value=8 binding=3"
+    ]
+  },
+  "via_guard_nm": {
+    "sha256": "5bea70506786f88a7f73a1c01c59278f910f70954d91f731cf72d56176dd90aa",
+    "goals": [
+      "checked.ebi:5:35 checked:use/3 (I : non_neg_integer()) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] [I < N] N = N value=12 binding=3 bound@checked.ebi:4:46 bound@checked.ebi:4:59 fact[0]@checked.ebi:5:9 value=6 binding=3 fact[1]@checked.ebi:5:19 value=8 binding=3",
+      "checked.ebi:5:35 checked:use/3 (I : non_neg_integer()) (M : non_neg_integer()) (N : non_neg_integer()) [I < N ∨ I < M] [I < N] I < N value=12 binding=3 bound@checked.ebi:4:46 bound@checked.ebi:4:59 fact[0]@checked.ebi:5:9 value=6 binding=3 fact[1]@checked.ebi:5:19 value=8 binding=3"
+    ]
+  }
+}

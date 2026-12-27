@@ -1,0 +1,21 @@
+-module(encoding).
+-export([encode/1,encode_case/1]).
+
+-spec encode(binary()) -> {ok, binary()} | {error, atom()}.
+encode(Data) ->
+    maybe
+        {ok, B} ?= ebi_mem:alloc(1),
+        ok ?= ebi_mem:write(B, 0, Data),
+        {ok, ebi_mem:freeze(B)}
+    end.
+
+-spec encode_case(binary()) -> {ok, binary()} | {error, atom()}.
+encode_case(Data) ->
+    case ebi_mem:alloc(1) of
+        {ok, B} ->
+            case ebi_mem:write(B, 0, Data) of
+                ok -> {ok, ebi_mem:freeze(B)};
+                Error -> Error
+            end;
+        Error -> Error
+    end.

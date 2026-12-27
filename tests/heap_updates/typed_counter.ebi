@@ -1,0 +1,16 @@
+-module(typed_counter).
+-export([swap/2, main/0]).
+
+-spec swap(u32(), u32()) -> {ok, {u32(), u32()}} | {error, atom()}.
+swap(Initial, Next) ->
+    case ebi_heap:alloc(Initial) of
+        {error, Reason} -> {error, Reason};
+        {ok, C} ->
+            Before = ebi_heap:load(C),
+            ok = ebi_heap:store(C, Next),
+            After = ebi_heap:take(C),
+            {ok, {Before, After}}
+    end.
+
+-spec main() -> {ok, {u32(), u32()}} | {error, atom()}.
+main() -> swap(41, 42).

@@ -1,0 +1,17 @@
+-module(bench_f32).
+-export([dot/2]).
+
+-spec dot(slice(N, f32()), slice(N, f32())) -> f32().
+dot(A, B) ->
+    {ok, Zero} = ebi_num:checked(f32, 0),
+    accumulate(A, B, 0, Zero).
+
+-spec accumulate(slice(f32()), slice(f32()), non_neg_integer(), f32()) -> f32().
+accumulate(A, B, I, Sum) ->
+    case ebi_slice:at(A, I) of
+        {error, bounds} -> Sum;
+        {ok, X} ->
+            {ok, Y} = ebi_slice:at(B, I),
+            Product = X * Y,
+            accumulate(A, B, I + 1, Sum + Product)
+    end.

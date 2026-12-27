@@ -1,0 +1,62 @@
+-module(vecslots).
+-export([first/0, tuple_byte/1, filled/1, ranged/1, byte_at/2, signed/1, real/1, empty/1,
+         local_length/1, aligned/1, seeded/1, seeded_empty/1]).
+
+-spec four() -> ebi:local(ebi:array(4, ebi:u32())).
+four() -> stack:hint(ebi_array:from_tuple({1, 2, 3, 4})).
+
+-spec first() -> ebi:u32().
+first() ->
+    A = four(),
+    ebi_array:get(A, 0).
+
+-spec four_bytes(u8()) -> local(array(4,u8())).
+four_bytes(X) -> stack:hint(ebi_array:from_tuple({1, X, 3, 4})).
+
+-spec tuple_byte(u8()) -> u8().
+tuple_byte(X) -> A = four_bytes(X), ebi_array:get(A, 1).
+
+-spec many(u16()) -> local(array(9,u16())).
+many(X) -> stack:hint(ebi_array:fill(9, X)).
+
+-spec filled(u16()) -> u16().
+filled(X) -> A = many(X), ebi_array:get(A, 8).
+
+-spec narrow(0..120) -> local(array(2,u8())).
+narrow(X) -> A = stack:hint(ebi_array:fill(2, X)), A.
+
+-spec ranged(0..120) -> u8().
+ranged(X) -> A = narrow(X), ebi_array:get(A, 1).
+
+-spec byte_array(u8()) -> local(array(257,u8())).
+byte_array(X) -> stack:hint(ebi_array:fill(257, X)).
+
+-spec byte_at(u8(), u16()) -> {ok,u8()} | {error,bounds}.
+byte_at(X, I) -> A = byte_array(X), ebi_array:at(A, I).
+
+-spec signed(i32()) -> i32().
+signed(X) -> A = stack:hint(ebi_array:fill(4, X)), ebi_array:get(A, 2).
+
+-spec real(f32()) -> f32().
+real(X) -> A = stack:hint(ebi_array:fill(3, X)), ebi_array:get(A, 2).
+
+-spec empty(u8()) -> 0..1.
+empty(X) -> A = stack:hint(ebi_array:fill(0, X)), ebi_array:length(A).
+
+-spec local_length(u16()) -> 0..255.
+local_length(X) -> A = stack:hint(ebi_array:fill(7, X)), ebi_array:length(A).
+
+-spec seed(u8()) -> u8().
+seed(X) -> A = stack:hint(ebi_array:fill(1, X)), ebi_array:get(A, 0).
+
+-spec seeded(u8()) -> u8().
+seeded(X) -> A = stack:hint(ebi_array:fill(8, seed(X))), ebi_array:get(A, 7).
+
+-spec seeded_empty(u8()) -> 0..1.
+seeded_empty(X) -> A = stack:hint(ebi_array:fill(0, seed(X))), ebi_array:length(A).
+
+-spec aligned(u8()) -> u64().
+aligned(X) ->
+    A = stack:hint(ebi_array:fill(1, X)),
+    B = four(),
+    ebi_array:get(A, 0) + ebi_array:get(B, 0).

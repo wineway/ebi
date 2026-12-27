@@ -1,0 +1,97 @@
+-module(parked).
+-export([wait/2, poll/2, timed/2, nested/2, fault/2, around/2, late/2,
+         tail/2, owned/2, vector/1, snapshot/0, probe/0]).
+-type point() :: {byte(), byte()}.
+
+-spec make_point(byte(), byte()) -> local(point()).
+make_point(X, Y) ->
+    P = stack:hint({X, Y}),
+    P.
+
+-spec wait(byte(), byte()) -> 0..510.
+wait(X, Y) ->
+    P = make_point(X, Y),
+    receive
+        ready -> {A, B} = P, A + B;
+        cancel -> 0
+    end.
+
+-spec poll(byte(), byte()) -> 0..510.
+poll(X, Y) ->
+    P = make_point(X, Y),
+    receive
+        ready -> {A, B} = P, A + B
+    after 0 -> 1
+    end.
+
+-spec timed(byte(), byte()) -> 0..510.
+timed(X, Y) ->
+    P = make_point(X, Y),
+    receive
+        ready -> 0
+    after 10 -> {A, B} = P, A + B
+    end.
+
+-spec nested(byte(), byte()) -> 0..65535.
+nested(X, Y) ->
+    P = make_point(X, Y),
+    receive
+        step ->
+            receive
+                finish -> {A, B} = P, A * 256 + B;
+                cancel -> 0
+            end
+    end.
+
+-spec fault(byte(), byte()) -> byte().
+fault(X, Y) ->
+    P = make_point(X, Y),
+    receive ready -> {A, B} = P, A div B end.
+
+-spec synchronous(byte(), byte()) -> 0..510.
+synchronous(X, Y) ->
+    Temp = stack:hint({X, Y}),
+    {A, B} = Temp,
+    A + B.
+
+-spec around(byte(), byte()) -> 0..1020.
+around(X, Y) ->
+    P = make_point(X, Y),
+    First = synchronous(X, Y),
+    receive
+        ready -> {A, B} = P, First + synchronous(B, A)
+    end.
+
+-spec late(byte(), byte()) -> 0..1020.
+late(X, Y) ->
+    P = make_point(X, Y),
+    receive ready -> N = synchronous(X, Y), {A, B} = P, N + A + B end.
+
+-spec tail(byte(), byte()) -> 0..510.
+tail(X, Y) ->
+    P = make_point(X, Y),
+    receive ready -> {A, B} = P, synchronous(A, B) end.
+
+-spec owned(byte(), byte()) -> 0..510.
+owned(X, Y) ->
+    {ok, H} = ebi_mem:alloc(3),
+    P = make_point(X, Y),
+    receive
+        ready -> ebi_mem:free(H), {A, B} = P, A + B;
+        cancel -> 0;
+        crash -> {A, B} = P, A div B
+    end.
+
+-spec vector(byte()) -> byte().
+vector(X) ->
+    A = stack:hint(ebi_array:fill(4, X)),
+    receive ready -> ebi_array:get(A, 3) end.
+
+-spec snapshot() -> {ok, binary()} | {error, bounds}.
+snapshot() ->
+    B = stack:hint(ebi_mem:buffer(4)),
+    ok = ebi_mem:write(B, 1, <<7, 9>>),
+    receive ready -> ebi_mem:read(B, 0, 4) end.
+
+-spec probe() -> byte().
+probe() -> 7.

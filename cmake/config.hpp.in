@@ -1,0 +1,4 @@
+#pragma once
+namespace ebi::config {
+inline constexpr auto version = "@PROJECT_VERSION@";
+}

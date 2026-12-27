@@ -1,0 +1,33 @@
+-module(effect_paths).
+-export([main/0]).
+-check({[format/2, select/1], [pure]}).
+
+-spec format(integer(), integer()) -> integer().
+format(A, B) -> A - B.
+
+-spec pop() -> integer().
+pop() -> receive zero -> 0; one -> 1 after 0 -> 99 end.
+
+-spec id(A) -> A.
+id(X) -> X.
+
+-spec select(boolean()) -> {ok, fun(() -> integer())}.
+select(B) ->
+    F = id(fun pop/0),
+    case B of
+        true -> {ok, fun() -> F() end};
+        false -> {ok, fun() -> format(1, 1) end}
+    end.
+
+-spec launch(pid()) -> pid().
+launch(Parent) ->
+    spawn(fun() -> io:format("child~n", []), Parent ! done end).
+
+-spec main() -> term().
+main() ->
+    self() ! one,
+    {ok, A} = select(false),
+    {ok, B} = select(true),
+    Result = {A(), B()},
+    launch(self()),
+    receive done -> Result after 5000 -> timeout end.

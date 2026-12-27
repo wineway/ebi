@@ -1,0 +1,4 @@
+-module(one).
+-proof([wrong/1]).
+-spec wrong(ebi:nat(N)) -> ebi:eq(ebi:add(N,1),N).
+wrong(_) -> ebi:auto().

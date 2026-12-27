@@ -1,0 +1,226 @@
+"""TH4. Verify emitted typed-cell objects and run them against native runtimes."""
+
+from pathlib import Path
+import json
+import re
+import shlex
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+EBI, PROBE, CXX, OBJDUMP, RT, FAULTS = (Path(p).absolute() for p in sys.argv[1:7])
+SANITIZE = sys.argv[7].lower() in {"1", "true", "on"}
+LINK = shlex.split(" ".join(sys.argv[8:]))
+CASES = Path(__file__).resolve().parent / "heap_updates"
+ROOT = CASES.parents[1]
+MODULES = ["typed_counter", "typed_move", "typed_sample", "typed_native"]
+
+
+def run(*args, reject=None):
+    p = subprocess.run(args, cwd=root, text=True, capture_output=True, timeout=90)
+    if p.returncode != int(reject is not None) or (reject and reject not in p.stderr):
+        raise AssertionError((args, p.returncode, p.stdout[-400:], p.stderr[:1500]))
+    return p.stdout.strip()
+
+
+def artifacts(path):
+    return {k.relative_to(path): k.read_bytes() for k in path.rglob("*") if k.is_file()}
+
+
+def reject_joins():
+    source = root / "mixed.ebi"
+    header = """-module(mixed).
+-export([test/2]).
+-record(left,{a::u32()}).
+-layout(left,native).
+-record(right,{a::u32()}).
+-layout(right,native).
+-spec test(boolean(), u32()) -> boolean().
+test(B,A) -> """
+    for reason, body in (
+            ("incompatible scalar selection",
+             "X=case B of true -> A; false -> false end, is_integer(X)"),
+            ("selection has different native record layouts",
+             "X=case B of true -> #left{a=A}; false -> #right{a=A} end, element(2,X) =:= A"),
+            ("selection retains a branch-local resource",
+             "C=case B of true -> {ok,T}=ebi_heap:alloc(A), T; "
+             "false -> {ok,U}=ebi_heap:alloc(A), U end, ebi_heap:take(C) =:= A"),
+            ("selection requires scalar values or a single native record layout",
+             "{ok,C}=ebi_heap:alloc(A), {ok,D}=ebi_heap:alloc(A), "
+             "X=case B of true -> C; false -> D end, ebi_heap:take(X) =:= A"),
+            ("selection has different outstanding resource cleanups",
+             "{ok,C}=ebi_heap:alloc(A), X=case B of true -> ebi_heap:take(C); "
+             "false -> ebi_heap:load(C) end, X =:= A")):
+        source.write_text(header + body + ".\n")
+        run(EBI, "build", source, "--backend", "llvm", "-o", root / "unsupported",
+            reject="E_LLVM_UNSUPPORTED: llvm/linux-x86_64 " + reason)
+
+
+def selections(level):
+    dest = root / f"selection-{level}"
+    run(EBI, "build", CASES / "cell_select.ebi", "--backend", "llvm", "--emit-llvm",
+        "--allocation-report", "--opt-report", f"-O{level}", "-o", dest)
+    expected = "{1,41,255,4294967295,19,17,9,255,-1,255,12,30}"
+    abi = json.loads((dest / "cell_select.abi.json").read_bytes())
+    before = (dest / "cell_select.before.ll").read_text()
+    # Only one copy of every effect after the selection, even at -O0.
+    for fn, loads, stores in (("guarded_3", 1, 2), ("conditional_2", 2, 2),
+                              ("record_1", 1, 1), ("nested_2", 0, 1)):
+        body = before.split("@ebi_11_cell_select_" + fn + "(", 1)[1].split("\n}", 1)[0]
+        assert body.count("@ebi_rt_v1_cell_alloc(") == body.count("@ebi_rt_v1_cell_take(") == 1
+        assert body.count("@ebi_rt_v1_cell_load(") == loads
+        assert body.count("@ebi_rt_v1_cell_store(") == stores
+    assert "phi i9" in before  # -1 and the full unsigned byte domain
+    args = ["-fsanitize=address,undefined"] if SANITIZE else []
+    wrappers = ["-Wl,--wrap=ebi_rt_v1_" + name for name in
+                ("cell_alloc", "cell_load", "cell_store", "cell_take", "cell_free", "drop")]
+    for runtime, flags in ((RT, []), (FAULTS, ["-DEBI_RT_TESTING"])):
+        driver = root / "select.o"
+        exe = dest / "run-select"
+        run(CXX, "-std=c++20", "-O2", *args, *flags, f"-DREASON_ENOMEM={abi['atoms']['enomem']}",
+            "-I", ROOT / "src/runtime", "-pthread", "-c", CASES / "cell_select_native.cpp",
+            "-o", driver)
+        run(CXX, *args, driver, dest / "cell_select.o", *wrappers, runtime, "-pthread", *LINK,
+            "-o", exe)
+        assert run(exe) == expected
+    print(f"-O{level} case, if and conditional selections, effects and cleanup passed")
+
+
+def tamper(level):
+    source = CASES / "typed_sample.ebi"
+    batch = root / f"probe-{level}"
+    opt = f"-O{level}"
+    run(PROBE, source, batch, opt)
+    obj = batch / "typed_sample.o"
+    bits = obj.read_bytes()
+    report = json.loads((batch / "typed_sample.abi.json").read_text())
+    identity = report["cells"][0]["identity"]
+    changed = identity[:-2] + "75"
+    assert identity != changed and identity.encode() in bits
+    run(PROBE, source, batch, opt, "--verify-only")
+    # Same exported symbol and signatures. Alter the last field name and a
+    # same-length typed import while leaving every report untouched.
+    for old, new in ((identity, changed), ("ebi_rt_v1_cell_take", "ebi_rt_v1_cell_load")):
+        assert old.encode() in bits
+        obj.write_bytes(bits.replace(old.encode(), new.encode()))
+        run(PROBE, source, batch, opt, "--verify-only", reject="E_CELL_ARTIFACT:")
+    obj.write_bytes(bits)
+    path = batch / "typed_sample.before.ll"
+    ir = path.read_text()
+    run(PROBE, source, path, opt, "--verify-cell-ir")
+    for pattern, replacement in [
+            ("i32 1, i32 4, i64 8", "i32 2, i32 4, i64 8"),
+            ("i32 1, i32 4, i64 8", "i32 1, i32 1, i64 8"),
+            ("i32 1, i32 4, i64 8", "i32 1, i32 4, i64 5"),
+            (r'c"14', 'c"41'),
+            (re.escape(identity), changed),
+            (r"call i32 @ebi_rt_v1_cell_take", "call i32 @ebi_rt_v1_cell_load"),
+            (r", !ebi\.cell !\d+", "")]:
+        altered = re.sub(pattern, replacement, ir, count=1)
+        assert ir != altered, pattern
+        path.write_text(altered)
+        run(PROBE, source, path, opt, "--verify-cell-ir", reject="E_CELL_ARTIFACT:")
+    print(opt, "modified descriptor, site identity and ELF rejected")
+
+
+def tamper_cleanup(level):
+    source = CASES / "typed_native.ebi"
+    batch = root / f"cleanup-{level}"
+    opt = f"-O{level}"
+    run(PROBE, source, batch, opt)
+    path = batch / "typed_native.before.ll"
+    ir = path.read_text()
+    run(PROBE, source, path, opt, "--verify-cell-ir")
+    body = ir.split("define i32 @ebi_12_typed_native_guarded_2(", 1)[1].split("\n}", 1)[0]
+    frees = re.findall(r"^  %\d+ = (call i32 @ebi_rt_v1_cell_free\([^\n]+)", body, re.MULTILINE)
+    assert len(frees) >= 2 and len({line.split("!ebi.cell ")[1] for line in frees}) == 1, body
+    call = frees[0]
+    # Leave unrelated exits, operation IDs and the reports intact. The
+    # edited module must be valid LLVM, then fail the independent audit.
+    for edit, reason in [
+            ("add i32 0, 0", "exit skips after"),
+            (re.sub(r"i64 %\d+", "i64 0", call), "wrong owner in after"),
+            (call + "\n  %duplicate = " + call, "changed cell operation"),
+            (call + "\n  br label %again\nagain:\n  %duplicate = " + call,
+             "repeated cell operation")]:
+        assert edit != call
+        path.write_text(ir.replace(call, edit, 1))
+        run(PROBE, source, path, opt, "--verify-cell-ir", reject="E_CELL_ARTIFACT: " + reason)
+    print(opt, "missing, misdirected and duplicate cell releases rejected")
+
+
+def execute(level):
+    dest = root / f"O{level}"
+    modules = [CASES / (m + ".ebi") for m in MODULES]
+    client = root / "client.ebi"
+    client.write_bytes((CASES / "client.ebi").read_bytes())
+    interface = root / "provider/cell_owner.ebii"
+    if not interface.is_file():
+        run(EBI, "build", CASES / "cell_owner.ebi", "--backend", "llvm", "--emit-interface",
+            "-o", interface.parent)
+    run(EBI, "build", *modules, client, interface, "--backend", "llvm", "--emit-llvm", "--emit-interface",
+        "--layout-report", "--opt-report", "--allocation-report", f"-O{level}", "-o", dest)
+    assert (dest / "typed_counter.ebii").is_file()
+    for name in ("client", "cell_owner", *MODULES):
+        assert (dest / f"{name}.o").is_file()
+    for module in MODULES:
+        abi = json.loads((dest / (module + ".abi.json")).read_bytes())
+        assert abi["abi"].endswith("+resources-v1+cells-v1"), abi["abi"]
+        assert abi["stage"] == "relocatable ELF"
+        assert "reproduced ELF, runtime unbound" in abi["cell_validation"]
+        selected = [s for s in abi["cells"] if f"_{module}_" in s["function"]]
+        assert selected and all(s["value_id"] and s["abi"] == 1 for s in selected)
+        for suffix in ("layout", "allocation", "opt"):
+            report = json.loads((dest / f"{module}.{suffix}.json").read_bytes())
+            assert report["cells"] == abi["cells"]
+        if module == "typed_sample":
+            assert all(s["logical_bytes"] == 8 and s["widths"] == "14" and
+                       s["payload"]["offsets"] == [0,4] and s["identity"].startswith("record.")
+                       for s in selected)
+        if module in ("typed_move", "typed_counter"):
+            assert all(s["logical_bytes"] == 4 and s["widths"] == "4" and
+                       s["identity"] == "u32" for s in selected)
+        imports = {name for name in abi["runtime_imports"] if "_cell_" in name}
+        expect = {"ebi_rt_v1_cell_" + op for op in ("alloc", "load", "store", "take")}
+        assert expect <= imports
+        if module == "typed_native":
+            assert "ebi_rt_v1_cell_free" in imports
+        before, after = [(dest / (module + ext)).read_text() for ext in (".before.ll", ".ll")]
+        asm = run(OBJDUMP, "-dr", dest / (module + ".o"))
+        for name in imports:
+            assert name in before and name in after and name in asm, name
+        assert "inttoptr" not in before
+    reasons = [f"-DREASON_{key.upper()}={abi['atoms'][key]}"
+               for key in ("enomem", "system_limit", "bounds")]
+    for runtime, extra in ((RT, []), (FAULTS, ["-DEBI_RT_TESTING"])):
+        args = ["-fsanitize=address,undefined"] if SANITIZE else []
+        exe = dest / "run-cells"
+        driver = root / "driver.o"
+        run(CXX, "-std=c++20", "-O2", *args, *reasons, *extra, "-I", ROOT / "src/runtime",
+            "-pthread", "-c", CASES / "native.cpp", "-o", driver)
+        run(CXX, *args, driver, *sorted(dest.glob("*.o")), runtime, "-pthread", *LINK, "-o", exe)
+        assert run(exe) == "ok"
+    # A rejected operation or stale interface cannot replace any part of a batch.
+    if level == 2:
+        saved = artifacts(dest)
+        source = root / "typed_counter.ebi"
+        source.write_text(modules[0].read_text().replace("swap(41, 42).", "self() ! step, swap(41, 42)."))
+        run(EBI, "build", source, "--backend", "llvm", "--emit-interface", "--emit-llvm",
+            "--allocation-report", "-o", dest, reject="E_LLVM_UNSUPPORTED")
+        assert artifacts(dest) == saved
+        bad = root / "changed.ebii"
+        bad.write_text(interface.read_text().replace("abi=cells-v1", "abi=cells-v0"))
+        run(EBI, "build", *modules, client, bad, "--backend", "llvm", "--emit-interface",
+            "--allocation-report", "-o", dest, reject="E_INTERFACE_CONTRACT")
+        assert artifacts(dest) == saved
+    print(f"-O{level} production, injected failures, typed layouts and ELF passed")
+
+
+with TemporaryDirectory(prefix="ebi-cells-") as tmp:
+    root = Path(tmp)
+    reject_joins()
+    for level in range(4):
+        execute(level)
+        tamper(level)
+        tamper_cleanup(level)
+        selections(level)

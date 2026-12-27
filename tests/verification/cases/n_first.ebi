@@ -1,0 +1,4 @@
+-module(bounds).
+-proof([bound/3]).
+-spec bound(ebi:nat(N), ebi:nat(M), ebi:val(I, ebi:fin(N) | ebi:fin(M))) -> ebi:lt(I, N).
+bound(_, _, _) -> ebi:auto().

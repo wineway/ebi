@@ -1,0 +1,56 @@
+-module(indexed_abi).
+-export([less/2, same/2, next/2, square/2, pair/3, rev/3, any/4, proof/2, never/1,
+         live_equal/2, at_zero/2, zero_first/2, positive/3, positive_first/3,
+         fixed_ok/2, fixed_bad/2]).
+-total([proof/2, never/1, live_equal/2, at_zero/2, zero_first/2, positive/3, positive_first/3,
+        fixed_ok/2, fixed_bad/2]).
+-type either(A, B) :: A | B.
+
+-spec less(ebi:nat(N), ebi:fin(N)) -> non_neg_integer().
+less(_, I) -> I.
+
+-spec same(ebi:nat(N), ebi:nat(N)) -> non_neg_integer().
+same(_, I) -> I.
+
+-spec next(ebi:nat(N), ebi:fin(ebi:add(N, 1))) -> non_neg_integer().
+next(_, I) -> I.
+
+-spec square(ebi:nat(N), ebi:fin(ebi:mul(N, N))) -> non_neg_integer().
+square(_, I) -> I.
+
+-spec pair(ebi:nat(N), ebi:nat(M), ebi:val(I, either(ebi:fin(N), ebi:fin(M)))) -> non_neg_integer().
+pair(_, _, I) -> I.
+
+-spec rev(ebi:nat(N), ebi:nat(M), ebi:val(I, ebi:fin(M) | ebi:fin(N))) -> non_neg_integer().
+rev(_, _, I) -> I.
+
+-spec any(ebi:nat(N), ebi:nat(M), ebi:nat(K), ebi:val(I, ebi:fin(N) | ebi:fin(M) | ebi:fin(K))) ->
+    non_neg_integer().
+any(_, _, _, I) -> I.
+
+-spec proof(ebi:nat(N), ebi:le(1, N)) -> ebi:nat().
+proof(X, _) -> X.
+
+-spec never(ebi:eq(0, 1)) -> ebi:nat().
+never(_) -> 42.
+
+-spec live_equal(ebi:nat(N), ebi:val(I, ebi:nat(N))) -> non_neg_integer().
+live_equal(_, I) -> I.
+
+-spec at_zero(ebi:nat(N), ebi:val(N, ebi:index(0))) -> non_neg_integer().
+at_zero(N, _) -> N.
+
+-spec zero_first(ebi:val(N, ebi:index(0)), ebi:nat(N)) -> non_neg_integer().
+zero_first(_, N) -> N.
+
+-spec positive(ebi:nat(N), ebi:val(I, ebi:index(N)), ebi:le(1, I)) -> non_neg_integer().
+positive(N, _, _) -> N.
+
+-spec positive_first(ebi:val(I, ebi:index(N)), ebi:nat(N), ebi:le(1, I)) -> non_neg_integer().
+positive_first(_, N, _) -> N.
+
+-spec fixed_ok(ebi:val(I, ebi:index(3)), ebi:eq(I, 3)) -> non_neg_integer().
+fixed_ok(_, _) -> 17.
+
+-spec fixed_bad(ebi:val(I, ebi:index(3)), ebi:eq(I, 4)) -> non_neg_integer().
+fixed_bad(_, _) -> 17.

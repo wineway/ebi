@@ -1,0 +1,20 @@
+-module(vectors).
+-export([zip/2, append/2, get/2, main/0]).
+-total([zip/2, append/2, get/2, main/0]).
+
+-spec zip(ebi:vec(N, A), ebi:vec(N, B)) -> ebi:vec(N, {A, B}).
+zip([], []) -> [];
+zip([X | Xs], [Y | Ys]) -> [{X, Y} | zip(Xs, Ys)].
+
+-spec append(ebi:vec(M, A), ebi:vec(N, A)) -> ebi:vec(ebi:add(M, N), A).
+append([], Ys) -> Ys;
+append([X | Xs], Ys) -> [X | append(Xs, Ys)].
+
+-spec get(ebi:vec(N, A), ebi:fin(N)) -> A.
+get([X | _], 0) -> X;
+get([_ | Xs], I) when I > 0 -> get(Xs, I - 1).
+
+-spec main() -> ebi:vec(3, {ebi:nat(), ebi:nat()}).
+main() ->
+    Xs = append([1, 2], [3]),
+    zip(Xs, [get(Xs, 2), get(Xs, 1), get(Xs, 0)]).

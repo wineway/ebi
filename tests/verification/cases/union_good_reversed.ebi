@@ -1,0 +1,4 @@
+-module(growing).
+-proof([bound/2]).
+-spec bound(ebi:nat(N), ebi:val(I, ebi:fin(ebi:add(N,1)) | ebi:fin(N))) -> ebi:le(I,N).
+bound(_, _) -> ebi:auto().

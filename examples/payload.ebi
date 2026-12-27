@@ -1,0 +1,14 @@
+-module(payload).
+-export([initial/1, main/0]).
+-total([payload/1, initial/1, main/0]).
+
+-spec payload(text | count) -> ebi:type().
+payload(text) -> ebi:binary();
+payload(count) -> ebi:nat().
+
+-spec initial(ebi:val(K, text | count)) -> ebi:app(payload, K).
+initial(text) -> <<>>;
+initial(count) -> 0.
+
+-spec main() -> non_neg_integer().
+main() -> initial(count) + 1.

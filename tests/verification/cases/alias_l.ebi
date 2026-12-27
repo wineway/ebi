@@ -1,0 +1,5 @@
+-module(alias_l).
+-proof([left/1]).
+-type goal(X) :: ebi:eq(ebi:add(0,X),X).
+-spec left(ebi:nat(N)) -> goal(N).
+left(_) -> ebi:refl().

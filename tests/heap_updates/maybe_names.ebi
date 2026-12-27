@@ -1,0 +1,38 @@
+-module(maybe_names).
+-export([main/0, else/0, end/0, after/0]).
+-record(r, {else :: integer(), end :: integer(), after :: integer(),
+            when :: integer(), of :: integer()}).
+-record(end, {value :: integer()}).
+
+-spec maybe(integer()) -> integer().
+maybe(N) -> self() ! N, N.
+
+-spec else() -> integer().
+else() -> 11.
+-spec end() -> integer().
+end() -> 12.
+-spec after() -> integer().
+after() -> 13.
+
+%% These calls predate the block syntax. A name is never a closing keyword.
+-spec index() -> integer().
+index() -> maybe(1), #r.else.
+-spec field() -> integer().
+field() ->
+    R = #r{else=20, end=21, after=22, when=23, of=24},
+    maybe(2), R#r.end.
+-spec qualified() -> integer().
+qualified() -> maybe(3), ?MODULE:else().
+-spec remote() -> integer().
+remote() -> maybe(4), maybe_names:end().
+-spec named() -> integer().
+named() -> maybe(5), #end.value.
+
+%% The same name positions must not stop an actual block.
+-spec main() -> tuple().
+main() ->
+    {index(), field(), qualified(), remote(), named(),
+     maybe (6), #r.after end,
+     maybe (7), #r.when end,
+     maybe (8), #r.of end,
+     maybe (9), maybe_names:after() end}.

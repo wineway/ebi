@@ -1,0 +1,1 @@
+-spec ext:pos() -> non_neg_integer().

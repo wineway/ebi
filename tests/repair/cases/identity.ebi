@@ -1,0 +1,9 @@
+-module(identity).
+-export([main/0]).
+-total([main/0, diff/1, one/0]).
+-spec diff(fun(() -> ebi:nat())) -> ebi:nat(0).
+diff(F) -> F() - F().
+-spec one() -> ebi:nat().
+one() -> 1.
+-spec main() -> non_neg_integer().
+main() -> diff(fun one/0).

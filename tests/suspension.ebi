@@ -1,0 +1,85 @@
+-module(suspension).
+-export([sum_coords/2, main/0]).
+-type point() :: {byte(), byte()}.
+
+-spec span(local(point())) -> integer().
+span({Lo, Hi}) -> Hi - Lo.
+
+-spec wide(byte(), byte()) -> boolean().
+wide(Lo, Hi) when is_integer(Lo), Lo >= 0, Lo =< 255,
+                  is_integer(Hi), Hi >= 0, Hi =< 255 ->
+    Pair = stack:hint({Lo, Hi}),
+    span(Pair) > 64.
+
+-spec make_point(byte(), byte()) -> local(point()).
+make_point(X, Y) ->
+    P = stack:hint({X, Y}),
+    P.
+
+-spec sum_coords(byte(), byte()) -> 0..510.
+sum_coords(X, Y) when is_integer(X), X >= 0, X =< 255,
+                      is_integer(Y), Y >= 0, Y =< 255 ->
+    {A, B} = make_point(X, Y),
+    A + B.
+
+-spec main() -> 0..510.
+main() -> sum_coords(1, 2).
+
+-spec conditional(boolean()) -> boolean().
+conditional(B) -> case B of true -> wide(1,66); false -> false end.
+-spec guarded(u32(), u32()) -> boolean().
+guarded(X, Y) when X div Y > 0 -> true;
+guarded(_, _) -> false.
+-spec quotient(u32(), u32()) -> non_neg_integer().
+quotient(X, Y) -> X div Y.
+-spec twice() -> integer().
+twice() -> sum_coords(1,2) + sum_coords(3,4).
+
+-spec wait() -> ok.
+wait() -> receive ready -> ok end.
+-spec forward() -> ok.
+forward() -> wait().
+-spec outer() -> integer().
+outer() -> forward(), 1.
+-spec finally() -> integer().
+finally() -> try 42 after forward() end.
+-spec before_slow() -> {ok, buffer()} | {error, atom()}.
+before_slow() -> forward(), ebi_mem:alloc(8).
+-spec ordinary(byte(), byte()) -> point().
+ordinary(X,Y) -> {X,Y}.
+
+-spec relay(fun(() -> ok)) -> ok.
+relay(F) -> F().
+-spec invoke() -> ok.
+invoke() -> relay(fun wait/0).
+-spec allocate() -> {ok, buffer()} | {error, atom()}.
+allocate() -> ebi_mem:alloc(8).
+-spec cleanup(unique(buffer())) -> ok.
+cleanup(_) -> ok.
+
+-spec spin() -> ok.
+spin() -> spin().
+-spec spin_outer() -> ok.
+spin_outer() -> spin().
+-spec mutual_a(boolean()) -> ok.
+mutual_a(B) -> mutual_b(B).
+-spec mutual_b(boolean()) -> ok.
+mutual_b(true) -> mutual_a(false);
+mutual_b(false) -> wait().
+
+-spec four() -> local(array(4,u32())).
+four() -> stack:hint(ebi_array:from_tuple({1,2,3,4})).
+-spec first() -> u32().
+first() -> A = four(), ebi_array:get(A,0).
+-spec length_of_fill(u16()) -> 0..255.
+length_of_fill(X) -> A = stack:hint(ebi_array:fill(7,X)), ebi_array:length(A).
+-spec checked(u16()) -> {ok,u16()} | {error,bounds}.
+checked(I) -> A = stack:hint(ebi_array:fill(7,I)), ebi_array:at(A,I).
+-spec ordinary_get(array(2,u8())) -> u8().
+ordinary_get(A) -> ebi_array:get(A,1).
+-spec wait_byte() -> u8().
+wait_byte() -> receive ready -> 1 end.
+-spec delayed() -> local(array(2,u8())).
+delayed() -> stack:hint(ebi_array:from_tuple({wait_byte(),7})).
+-spec scratch() -> local(buffer()).
+scratch() -> stack:hint(ebi_mem:buffer(256)).

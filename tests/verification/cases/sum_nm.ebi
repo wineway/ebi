@@ -1,0 +1,4 @@
+-module(checked).
+-proof([member/3]).
+-spec member(ebi:nat(N), ebi:nat(M), ebi:val(I, ebi:fin(N) | ebi:fin(M))) -> ebi:lt(I, ebi:add(N,M)).
+member(_,_,_) -> ebi:auto().

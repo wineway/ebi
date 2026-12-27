@@ -1,0 +1,162 @@
+-module(memory).
+-ebi([arena]).
+-export([new_cell/1, old_cell/1, raw/2, zero/2, legacy/2,
+         arena_raw/2, arena_zero/2, arena_legacy/2, nested/1,
+         partial/3, joined/4, joined_reply/2, split/1, clone/3, transfer/1, loop/1]).
+
+-spec new_cell(u32()) -> {ok, u32()} | {error, atom()}.
+new_cell(V) ->
+    maybe
+        {ok, C} ?= heap:new(V),
+        {ok, ebi_heap:take(C)}
+    end.
+
+-spec old_cell(u32()) -> {ok, u32()} | {error, atom()}.
+old_cell(V) ->
+    maybe
+        {ok, C} ?= ebi_heap:alloc(V),
+        {ok, ebi_heap:take(C)}
+    end.
+
+-spec raw(u32(), u32()) -> {ok, binary()} | {error, atom()}.
+raw(N, Len) ->
+    maybe
+        {ok, B} ?= heap:alloc(N),
+        ebi_mem:read(B, 0, Len)
+    end.
+
+-spec zero(u32(), u32()) -> {ok, binary()} | {error, atom()}.
+zero(N, Len) ->
+    maybe
+        {ok, B} ?= heap:zalloc(N),
+        ebi_mem:read(B, 0, Len)
+    end.
+
+-spec legacy(u32(), u32()) -> {ok, binary()} | {error, atom()}.
+legacy(N, Len) ->
+    maybe
+        {ok, B} ?= ebi_mem:alloc(N),
+        ebi_mem:read(B, 0, Len)
+    end.
+
+-spec arena_raw(u32(), u32()) -> {ok, binary()} | {error, atom()}.
+arena_raw(N, Len) ->
+    arena N of A ->
+        maybe
+            {ok, B} ?= arena:alloc(A, N),
+            {ok, Empty} ?= arena:alloc(A, 0),
+            ok ?= ebi_mem:copy(B, N, Empty, 0, 0),
+            ebi_mem:read(B, 0, Len)
+        end
+    end.
+
+-spec arena_zero(u32(), u32()) -> {ok, binary()} | {error, atom()}.
+arena_zero(N, Len) ->
+    arena N of A ->
+        maybe
+            {ok, B} ?= arena:zalloc(A, N),
+            ebi_mem:read(B, 0, Len)
+        end
+    end.
+
+-spec arena_legacy(u32(), u32()) -> {ok, binary()} | {error, atom()}.
+arena_legacy(N, Len) ->
+    arena N of A ->
+        maybe
+            {ok, B} ?= ebi_mem:alloc(A, N),
+            ebi_mem:read(B, 0, Len)
+        end
+    end.
+
+%% A failed child must not consume the final four bytes of Outer.
+-spec nested(u32()) -> {ok, binary()} | {error, atom()}.
+nested(N) ->
+    arena 8 of Outer ->
+        {ok, Head} = arena:zalloc(Outer, 1),
+        ok = ebi_mem:write(Head, 0, <<7>>),
+        {ok, Blank} = arena:zalloc(Outer, 3),
+        arena 2 of Inner ->
+            {ok, Tail} = arena:zalloc(Inner, 2),
+            ok = ebi_mem:write(Tail, 0, <<9, 10>>),
+            case arena:alloc(Outer, N) of
+                {error, enomem} ->
+                    {ok, B} = arena:alloc(Outer, 4),
+                    ok = ebi_mem:copy(Tail, 0, B, 2, 2),
+                    ok = ebi_mem:copy(Blank, 0, B, 1, 1),
+                    ok = ebi_mem:copy(Head, 0, B, 0, 1),
+                    ebi_mem:read(B, 0, 4);
+                {ok, _} -> {error, unexpected}
+            end
+        end
+    end.
+
+-spec partial(u32(), u32(), u32()) -> {ok, binary()} | {error, atom()}.
+partial(Mode, Offset, Len) ->
+    {ok, B} = heap:alloc(8),
+    Alias = B,
+    ok = ebi_mem:write(B, 0, <<42>>),
+    case Mode of
+        0 -> ok;
+        1 -> ok = ebi_mem:write(B, 2, <<11, 12, 13>>);
+        _ -> {error, bounds} = ebi_mem:write(B, Mode, <<31, 32>>), ok
+    end,
+    ebi_mem:read(Alias, Offset, Len).
+
+-spec joined(boolean(), u32(), u32(), u32()) -> {ok, binary()} | {error, atom()}.
+joined(Flag, Offset, Start, Len) ->
+    {ok, B} = heap:alloc(4),
+    Alias = B,
+    ok = case Flag of
+        true -> ebi_mem:write(B, Offset, <<10, 11>>);
+        false -> ebi_mem:write(Alias, Offset, <<42>>)
+    end,
+    ebi_mem:read(Alias, Start, Len).
+
+%% The status can also be bound in each branch and inspected after the join.
+-spec joined_reply(boolean(), u32()) -> {ok, binary()} | {error, atom()}.
+joined_reply(Flag, Offset) ->
+    arena 4 of A ->
+        {ok, B} = arena:alloc(A, 4),
+        Alias = B,
+        case Flag of
+            true -> Status = ebi_mem:write(B, Offset, <<10, 11>>), ok;
+            false -> Status = ebi_mem:write(Alias, Offset, <<42>>), ok
+        end,
+        case Status of
+            ok -> ebi_mem:read(Alias, Offset, 1);
+            {error, bounds} -> {error, bounds}
+        end
+    end.
+
+-spec split(binary()) -> binary().
+split(Middle) ->
+    {ok, B} = heap:alloc(8),
+    ok = ebi_mem:write(B, 4, <<5, 6, 7, 8>>),
+    ok = ebi_mem:write(B, 0, <<1>>),
+    ok = ebi_mem:write(B, 1, Middle),
+    ebi_mem:freeze(B).
+
+-spec clone(u32(), binary(), u32()) -> {ok, binary()} | {error, atom()}.
+clone(N, Data, Len) ->
+    maybe
+        {ok, Src} ?= heap:alloc(N),
+        {ok, Dst} ?= heap:alloc(N),
+        ok ?= ebi_mem:write(Src, 0, Data),
+        ok ?= ebi_mem:copy(Src, 0, Dst, 0, Len),
+        {ok, ebi_mem:freeze(Dst)}
+    end.
+
+-spec release(unique(ebi_mem:buffer()), non_neg_integer()) -> ok.
+release(B, _) -> ebi_mem:free(B).
+
+-spec transfer(u32()) -> ok.
+transfer(N) ->
+    {ok, B} = heap:alloc(1),
+    ok = ebi_mem:write(B, 0, <<1>>),
+    release(B, 1 div N).
+
+-spec loop(u32()) -> ok.
+loop(0) -> ok;
+loop(N) when N > 0 ->
+    {ok, _B} = heap:alloc(1),
+    loop(N - 1).

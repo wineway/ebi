@@ -1,0 +1,138 @@
+-module(stack_plan).
+-export([sum_coords/2,main/0,wait_test/1]).
+-type point() :: {byte(),byte()}.
+
+-spec make_point(byte(),byte()) -> local(point()).
+make_point(X,Y) -> P=stack:hint({X,Y}), Q=P, Q.
+
+-spec sum_coords(byte(),byte()) -> 0..510.
+sum_coords(X,Y) -> {A,B}=make_point(X,Y), A+B.
+
+-spec main() -> 0..510.
+main() -> sum_coords(1,2).
+
+-spec literal() -> local(point()).
+literal() -> stack:hint({1,2}).
+
+-spec relay() -> local(point()).
+relay() -> literal().
+
+-spec identity(local(point())) -> local(point()).
+identity(P) -> P.
+
+-spec through() -> local(point()).
+through() -> P = relay(), Q = identity(P), Q.
+
+-spec nested() -> local(point()).
+nested() -> {A,B} = relay(), make_point(B,A).
+
+-spec choose(boolean(), byte()) -> local(point()).
+choose(Flag, X) ->
+    case Flag of
+        true -> P = stack:hint({X,4});
+        false -> P = relay()
+    end,
+    P.
+
+-spec again(boolean(), byte()) -> local(point()).
+again(true, X) -> stack:hint({X,5});
+again(false, X) -> again(true,X).
+
+-spec loop(u32(),byte(),byte()) -> byte().
+loop(0,X,_) -> X;
+loop(N,X,Y) when N > 0 ->
+    Pair = stack:hint({X,Y}),
+    {A,B} = Pair,
+    loop(N-1,B,A).
+
+-spec buffer256() -> local(buffer()).
+buffer256() -> stack:hint(ebi_mem:buffer(256)).
+
+-spec relay_buffer() -> local(buffer()).
+relay_buffer() -> B = buffer256(), B.
+
+-spec four() -> local(array(4,u8())).
+four() -> stack:hint(ebi_array:from_tuple({1,2,3,4})).
+
+-spec narrow(0..120) -> local(array(2,u8())).
+narrow(X) -> A = stack:hint(ebi_array:fill(2,X)), A.
+
+-spec bad_overlap(boolean()) -> local(point()).
+bad_overlap(F) ->
+    A = make_point(1,2),
+    B = literal(),
+    case F of true -> A; false -> B end.
+
+-spec bad_mixed(boolean()) -> local(point()).
+bad_mixed(F) ->
+    case F of true -> stack:hint({1,2}); false -> {3,4} end.
+
+-spec bad_capacity(boolean()) -> local(buffer()).
+bad_capacity(true) -> stack:hint(ebi_mem:buffer(256));
+bad_capacity(false) -> stack:hint(ebi_mem:buffer(128)).
+
+-spec bad_tail() -> local(point()).
+bad_tail() -> P=relay(), identity(P).
+
+-spec project() -> local(point()).
+project() ->
+    P = make_point(3,4),
+    begin
+        X = element(1,P),
+        Y = element(2,P),
+        stack:hint({Y,X})
+    end.
+
+-spec choose_arm(boolean()) -> local(point()).
+choose_arm(F) ->
+    if F -> relay(); true -> stack:hint({2,1}) end.
+
+-spec skip_failure(boolean()) -> local(point()).
+skip_failure(F) ->
+    _ = F andalso error(invalid),
+    stack:hint({1,2}).
+
+-spec wait_test(byte()) -> byte().
+wait_test(X) ->
+    P = make_point(X,2),
+    receive
+        step ->
+            receive
+                ready -> {A,_}=P, A;
+                stop -> 0
+            after 0 -> 1 end
+    after 10 -> {B,_}=P, B end.
+
+-spec cleanup() -> local(point()).
+cleanup() ->
+    try literal() after _ = relay(), ok end.
+
+-spec bad_message() -> local(point()).
+bad_message() ->
+    P = literal(),
+    receive ready -> identity(P) after 42 -> P end.
+
+-spec bad_timeout() -> local(point()).
+bad_timeout() ->
+    P = literal(),
+    receive ready -> P after 42 -> identity(P) end.
+
+-spec bad_timeout_overlap() -> local(point()).
+bad_timeout_overlap() ->
+    P = literal(),
+    receive ready -> P after 42 -> relay() end.
+
+-spec bad_handler() -> local(point()).
+bad_handler() ->
+    try literal() catch error:_ -> relay() end.
+
+-spec bad_type() -> local({integer(),integer()}).
+bad_type() -> stack:hint({1,2}).
+
+-spec bad_input(boolean(),local(point())) -> local(point()).
+bad_input(F,P) -> case F of true -> P; false -> literal() end.
+
+-spec bad_overlap_arm(boolean()) -> local(point()).
+bad_overlap_arm(F) ->
+    P = literal(),
+    case F of true -> P; false -> make_point(1,2) end.

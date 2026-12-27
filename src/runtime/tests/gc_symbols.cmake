@@ -1,0 +1,20 @@
+# A no-GC configuration must omit both the collector implementation and
+# references from the always-linked process code, including exit and resume.
+foreach(target PRODUCTION TESTING HOST TEST_HOST)
+    execute_process(COMMAND "${NM}" -C "${${target}}"
+        OUTPUT_VARIABLE symbols COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT symbols MATCHES " T ebi_rt_v1_context_exit")
+        message(FATAL_ERROR "Missing process runtime in ${${target}}")
+    endif()
+    if(GC)
+        if(target STREQUAL "PRODUCTION" OR target STREQUAL "TESTING")
+            foreach(op set_quota create apply write_to_buffer info drop collect stats)
+                if(NOT symbols MATCHES " T ebi_rt_v1_view_${op}(\n|$)")
+                    message(FATAL_ERROR "Missing view_${op} in ${${target}}")
+                endif()
+            endforeach()
+        endif()
+    elseif(symbols MATCHES "ebi_rt_v1_view_|ebi::runtime::(View|accessViews|exitViews)|views[.]cpp[.]o")
+        message(FATAL_ERROR "Unexpected GC dependency in ${${target}}: ${CMAKE_MATCH_0}")
+    endif()
+endforeach()

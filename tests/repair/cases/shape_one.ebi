@@ -1,0 +1,5 @@
+-module(shape_one).
+-export([main/0]).
+-total([main/0]).
+-spec main() -> boolean().
+main() -> {1} =:= 1.

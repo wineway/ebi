@@ -1,0 +1,14 @@
+-module(typed_sample).
+-export([change/2]).
+-record(sample, {tag :: u8(), count :: u32()}).
+-layout(sample, native).
+
+-spec change(#sample{}, u32()) -> {ok, #sample{}} | {error, atom()}.
+change(Initial, Next) ->
+    case ebi_heap:alloc(Initial) of
+        {error, Why} -> {error, Why};
+        {ok, C} ->
+            Old = ebi_heap:load(C),
+            ok = ebi_heap:store(C, Old#sample{count = Next}),
+            {ok, ebi_heap:take(C)}
+    end.

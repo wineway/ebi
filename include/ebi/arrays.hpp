@@ -1,0 +1,13 @@
+#pragma once
+
+#include "ebi/runtime_ir.hpp"
+
+namespace ebi {
+// Resolved container types are ebi:array(N, T), ebi:slice(T) and ebi:slice(N, T).
+bool arrayContainer(const Ty& type);
+bool needsArrays(const Ty& type);
+bool containsSlice(const Ty& type);
+bool arraySubtype(const Ty& source, const Ty& target);
+std::string arrayFormat(const Ty& element, const Loc& loc);
+void checkSlices(const Program& program);
+} // namespace ebi

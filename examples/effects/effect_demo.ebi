@@ -1,0 +1,18 @@
+-module(effect_demo).
+-export([main/0]).
+-check({saved/0, [pure]}).
+
+-spec pop() -> integer().
+pop() -> receive zero -> 0; one -> 1 after 0 -> 99 end.
+
+-spec saved() -> fun(() -> integer()).
+saved() -> fun pop/0.
+
+-spec twice(fun(() -> integer())) -> integer().
+twice(F) -> F() - F().
+
+-spec invoke() -> integer().
+invoke() -> twice(saved()).
+
+-spec main() -> integer().
+main() -> self() ! zero, self() ! one, invoke().

@@ -1,0 +1,19 @@
+-module(scalar).
+-export([run/3]).
+
+-spec run(u32(),byte(),byte()) -> 0..65535.
+run(N,X,Y) -> left(N,X,Y).
+
+-spec left(u32(),byte(),byte()) -> 0..65535.
+left(0,X,Y) -> X * 256 + Y;
+left(N,X,Y) when N > 0 ->
+    Temp = stack:hint({X,Y}),
+    {A,B} = Temp,
+    right(N-1,B,A).
+
+-spec right(u32(),byte(),byte()) -> 0..65535.
+right(0,X,Y) -> X * 256 + (255-Y);
+right(N,X,Y) when N > 0 ->
+    Temp = stack:hint({Y,X}),
+    {A,B} = Temp,
+    left(N-1,A,B).

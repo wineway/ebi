@@ -1,0 +1,9 @@
+-module(call_use).
+-proof([same/3]).
+-spec same(ebi:nat(X), ebi:nat(Y), ebi:eq(X,Y)) -> ebi:eq(X,Y).
+same(_,_,H) -> ebi:exact(H).
+-total([keep/1,f/1]).
+-spec keep(ebi:nat(N)) -> ebi:nat(ebi:add(0,N)).
+keep(N) -> 0 + N.
+-spec f(ebi:nat(N)) -> ebi:nat().
+f(N) -> same(keep(N), N, ebi:refl()), N.

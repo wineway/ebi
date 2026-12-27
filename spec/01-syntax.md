@@ -1,0 +1,126 @@
+# 01 Modules, declarations, and evaluation
+
+[Specification](README.md) · [Next — Static types and pattern matching](02-types.md)
+
+This chapter draws on `approved-plan.md`, section 2 (lines 56–106), section 3 (lines 828–855 and 899–925), section 4 (lines 1034–1039), section 5 (lines 1342–1348), and section 6 (lines 1658–1661). Ordinary code uses Erlang syntax. V1.1 defines name binding, entry points, and the form of `-check`. Each guarantee becomes available when the corresponding capability is implemented.
+
+## A module
+
+```erlang
+-module(bounds).
+-export([sum/2, classify/1]).
+
+-spec sum(byte(), byte()) -> 0..510.
+sum(A, B) -> A + B.
+
+-spec classify(0..510) -> small | large.
+classify(N) when N =< 255 -> small;
+classify(_) -> large.
+```
+
+In `bounds.ebi`, each argument to `sum/2` ranges from 0 to 255. The result may exceed 255. The expression `classify(sum(255, 1))` returns `large`. Both functions declare external entry points. When a host calls through the [native ABI](11-runtime-interop.md), the entry point must validate the actual inputs before the function body relies on these constraints. A function is identified by its name and arity. Separate clauses with semicolons and end the last clause with a period.
+
+| Declaration | Requirements for callers and definitions |
+|---|---|
+| `-module(Name).` | Declares the module. Source files use the `.ebi` extension |
+| `-export([f/1]).` | Provides an external native entry point. Parameters, results, and boundary checks must meet the [interoperability requirements](11-runtime-interop.md) |
+| `-export_ebi([f/1]).` | Allows calls only from checked Ebi code. The source name, arity, and `-spec` still apply. The interface can carry static contracts such as ownership requirements |
+| `-spec f(T) -> R.` | Declares parameter and result types. Exported, recursive, total, and proof functions require signatures. The compiler can infer the types of ordinary nonrecursive private functions and local variables |
+| `-type`, `-export_type`, `-record` | Define a type, export a type, and declare a record, respectively. For native representations, see [Numbers and layout](04-numbers-layout.md) |
+| `-check` | Combines effect and target requirements as described below. `native` constrains the calling convention and grants no export privileges |
+| `-proof`, `-layout`, `-derive`, `-specialize` | Specify proofs, layouts, derivations, and instances, respectively. Each has its own syntax. None is a `-check` property |
+
+Ordinary function bodies follow Erlang semantics for variable binding, function calls, recursion, patterns, guards, branches, exceptions, and messages. The static restrictions and evaluation order in this specification also apply. Omitting a private function’s signature grants no permission to write to a resource or take ownership of it. See [Resource contracts](05-ownership.md).
+
+## Shorthand in type positions
+
+The compiler collects all declarations in a module before binding type names. Explicit qualification restricts lookup to the specified module. For the following shorthand forms, a local type with the **same name and arity** takes precedence and triggers a shadowing diagnostic. The resolved declaration determines which arguments are types and which are indices.
+
+| Shorthand | Default binding |
+|---|---|
+| `i8()`, `i16()`, `i32()`, `i64()`, `i128()` and the corresponding `u` series | Machine integers with the same names under `ebi:` |
+| `f32()`, `f64()`, `usize()`, `isize()` | Types with the same names under `ebi:` |
+| `array(N, A)`, `slice(A)`, `slice(N, A)`, `vec(N, A)` | Containers or views with the same names and arities under `ebi:` |
+| `nat()`, `nat(N)`, `fin(N)` | Natural number and index types with the same names and arities under `ebi:` |
+| `unique(T)`, `borrow(T)`, `borrow_mut(T)`, `local(T)`, `once(F)` | Usage modes with the same names under `ebi:` |
+| `buffer()` | `ebi_mem:buffer()` |
+| `buffer(N)` | `ebi:buffer(N)` |
+
+When a shorthand and a fully qualified name resolve to the same declaration, they share type identity, instances, and proof obligations. Diagnostics retain the source location of each spelling. Alias expansion must preserve any resource restrictions inside the alias. This rule leaves the resolution of ordinary functions, atoms, variables, and `ebi:app` targets unchanged. In **expressions** in type-level functions, continue to write `ebi:nat()`.
+
+```erlang
+-type buffer() :: binary().
+-type unique(A) :: {tag, A}.
+-type saved() :: ebi:unique(ebi_mem:buffer()).
+```
+
+Here `buffer()` denotes a binary. The name `buffer(N)` still denotes the built-in type with a capacity. The type `unique(buffer())` is an ordinary tagged tuple, and `saved()` contains an independently owned resource. If adding a local declaration changes a binding, the compiler must recheck existing interfaces and instances.
+
+## Function requirements
+
+```erlang
+-check({wide/2, [native, total, zero_alloc]}).
+-spec wide(u32(), u32()) -> u64().
+wide(A, B) -> A + B.
+```
+
+The value of `-check` must be **one two-element tuple**. Its first element is a `name/arity` or a nonempty list of such targets. Arity zero is valid. Its second element is a nonempty list of atoms. The following example assumes all the functions exist.
+
+```erlang
+-check({[start/0, next/1], [pure]}).
+-check({next/1, [total]}).
+-total([next/1]).
+```
+
+The compiler merges requirements by module, function name, and arity. It computes implied requirements, removes duplicates, and retains every declaration site. Here `start/0` requires purity, and `next/1` requires both totality and purity. The original `-total`, `-native`, `-zero_alloc`, `-no_alloc`, and `-no_gc` forms remain valid.
+
+| Property | Required condition |
+|---|---|
+| `pure` | The function satisfies the purity constraints. The compiler records possible exceptions and nontermination separately |
+| `total` | Implies `pure`. The function is defined throughout its input domain, provably terminates, and has no unmodeled exceptions |
+| `native` | A native entry point conforms to the parameter types, result type, and target ABI |
+| `zero_alloc` | The function and its reachable calls perform no GC heap allocation on any path |
+| `no_alloc` | Implies `zero_alloc`. Dynamic native allocation and region growth are also forbidden. Code may use fixed space reserved in advance |
+| `no_gc` | The constrained region must never trigger garbage collection. The compiler must also verify an upper bound on work and the scheduling budget |
+| `in_place` | On success, the function returns the specified input’s original object and storage. See [Update guarantees](11-runtime-interop.md#updates) |
+| `no_copy` | The function makes no copy of the specified input’s old payload within the agreed scope. Account separately for new data supplied independently |
+
+`no_alloc` does not imply `no_gc`. A proof function cannot also require `total` or `native`. The compiler must reject malformed declarations such as `-check(f/1, [pure]).`, empty target lists, empty property lists, unknown properties, nonexistent targets, and incorrect arities. All properties require static checks. If a required proof or target capability is missing at build time, the compiler must refuse to publish the artifacts. Account separately for any applicable outer wrappers and internal entry points. See [Native contracts](11-runtime-interop.md).
+
+<a id="versions"></a>
+
+## Immutable versions and conditional matching
+
+A statement `X := E` may appear in any position except the last in a sequence in a function body or a `maybe` block. It requires a previous binding of `X` in the current function. Evaluate the right side once in the old environment. On normal completion, subsequent statements use `X` to refer to a new immutable binding. The target cannot be `_`, an unbound name, or a variable captured from outside the current closure. The new version has a distinct identity that cannot collide with any user spelling. A closure captures the version in scope at its definition. The expression `X = E` still matches against the existing binding of `X`.
+
+```erlang
+versions() ->
+    X = 1, Saved = fun() -> X end,
+    X := X + 1, X := X * 2,
+    {Saved(), X}.
+```
+
+The result is `{1,4}`. To select the new version in a branch, write `X := case P of true -> X+1; false -> X end`. The operator `:=` cannot appear in patterns, guards, arguments, or nested expressions. Resource updates also follow the [ownership transfer rules](05-ownership.md#updates).
+
+A `maybe` block evaluates its statements in order. The initial version has no `else`. Only top-level statements in the block may use `P ?= E`. Evaluate `E` once. Continue on a match. The first mismatch immediately ends the block with the **entire value of that right-hand side**. If all matches succeed, the block returns the last item’s value. A final conditional match also returns the complete right-hand side. Repeated occurrences of a variable in a pattern must have equal values. If the checker can establish inequality in a conditional match, the match fails and returns the entire right-hand side. Ordinary `=` keeps its existing rules. The compiler may eliminate a repeated variable’s equality check only when it can prove equality. For an uninstantiated type, an unknown intersection leaves the possibility of a match, so the compiler must preserve both the runtime comparison and the complete right-hand side. It must check pattern syntax and names even in unreachable code. If a conditional match’s right-hand side binds a name and then throws, the enclosing scope may independently use a binding with that name after handling the exception. Nested blocks handle their own mismatches. New names and versions remain local to the block. Execution resumes outside the block, and earlier sends, writes, and ownership transfers remain in effect.
+
+The first item of a block can start with parentheses or a unary operator, as in `maybe (N) + 1 end`, `maybe -(N+1) end`, and `maybe (N), ok ?= E, N end`. Preserve the ordinary call interpretation when it completes the enclosing construct. For example, `case X of _ -> maybe (N) end` still calls `maybe/1`. With one more matching `end`, the inner expression can become a block returning `N`. Parentheses and other paired delimiters bound the scope in which tokens can match at the current level. In `try maybe (case N of _ -> maybe(N) end) + 1 end after ok end`, the innermost expression calls `maybe/1`. The first `end` closes `case`, the second closes the outer `maybe`, and the last closes `try`. If several complete parses exist, compare them left to right. At the first point of disagreement, prefer the existing call or operator interpretation. Whitespace leaves this priority unchanged. Writing `'maybe'(N)` explicitly always denotes an ordinary call. Interpret record names, field names, and qualified function names according to their positions. Names in `#r.else`, `R#r.end`, and `m:after()` do not participate in block matching.
+
+```erlang
+encode(Data) ->
+    maybe
+        {ok, B} ?= ebi_mem:alloc(1),
+        ok ?= ebi_mem:write(B, 0, Data),
+        {ok, ebi_mem:freeze(B)}
+    end.
+```
+
+Allocation failure returns the corresponding error. An out-of-bounds write returns `{error,bounds}` and destroys `B`. An ordinary comma still continues the sequence, and a dynamic mismatch with `=` still raises `badmatch`. Exceptions from the right-hand side follow the existing `try` and `after` rules. The [syntax index](12-grammar.md#updates) explains how these forms coexist with existing names and map syntax.
+
+## Evaluation, extensions, and parsing rules
+
+1. Wherever Erlang permits a choice of evaluation order, Ebi evaluates subexpressions **left to right, once each**. [Automatic effect inference](07-functions-effects.md#inference) collects an upper bound on possible effects. Checking the right-hand side first during inference leaves the execution order unchanged. In `f(left(), right())`, `left()` runs first. If it throws, neither `right()` nor `f` runs.
+2. Select clauses, patterns, guards, and branches using Erlang’s conditions and order. Short-circuit operators, `receive`, and `try … after` retain their respective control flow. The expression `false andalso work()` never calls `work/0`. Optimizations must not move a potentially throwing expression onto a path where it would otherwise never execute.
+3. Resource creation and reclamation are observable. If an expression in a sequence does not retain a temporary resource, its cleanup must finish before the next expression runs. For named owners, consuming calls, exceptions, and tail calls, see [Destruction rules](05-ownership.md).
+4. `stack:hint(Expr)` is a [stack placement declaration](06-regions.md) and needs no extension flag. The [explicit allocation operations](10-library.md#placement) are `heap:new/1`, `heap:alloc/1`, `heap:zalloc/1`, `arena:alloc/2`, and `arena:zalloc/2`. The only supported use of `gc:hint/1` is for [local read-only byte literals](06-regions.md#gc-bytes), as in `B = gc:hint(<<7,9>>)`. These qualified built-in names are reserved. Check their arity and reject attempts to use them through fabricated external declarations, imports, function references, or dynamic dispatch. Only `arena N of A -> ... end` still requires `-ebi([arena]).`.
+5. `-check` takes a single attribute value. The Ebi frontend parses extensions such as `M(A)`, kinds and generic behaviors, specialization, layouts, and regions. After checking attributes, types, and proofs, the compiler applies the [erasure rules](09-proof-erasure.md).

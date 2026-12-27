@@ -1,0 +1,16 @@
+-module(certified).
+-export([main/0]).
+-check({second/2, [no_alloc]}).
+
+-spec second(buffer(), unique(buffer())) -> buffer().
+second(_, B) -> B.
+
+-spec main() -> binary().
+main() ->
+    {ok, A} = ebi_mem:alloc(1),
+    {ok, B} = ebi_mem:alloc(1),
+    ok = ebi_mem:write(A, 0, <<70>>),
+    ok = ebi_mem:write(B, 0, <<90>>),
+    C = second(A, B),
+    ok = ebi_mem:free(A),
+    ebi_mem:freeze(C).

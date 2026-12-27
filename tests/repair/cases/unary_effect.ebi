@@ -1,0 +1,12 @@
+-module(unary_effect).
+-export([main/0]).
+-total([diff/1]).
+-spec diff(fun((ebi:nat()) -> ebi:nat())) -> ebi:nat(0).
+diff(F) -> F(0) - F(0).
+-spec pop(non_neg_integer()) -> non_neg_integer().
+pop(_) -> receive zero -> 0; one -> 1 end.
+-spec main() -> non_neg_integer().
+main() ->
+    self() ! zero,
+    self() ! one,
+    diff(fun pop/1).

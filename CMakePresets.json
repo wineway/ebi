@@ -1,0 +1,43 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {"name":"clang","generator":"Ninja","binaryDir":"${sourceDir}/build/clang",
+     "cacheVariables":{"CMAKE_CXX_COMPILER":"clang++-21","CMAKE_BUILD_TYPE":"Release"}},
+    {"name":"gcc","inherits":"clang","binaryDir":"${sourceDir}/build/gcc",
+     "cacheVariables":{"CMAKE_CXX_COMPILER":"g++-15"}},
+    {"name":"rocq","inherits":"clang","binaryDir":"${sourceDir}/build/ri-pure",
+     "cacheVariables":{"EBI_TEST_ROCQ":"ON","EBI_ROCQ_ROOT":"${sourceDir}/build/rocq-pure"}},
+    {"name":"iris","inherits":"rocq","binaryDir":"${sourceDir}/build/ri-iris",
+     "cacheVariables":{"EBI_TEST_IRIS":"ON","EBI_ROCQ_ROOT":"${sourceDir}/build/rocq"}},
+    {"name":"llvm","inherits":"clang","binaryDir":"${sourceDir}/build/llvm",
+     "cacheVariables":{"EBI_ENABLE_RUNTIME":"OFF"}},
+    {"name":"native","inherits":"clang","binaryDir":"${sourceDir}/build/native",
+     "cacheVariables":{"EBI_ENABLE_RUNTIME":"ON","EBI_ENABLE_GC":"ON"}},
+    {"name":"no-gc","inherits":"native","binaryDir":"${sourceDir}/build/no-gc",
+     "cacheVariables":{"EBI_ENABLE_GC":"OFF"}},
+    {"name":"asan","inherits":"clang","binaryDir":"${sourceDir}/build/asan",
+     "cacheVariables":{"CMAKE_C_COMPILER":"clang-21","CMAKE_BUILD_TYPE":"Debug","CMAKE_CXX_FLAGS_DEBUG":"-O1 -g1","EBI_SANITIZE":"ON"}}
+  ],
+  "buildPresets": [
+    {"name":"clang","configurePreset":"clang"},
+    {"name":"gcc","configurePreset":"gcc"},
+    {"name":"rocq","configurePreset":"rocq"},
+    {"name":"iris","inherits":"rocq","configurePreset":"iris"},
+    {"name":"llvm","configurePreset":"llvm"},
+    {"name":"native","configurePreset":"native"},
+    {"name":"no-gc","configurePreset":"no-gc"},
+    {"name":"asan","configurePreset":"asan"}
+  ],
+  "testPresets": [
+    {"name":"clang","configurePreset":"clang","output":{"outputOnFailure":true}},
+    {"name":"gcc","configurePreset":"gcc","output":{"outputOnFailure":true}},
+    {"name":"rocq","configurePreset":"rocq","output":{"outputOnFailure":true},
+     "filter":{"include":{"label":"^(proof|rocq)$"}},"execution":{"noTestsAction":"error","jobs":4}},
+    {"name":"iris","inherits":"rocq","configurePreset":"iris",
+     "filter":{"include":{"label":"^(proof|rocq|iris)$"}}},
+    {"name":"llvm","configurePreset":"llvm","output":{"outputOnFailure":true}},
+    {"name":"native","configurePreset":"native","output":{"outputOnFailure":true}},
+    {"name":"no-gc","configurePreset":"no-gc","output":{"outputOnFailure":true}},
+    {"name":"asan","configurePreset":"asan","output":{"outputOnFailure":true}}
+  ]
+}

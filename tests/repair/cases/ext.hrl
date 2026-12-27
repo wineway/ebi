@@ -1,0 +1,1 @@
+-spec ext:pos() -> 0.

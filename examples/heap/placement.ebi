@@ -1,0 +1,34 @@
+-module(placement).
+-ebi([arena]).
+-export([assemble/0, first/0, typed/1]).
+
+%% Both non-zero ranges must be written before they can be observed.
+-spec assemble() -> {ok, binary()} | {error, atom()}.
+assemble() ->
+    arena 2 of A ->
+        maybe
+            {ok, Head} ?= arena:alloc(A, 2),
+            ok ?= ebi_mem:write(Head, 0, <<69, 66>>),
+            {ok, Out} ?= heap:alloc(3),
+            ok ?= ebi_mem:copy(Head, 0, Out, 0, 2),
+            ok ?= ebi_mem:write(Out, 2, <<73>>),
+            {ok, ebi_mem:freeze(Out)}
+        end
+    end.
+
+-spec first() -> {ok, u8()} | {error, atom()}.
+first() ->
+    arena 8 of A ->
+        maybe
+            {ok, Zero} ?= arena:zalloc(A, 8),
+            {ok, S} ?= ebi_slice:checked_sub(Zero, 0, 1),
+            {ok, ebi_slice:get(S, 0)}
+        end
+    end.
+
+-spec typed(u32()) -> {ok, u32()} | {error, atom()}.
+typed(V) ->
+    maybe
+        {ok, C} ?= heap:new(V),
+        {ok, ebi_heap:take(C)}
+    end.

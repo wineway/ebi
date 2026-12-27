@@ -1,0 +1,60 @@
+-module(flow_demo).
+-export([main/0]).
+-spec id(A) -> A.
+id(X) -> X.
+-spec pair(integer(), integer()) -> {integer(),integer()}.
+pair(X,Y) -> {X,Y}.
+-spec order(integer()) -> {integer(),integer()}.
+order(X) -> pair(id(X),id(X + 1)).
+-spec choose(boolean()) -> integer().
+choose(T) ->
+    case T of
+        true -> X = 10;
+        false -> X = 20
+    end,
+    G = fun() -> X end,
+    G().
+-spec guarded(boolean(),integer()) -> boolean().
+guarded(T,N) -> T andalso (id(N) > 0).
+-spec protected(integer()) -> integer().
+protected(N) ->
+    try id(7 div N) of
+        X -> id(X)
+    catch
+        error:_ -> id(17)
+    after
+        id(23)
+    end.
+-spec wait() -> integer().
+wait() -> receive {ok,Y} when is_integer(Y) -> Y after id(0) -> 31 end.
+-spec items([integer()]) -> [integer()].
+items(Xs) -> [F * 2 || F <- Xs, F > 0].
+-spec repeated(integer()) -> integer().
+repeated(X) -> {A,A} = id({X,X}), A.
+-spec earlier(integer()) -> integer().
+earlier(X) -> {X,A} = id({X,X}), A.
+-spec nested(integer()) -> integer().
+nested(X) -> A = (A = id(X)), A.
+-spec captures([integer()]) -> [integer()].
+captures(Xs) ->
+    Fs = [fun() -> X end || X <- id(Xs)],
+    [F() || F <- Fs].
+-spec hold() -> integer().
+hold() ->
+    {ok, _Buffer} = ebi_mem:alloc(1),
+    Value = id(71),
+    receive after 0 -> Value end.
+-spec expire() -> integer().
+expire() ->
+    {ok, _} = ebi_mem:alloc(1),
+    Value = id(72),
+    receive after 0 -> Value end.
+-spec parameter(unique(buffer())) -> integer().
+parameter(_) ->
+    Value = id(73),
+    receive after 0 -> Value end.
+-spec main() -> term().
+main() ->
+    {ok, Buffer} = ebi_mem:alloc(1),
+    {order(7),choose(false),guarded(true,1),protected(0),wait(),items([1,0,3]),
+     hold(),expire(),parameter(Buffer),repeated(74),earlier(75),nested(76),captures([7,8])}.

@@ -1,0 +1,125 @@
+-module(recovery).
+-export([recover/4, nested/3, masked/3, parked/4, layers/4, chain/4]).
+-type point() :: {byte(),byte()}.
+
+-spec make(byte(),byte(),byte(),byte()) -> local(point()).
+make(X,Y,Before,After) ->
+    try
+        _ = 1 div Before,
+        P = stack:hint({X,Y}),
+        P
+    after
+        _ = 1 div After
+    end.
+
+%% Each handler reuses the space occupied by the failed body. A leak of
+%% even one inner slot makes the handler fail under the exact quota.
+-spec recover(byte(),byte(),byte(),byte()) -> 0..65535.
+recover(X,Y,Before,After) ->
+    Outer = make(X,Y,1,1),
+    try
+        Temp = stack:hint({Y,X}),
+        {A,B} = Temp,
+        {C,D} = make(A,B,Before,After),
+        C * 256 + D
+    catch
+        error:system_limit ->
+            {E,F} = Outer,
+            {G,H} = make(E,F,1,1),
+            G * 256 + H;
+        error:badarith ->
+            {I,J} = Outer,
+            Copy = stack:hint({I,J}),
+            {K,L} = Copy,
+            {M,N} = make(K,L,1,1),
+            M + N
+    end.
+
+%% A handler cannot catch its own failure or its own after.
+-spec nested(byte(),byte(),byte()) -> 0..65535.
+nested(X,Y,Z) ->
+    Outer = stack:hint({X,Y}),
+    try
+        try 84 div X
+        catch error:badarith -> 21 div Y
+        after _ = 1 div Z
+        end
+    catch
+        error:badarith -> {A,B} = Outer, 256 + A + B
+    end.
+
+-spec masked(byte(),byte(),byte()) -> byte().
+masked(X,Y,Z) ->
+    try
+        try 1 = X, 84 div Y
+        catch error:system_limit -> 71
+        after _ = 1 div Z
+        end
+    catch
+        error:badarith -> 72
+    end.
+
+%% On entry to either handler only Outer may remain. Its payload is read
+%% on another worker after the second suspension.
+-spec parked(byte(),byte(),byte(),byte()) -> 0..65535.
+parked(X,Y,N,Finish) ->
+    Outer = make(X,Y,1,1),
+    try
+        Temp = stack:hint({Y,X}),
+        receive
+            build -> {A,B} = Temp, {C,D} = make(A,B,1,N), C * 256 + D;
+            divide -> X div N;
+            mismatch -> 1 = N, 73
+        end
+    catch
+        error:badarith ->
+            receive
+                retry -> {E,F} = Outer, E * 256 + F;
+                again -> 21 div N
+            end;
+        error:system_limit ->
+            receive quota -> {G,H} = Outer, G + H end
+    after
+        1 = Finish
+    end.
+
+%% Inner survives its own handler. A second failure must release Inner
+%% before the outer handler can use its two bytes for a new result.
+-spec layers(byte(),byte(),byte(),byte()) -> 0..65535.
+layers(X,Y,N,Finish) ->
+    Outer = make(X,Y,1,1),
+    try
+        Inner = make(Y,X,1,1),
+        try receive stage -> 84 div N end
+        catch
+            error:badarith ->
+                receive
+                    inner_ok -> {A,B} = Inner, A * 256 + B;
+                    inner_fault -> 21 div N
+                end
+        after
+            _ = 1 div Finish
+        end
+    catch
+        error:badarith ->
+            {C,D} = Outer,
+            {E,F} = make(C,D,1,1),
+            E * 256 + F
+    end.
+
+-spec walk(u32(),byte(),byte(),byte()) -> local(point()).
+walk(0,X,Y,D) ->
+    _ = 1 div D,
+    stack:hint({X,Y});
+walk(N,X,Y,D) when N > 0 -> walk(N-1,Y,X,D).
+
+-spec chain(u32(),byte(),byte(),byte()) -> 0..65535.
+chain(N,X,Y,D) ->
+    Outer = make(X,Y,1,1),
+    try
+        {A,B} = walk(N,Y,X,D),
+        A * 256 + B
+    catch
+        error:system_limit -> 74;
+        error:badarith -> {C,E} = Outer, C + E
+    end.

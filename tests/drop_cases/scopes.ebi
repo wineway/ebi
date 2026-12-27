@@ -1,0 +1,508 @@
+-module(scopes).
+-ebi([arena]).
+-export([drop/0, keep/0, named/0, loop/1, fail/0, abandon/0, ignore/0,
+         choose/1, nested/1, head_copy/1, arena_fail/0, tail_read/0,
+         arguments/1, loan/1, run_pending/2, moved/1, nested_move/1,
+         branch/1, entry/1, explicit/1, if_tail/1, mailbox/0, timeout/1,
+         forwarded/2, discarded_after/0, partial/1, partial_arg/1,
+         roundtrip/1, carry/2, bound/1, saved/0, retained/0, mixed/1,
+         enclosing/1, caught/1, grouped/0, embedded/0, inner/1, kept/0,
+         scrutinee/0, published/1, joined/2, selected/2, exported/1, switched/1,
+         existing/1, protected/2,
+         collection/0, conditional/1, many/1, order/2, dynamic/2, unwrap/1, wrapped/1]).
+
+-spec next() -> atom().
+next() ->
+    case ebi_mem:alloc(1) of
+        {ok, _} -> ok;
+        {error, Why} -> Why
+    end.
+
+-spec drop() -> atom().
+drop() ->
+    {ok, _} = ebi_mem:alloc(1),
+    next().
+
+-spec keep() -> atom().
+keep() ->
+    R = {ok, _} = ebi_mem:alloc(1),
+    Status = next(),
+    {ok, _} = R,
+    Status.
+
+-spec named() -> atom().
+named() ->
+    {ok, _B} = ebi_mem:alloc(1),
+    Status = next(),
+    Status.
+
+-spec loop(non_neg_integer()) -> ok.
+loop(0) -> ok;
+loop(N) when N > 0 ->
+    {ok, B} = ebi_mem:alloc(1),
+    ok = ebi_mem:write(B, 0, <<1>>),
+    loop(N-1).
+
+-spec branch(non_neg_integer()) -> ok.
+branch(N) ->
+    {ok, _B} = ebi_mem:alloc(1),
+    case N of
+        0 -> ok;
+        M when M > 0 -> branch(M-1)
+    end.
+
+-spec if_tail(integer()) -> ok.
+if_tail(N) ->
+    {ok, _B} = ebi_mem:alloc(1),
+    if
+        N > 0 -> if_tail(N-1);
+        true -> ok
+    end.
+
+-spec mailbox() -> ok.
+mailbox() ->
+    {ok, _B} = ebi_mem:alloc(1),
+    receive
+        again -> mailbox();
+        done -> ok
+    end.
+
+-spec timeout(non_neg_integer()) -> ok.
+timeout(0) -> ok;
+timeout(N) when N > 0 ->
+    {ok, _B} = ebi_mem:alloc(1),
+    receive
+        done -> ok
+    after 0 ->
+        timeout(N-1)
+    end.
+
+-spec dynamic(non_neg_integer(), non_neg_integer()) -> ok.
+dynamic(0, _) -> ok;
+dynamic(N, T) when N > 0 ->
+    {ok, _B} = ebi_mem:alloc(1),
+    receive
+        done -> ok
+    after T ->
+        dynamic(N-1, T)
+    end.
+
+-spec entry(non_neg_integer()) -> ok.
+entry(N) ->
+    {ok, B} = ebi_mem:alloc(1),
+    transfer(N, B).
+
+-spec transfer(non_neg_integer(), unique(buffer())) -> ok.
+transfer(0, B) -> ebi_mem:free(B);
+transfer(N, B) when N > 0 -> transfer(N-1, B).
+
+-spec roundtrip(non_neg_integer()) -> binary().
+roundtrip(N) ->
+    {ok, B} = ebi_mem:alloc(1),
+    ebi_mem:freeze(hops(N, B)).
+
+-spec hops(non_neg_integer(), unique(buffer())) -> buffer().
+hops(0, B) -> B;
+hops(N, B) when N > 0 -> hops(N-1, B).
+
+-spec carry(non_neg_integer(), binary()) -> binary().
+carry(0, Bin) -> Bin;
+carry(N, Bin) when N > 0 ->
+    {ok, _B} = ebi_mem:alloc(1),
+    carry(N-1, Bin).
+
+-spec explicit(non_neg_integer()) -> ok.
+explicit(0) -> ok;
+explicit(N) when N > 0 ->
+    {ok, B} = ebi_mem:alloc(1),
+    ok = ebi_mem:free(B),
+    explicit(N-1).
+
+-spec fail() -> ok.
+fail() ->
+    {ok, _A} = ebi_mem:alloc(2),
+    {ok, _B} = ebi_mem:alloc(3),
+    erlang:error(middle).
+
+-spec abandon() -> ok.
+abandon() ->
+    ebi_mem:alloc(1),
+    ok.
+
+-spec both(unique({buffer(), buffer()})) -> ok.
+both(_) -> ok.
+
+-spec ignore() -> ok.
+ignore() ->
+    {ok, A} = ebi_mem:alloc(2),
+    {ok, B} = ebi_mem:alloc(3),
+    both({A, B}).
+
+-spec select(boolean(), unique(buffer()), unique(buffer())) -> buffer().
+select(Flag, A, B) ->
+    case Flag of
+        true -> A;
+        false -> B
+    end.
+
+-spec choose(boolean()) -> binary().
+choose(Flag) ->
+    {ok, A} = ebi_mem:alloc(2),
+    {ok, B} = ebi_mem:alloc(3),
+    ok = ebi_mem:write(A, 0, <<1,2>>),
+    ok = ebi_mem:write(B, 0, <<3,4,5>>),
+    Selected = select(Flag, A, B),
+    ebi_mem:freeze(Selected).
+
+-spec relay(unique(buffer())) -> buffer().
+relay(B) -> B.
+
+-spec modify(unique(buffer())) -> buffer().
+modify(B) ->
+    ok = ebi_mem:write(B, 0, <<9>>),
+    B.
+
+-spec joined(boolean(), integer()) -> binary().
+joined(Flag, X) ->
+    B = fresh(2),
+    T = case Flag of true -> relay(B); false -> B end,
+    {ok, _} = ebi_mem:read(T, 0, abs(1 div X)),
+    ebi_mem:freeze(T).
+
+-spec exported(boolean()) -> binary().
+exported(Flag) ->
+    B = fresh(2),
+    case Flag of
+        true -> T = relay(B), ok;
+        false -> T = B, ok
+    end,
+    ebi_mem:freeze(T).
+
+-spec replace(unique(buffer())) -> buffer().
+replace(B) ->
+    ok = ebi_mem:free(B),
+    fresh(3).
+
+-spec choose_holder(boolean(), atom(), unique(buffer())) -> buffer().
+choose_holder(Flag, Mode, B) ->
+    case Flag of
+        true ->
+            case Mode of
+                direct -> relay(B);
+                other -> replace(B);
+                _ -> modify(B)
+            end;
+        false -> B
+    end.
+
+-spec selected(boolean(), atom()) -> binary().
+selected(Flag, Mode) ->
+    T = choose_holder(Flag, Mode, fresh(2)),
+    ebi_mem:freeze(T).
+
+-spec tagged_holder(boolean(), unique(buffer())) ->
+    {left, buffer(), none} | {right, none, buffer()}.
+tagged_holder(Flag, B) ->
+    case Flag of
+        true -> {left, relay(B), none};
+        false -> {right, none, B}
+    end.
+
+-spec take_tagged(unique({left, buffer(), none} | {right, none, buffer()})) -> binary().
+take_tagged({left, B, none}) -> ebi_mem:freeze(B);
+take_tagged({right, none, B}) -> ebi_mem:freeze(B).
+
+-spec switched(boolean()) -> {binary(), binary()}.
+switched(Flag) ->
+    First = take_tagged(tagged_holder(Flag, fresh(2))),
+    B = fresh(3),
+    Second = take_tagged(case Flag of
+        true -> {left, B, none};
+        false -> {right, none, B}
+    end),
+    {First, Second}.
+
+-spec observe(boolean(), buffer()) -> ok.
+observe(Flag, B) ->
+    case (case Flag of true -> fresh(5); false -> B end) of
+        V -> {ok, _} = ebi_mem:read(V, 0, 1), ok
+    end.
+
+-spec existing(boolean()) -> binary().
+existing(Flag) ->
+    A = {ok, B} = ebi_mem:alloc(2),
+    case Flag of true -> fresh(3); false -> B end,
+    {ok, _} = ebi_mem:read(case Flag of true -> fresh(4); false -> B end, 0, 1),
+    ok = observe(Flag, B),
+    {ok, _} = A,
+    ebi_mem:freeze(B).
+
+-spec see({buffer(), integer()}) -> ok.
+see({B, _}) ->
+    {ok, _} = ebi_mem:read(B, 0, 1),
+    ok.
+
+-spec protected(boolean(), integer()) -> binary().
+protected(Flag, X) ->
+    B = fresh(2),
+    catch ebi_mem:read(case Flag of true -> fresh(3); false -> B end, 0, abs(1 div X)),
+    catch see({case Flag of true -> fresh(4); false -> B end, 1 div X}),
+    ebi_mem:freeze(B).
+
+-spec deliver(boolean(), boolean(), unique(buffer())) -> {kept, buffer()} | none.
+deliver(Keep, Direct, B) ->
+    case Keep of
+        true ->
+            case Direct of
+                true -> {kept, relay(B)};
+                false -> {kept, modify(B)}
+            end;
+        false -> none
+    end.
+
+-spec forwarded(boolean(), boolean()) -> binary() | none.
+forwarded(Keep, Direct) ->
+    {ok, B} = ebi_mem:alloc(2),
+    case deliver(Keep, Direct, B) of
+        {kept, K} -> ebi_mem:freeze(K);
+        none -> none
+    end.
+
+-spec maybe(boolean(), unique(buffer())) -> {kept, {buffer()}} | none.
+maybe(Flag, B) ->
+    case Flag of
+        true -> {kept, {B}};
+        false -> none
+    end.
+
+-spec nested(boolean()) -> binary() | none.
+nested(Flag) ->
+    {ok, X} = ebi_mem:alloc(2),
+    case maybe(Flag, relay(X)) of
+        {kept, {B}} -> ebi_mem:freeze(B);
+        none -> none
+    end.
+
+-spec raw(boolean()) -> buffer() | none.
+raw(true) -> fresh(2);
+raw(false) -> none.
+
+-spec unwrap(boolean()) -> binary() | none.
+unwrap(Flag) ->
+    case raw(Flag) of
+        none -> none;
+        B -> ebi_mem:freeze(B)
+    end.
+
+-spec tagged(boolean()) -> {result, {ok, buffer()} | {error, atom()}}.
+tagged(true) -> {result, ebi_mem:alloc(2)};
+tagged(false) -> {result, {error, declined}}.
+
+-spec wrapped(boolean()) -> binary() | atom().
+wrapped(Flag) ->
+    case tagged(Flag) of
+        {result, {ok, B}} -> ebi_mem:freeze(B);
+        {result, {error, Why}} -> Why
+    end.
+
+-spec tail_read() -> {ok, binary()} | {error, atom()}.
+tail_read() ->
+    {ok, B} = ebi_mem:alloc(4),
+    ebi_mem:read(B, 0, 4).
+
+-spec head_copy(binary()) -> {ok, binary()} | {error, atom()}.
+head_copy(Data) ->
+    arena 64 of A ->
+        {ok, B} = ebi_mem:alloc(A, 64),
+        case ebi_mem:write(B, 0, Data) of
+            ok -> ebi_mem:read(B, 0, byte_size(Data));
+            {error, Why} -> {error, Why}
+        end
+    end.
+
+-spec arena_fail() -> ok | {error, atom()}.
+arena_fail() ->
+    arena 4 of A ->
+        {ok, _} = ebi_mem:alloc(A, 5),
+        ok
+    end.
+
+-spec fresh(non_neg_integer()) -> buffer().
+fresh(N) ->
+    {ok, B} = ebi_mem:alloc(N),
+    B.
+
+-spec consume(unique(buffer()), unique(buffer()), integer()) -> ok.
+consume(_, _, _) -> ok.
+
+-spec arguments(integer()) -> ok.
+arguments(X) ->
+    consume(fresh(2), fresh(3), 1 div X).
+
+-spec moved(integer()) -> ok.
+moved(X) ->
+    {ok, A} = ebi_mem:alloc(2),
+    {ok, B} = ebi_mem:alloc(3),
+    consume(A, B, 1 div X).
+
+-spec nested_move(integer()) -> ok.
+nested_move(X) ->
+    {ok, A} = ebi_mem:alloc(2),
+    {ok, B} = ebi_mem:alloc(3),
+    consume(relay(A), B, 1 div X).
+
+-spec partial(integer()) -> ok.
+partial(X) ->
+    {A, B, _} = {fresh(2), fresh(3), 1 div X},
+    ebi_mem:free(A),
+    ebi_mem:free(B).
+
+-spec sink(unique({buffer(), {buffer(), integer()}})) -> ok.
+sink(_) -> ok.
+
+-spec partial_arg(integer()) -> ok.
+partial_arg(X) ->
+    sink({fresh(2), {fresh(3), 1 div X}}).
+
+-spec loan(integer()) -> {ok, binary()} | {error, atom()}.
+loan(X) ->
+    ebi_mem:read(fresh(2), 0, abs(2 div X)).
+
+-spec bound(integer()) -> {ok, binary()} | {error, atom()}.
+bound(X) ->
+    ebi_mem:read(_B = fresh(2), 0, abs(2 div X)).
+
+-spec saved() -> binary().
+saved() ->
+    {ok, _} = ebi_mem:read(B = fresh(2), 0, 2),
+    ok = ebi_mem:write(B, 1, <<7>>),
+    ebi_mem:freeze(B).
+
+-spec retained() -> atom().
+retained() ->
+    ebi_mem:read(_B = fresh(1), 0, 1),
+    Status = next(),
+    Status.
+
+-spec mixed(integer()) -> ok.
+mixed(X) ->
+    consume(fresh(2), _B = fresh(3), 1 div X).
+
+-spec enclosing(integer()) -> binary().
+enclosing(X) ->
+    {ok, _} = ebi_mem:read(A = fresh(2), 0, abs(2 div X)),
+    {ok, _} = ebi_mem:read(B = fresh(3), 0, abs(3 div X)),
+    ok = ebi_mem:copy(A, 0, B, 0, 2),
+    ebi_mem:freeze(B).
+
+-spec caught(integer()) -> ok.
+caught(X) ->
+    catch ebi_mem:read(_B = fresh(2), 0, abs(2 div X)),
+    ok.
+
+-spec grouped() -> binary().
+grouped() ->
+    begin
+        B = fresh(2),
+        ok = ebi_mem:write(B, 0, <<3>>)
+    end,
+    ebi_mem:freeze(B).
+
+-spec embedded() -> binary().
+embedded() ->
+    ok = begin
+        B = fresh(2),
+        ok = ebi_mem:write(B, 0, <<4>>)
+    end,
+    ebi_mem:freeze(B).
+
+-spec inner(integer()) -> binary().
+inner(X) ->
+    {ok, _} = ebi_mem:read(begin A = fresh(2), B = fresh(3), B end, 0, abs(1 div X)),
+    ebi_mem:freeze(A).
+
+-spec kept() -> atom().
+kept() ->
+    ok = begin _B = fresh(1), ok end,
+    Status = next(),
+    Status.
+
+-spec scrutinee() -> binary().
+scrutinee() ->
+    case B = fresh(2) of
+        _ -> ok
+    end,
+    ebi_mem:freeze(B).
+
+-spec published(boolean()) -> binary().
+published(Flag) ->
+    case Flag of
+        true -> B = fresh(2), ok;
+        false -> ebi_mem:read(B = fresh(3), 0, 1), ok
+    end,
+    ebi_mem:freeze(B).
+
+-spec conditional(boolean()) -> binary().
+conditional(Flag) ->
+    ok = if
+        Flag -> B = fresh(2), ok;
+        true -> B = fresh(3), ok
+    end,
+    ebi_mem:freeze(B).
+
+-spec many(boolean()) -> binary().
+many(Flag) ->
+    case Flag of
+        true ->
+            A = fresh(2),
+            {ok, B} = ebi_mem:alloc(3),
+            ok;
+        false ->
+            B = fresh(2),
+            A = fresh(3),
+            ok
+    end,
+    ok = ebi_mem:copy(A, 0, B, 0, 1),
+    ebi_mem:freeze(B).
+
+-spec order(boolean(), integer()) -> ok.
+order(Flag, X) ->
+    case Flag of
+        true -> A = fresh(2), B = fresh(3), ok;
+        false -> B = fresh(3), A = fresh(2), ok
+    end,
+    {ok, _} = ebi_mem:read(A, 0, 1),
+    {ok, _} = ebi_mem:read(B, 0, abs(1 div X)),
+    ok.
+
+-spec collection() -> ok.
+collection() ->
+    [ebi_mem:read(_B = fresh(1), 0, 1) || _ <- [1,2,3]],
+    ok.
+
+-spec pending(boolean(), boolean()) -> {ok, buffer()} | {error, atom()}.
+pending(Body, After) ->
+    try
+        case Body of
+            true -> ebi_mem:alloc(3);
+            false -> erlang:error(body_failed)
+        end
+    after
+        self() ! cleanup,
+        case After of
+            true -> ok;
+            false -> erlang:error(after_failed)
+        end
+    end.
+
+-spec run_pending(boolean(), boolean()) -> binary() | atom().
+run_pending(Body, After) ->
+    case pending(Body, After) of
+        {ok, B} -> ebi_mem:freeze(B);
+        {error, Why} -> Why
+    end.
+
+-spec discarded_after() -> binary().
+discarded_after() ->
+    {ok, B} = try ebi_mem:alloc(2) after ebi_mem:alloc(3) end,
+    ebi_mem:freeze(B).

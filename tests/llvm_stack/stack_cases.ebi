@@ -1,0 +1,43 @@
+-module(stack_cases).
+-export([narrow/2, nested/2, fault/2, loop/3]).
+-type point() :: {byte(), byte()}.
+
+-spec narrow(1..254, 1..254) -> 0..510.
+narrow(X, Y) ->
+    P = stack:hint({X, Y}),
+    {A, B} = P,
+    A + B.
+
+-spec make(byte(), byte()) -> local(point()).
+make(X, Y) ->
+    P = stack:hint({X, Y}),
+    P.
+
+-spec nested(byte(), byte()) -> 0..65535.
+nested(X, Y) ->
+    Outer = make(X, Y),
+    Inner = make(Y, X),
+    {A, _} = Outer,
+    {B, _} = Inner,
+    A * 256 + B.
+
+-spec checked_point(byte(), byte()) -> local(point()).
+checked_point(X, Y) ->
+    _ = 1 div Y,
+    P = stack:hint({X, Y}),
+    P.
+
+-spec fault(byte(), byte()) -> 0..510.
+fault(X, Y) ->
+    Outer = make(X, Y),
+    Inner = checked_point(X, Y),
+    {A, _} = Outer,
+    {_, B} = Inner,
+    A + B.
+
+-spec loop(u32(), byte(), byte()) -> byte().
+loop(0, X, _) -> X;
+loop(N, X, Y) when N > 0 ->
+    Pair = stack:hint({X, Y}),
+    {A, B} = Pair,
+    loop(N - 1, B, A).

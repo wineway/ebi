@@ -1,0 +1,76 @@
+-module(view_bytes).
+-ebi([arena]).
+-export([probe/3, extent/2, bound/1, direct/0, nested/3, regional/2, incoming/1]).
+
+-spec probe(integer(), integer(), integer()) -> {ok, u8()} | {error, bounds}.
+probe(O, N, I) ->
+    {ok, B} = heap:alloc(8),
+    ok = ebi_mem:write(B, 1, <<10, 20, 255>>),
+    ok = ebi_mem:write(B, 5, <<30, 40>>),
+    case ebi_slice:checked_sub(B, O, N) of
+        {ok, S} -> ebi_slice:at(S, I);
+        {error, bounds} -> {error, bounds}
+    end.
+
+-spec extent(integer(), integer()) -> {ok, usize()} | {error, bounds}.
+extent(O, N) ->
+    {ok, B} = heap:alloc(8),
+    ok = ebi_mem:write(B, 1, <<10, 20>>),
+    case ebi_slice:checked_sub(B, O, N) of
+        {ok, S} -> {ok, ebi_slice:length(S)};
+        {error, bounds} -> {error, bounds}
+    end.
+
+-spec bound(integer()) -> u8().
+bound(O) ->
+    {ok, B} = heap:alloc(8),
+    ok = ebi_mem:write(B, 2, <<41, 42>>),
+    {ok, S} = ebi_slice:checked_sub(B, O, 2),
+    ebi_slice:get(S, 1).
+
+-spec direct() -> u8().
+direct() ->
+    {ok, B} = heap:zalloc(8),
+    ok = ebi_mem:write(B, 2, <<10, 20, 30, 40>>),
+    {ok, S} = ebi_slice:checked_sub(B, 2, 4),
+    T = ebi_slice:sub(S, 1, 2),
+    ok = ebi_mem:write(B, 0, <<50, 60>>),
+    Byte = ebi_slice:get(T, 1),
+    ok = ebi_mem:write(B, 4, <<70>>),
+    Byte.
+
+-spec nested(integer(), integer(), integer()) -> {ok, u8()} | {error, bounds}.
+nested(O, N, I) ->
+    {ok, B} = heap:zalloc(8),
+    ok = ebi_mem:write(B, 2, <<10, 20, 30, 40>>),
+    {ok, S} = ebi_slice:checked_sub(B, 2, 3),
+    case ebi_slice:checked_sub(S, O, N) of
+        {ok, T} ->
+            case ebi_slice:length(T) of
+                0 -> {ok, 0};
+                _ -> ebi_slice:at(T, I)
+            end;
+        {error, bounds} -> {error, bounds}
+    end.
+
+-spec regional(integer(), integer()) -> {ok, u8()} | {error, atom()}.
+regional(O, N) ->
+    arena 8 of A ->
+        {ok, _} = arena:zalloc(A, 3),
+        {ok, B} = arena:alloc(A, 5),
+        ok = ebi_mem:write(B, 2, <<90, 91>>),
+        case ebi_slice:checked_sub(B, O, N) of
+            {ok, S} -> ebi_slice:at(S, 0);
+            {error, bounds} -> {error, bounds}
+        end
+    end.
+
+-spec incoming(slice(u8())) -> {ok, u8()} | {error, bounds}.
+incoming(S) ->
+    case second(S) of
+        {ok, T} -> ebi_slice:at(T, 0);
+        {error, bounds} -> {error, bounds}
+    end.
+
+-spec second(slice(u8())) -> {ok, slice(1, u8())} | {error, bounds}.
+second(S) -> ebi_slice:checked_sub(S, 1, 1).

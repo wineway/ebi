@@ -1,0 +1,14 @@
+-module(checked_update).
+-export([replace/1]).
+-check({set/2, [in_place, no_copy]}).
+
+-spec set(unique(buffer()), binary()) -> buffer().
+set(B, Data) ->
+    ok = ebi_mem:write(B, 0, Data),
+    B.
+
+-spec replace(binary()) -> binary().
+replace(Data) ->
+    {ok, B} = heap:zalloc(2),
+    B := set(B, Data),
+    ebi_mem:freeze(B).

@@ -1,0 +1,18 @@
+#pragma once
+
+#include "ebi/core.hpp"
+
+namespace ebi {
+// Interface declarations are resolved before any implementation is checked.
+// Dispatch only considers named constructor applications from typed contexts.
+Ty applyConstructor(Program& program, const Ty& head, const Ty& element);
+bool owningApplicative(const Program& program);
+void prepareBehaviours(Program& program);
+void collectKinds(Program& program, Module& module, Signature& sig);
+std::set<std::string> moduleCandidates(const Function& f, const std::string& receiver);
+void resolveOperation(Program& program, Function& f, const Node& e);
+void validateBehaviours(Program& program);
+void checkSelectedHeads(const Node& call, const Subst& heads, const Types& arguments);
+void sortInstances(Program& program);
+std::string dumpGenerics(const Function& f);
+} // namespace ebi

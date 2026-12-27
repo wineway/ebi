@@ -1,0 +1,17 @@
+-module(bench_sum).
+-export([sum/1]).
+
+-spec sum(slice(u32())) -> {ok, u64()} | {error, overflow}.
+sum(Values) -> accumulate(Values, 0, 0).
+
+-spec accumulate(slice(u32()), non_neg_integer(), u64()) ->
+    {ok, u64()} | {error, overflow}.
+accumulate(Values, I, Acc) ->
+    case ebi_slice:at(Values, I) of
+        {error, bounds} -> {ok, Acc};
+        {ok, X} ->
+            case ebi_num:checked(u64, Acc + X) of
+                {ok, Sum} -> accumulate(Values, I + 1, Sum);
+                {error, overflow} -> {error, overflow}
+            end
+    end.

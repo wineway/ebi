@@ -1,0 +1,16 @@
+-module(typed_move).
+-export([swap/2]).
+
+-spec replace(unique(ebi_heap:cell(u32())), u32()) -> ebi_heap:cell(u32()).
+replace(C, Next) ->
+    ok = ebi_heap:store(C, Next),
+    C.
+
+-spec swap(u32(), u32()) -> {ok, {u32(), u32()}} | {error, atom()}.
+swap(Initial, Next) ->
+    maybe
+        {ok, C} ?= ebi_heap:alloc(Initial),
+        Before = ebi_heap:load(C),
+        C := replace(C, Next),
+        {ok, {Before, ebi_heap:take(C)}}
+    end.

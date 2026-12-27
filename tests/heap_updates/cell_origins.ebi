@@ -1,0 +1,83 @@
+-module(cell_origins).
+-export([roundtrip/1, projected/1, ordinary/2, tagged/2, callback/0, reordered/0, structural/0]).
+-export_ebi([source/0]).
+-export_type([item/0]).
+-record(sample, {tag :: u8(), count :: u32()}).
+-layout(sample, native).
+-type item() :: #sample{}.
+-record(box, {value :: item(), flag :: boolean()}).
+-record(pair, {a :: u8(), b :: u32()}).
+
+-spec source() -> item().
+source() -> #sample{tag=1,count=41}.
+
+%% The field refinements differ. The declaration and storage are identical.
+-spec roundtrip(boolean()) -> {item(), item()}.
+roundtrip(Flag) ->
+    X = case Flag of
+        true -> #sample{tag=1,count=41};
+        false -> #sample{tag=2,count=42}
+    end,
+    Initial = X,
+    {ok,C} = ebi_heap:alloc(Initial),
+    Before = ebi_heap:load(C),
+    {ok,Next} = case Flag of
+        true -> {ok,#sample{tag=3,count=43}};
+        false -> {ok,#sample{tag=4,count=44}}
+    end,
+    ok = ebi_heap:store(C, Next),
+    {Before,ebi_heap:take(C)}.
+
+-spec pass(item()) -> item().
+pass(V) -> V.
+
+%% Both the selected tag and the remaining cases keep the source declaration.
+-spec narrowed(item()) -> item().
+narrowed(Value) ->
+    case {ok, #{item=>Value}} of
+        {ok,#{item:=#sample{tag=1}=Y}} -> pass(Y);
+        {ok,#{item:=Y}} -> pass(Y)
+    end.
+
+%% A known tuple position and a required map key both retain the declaration.
+-spec projected(boolean()) -> {item(), item()}.
+projected(Flag) ->
+    P = case Flag of true -> {ok,#sample{tag=1,count=41}};
+                     false -> {ok,#sample{tag=2,count=42}} end,
+    {ok,C} = ebi_heap:alloc(pass(element(2,P))),
+    Before = narrowed(ebi_heap:load(C)),
+    M = case Flag of true -> #{value=>#sample{tag=3,count=43}};
+                     false -> #{value=>#sample{tag=4,count=44}} end,
+    #{value:=Next} = M,
+    ok = ebi_heap:store(C, Next),
+    {Before,ebi_heap:take(C)}.
+
+%% Structural tuple use has no cell storage requirement.
+-spec ordinary(boolean(), item()) -> {sample, u8(), u32()}.
+ordinary(Flag, V) ->
+    case Flag of true -> V; false -> {sample,1,2} end.
+
+-spec structural() -> {#pair{}, u32(), u32()}.
+structural() ->
+    X = {sample,1,42},
+    {{pair,1,2}, {sample,1,41}#sample.count, X#sample.count}.
+
+-spec tagged(boolean(), item()) -> {true,item()} | {false,item()}.
+tagged(Flag, V) -> {Flag,V}.
+
+%% The receiver accepts any matching tuple, so a native record is safe.
+-spec inspect({sample,u8(),u32()}) -> integer().
+inspect({sample,A,B}) -> A+B.
+
+-spec invoke(fun((item()) -> integer())) -> integer().
+invoke(F) -> F(source()).
+
+-spec callback() -> integer().
+callback() -> invoke(fun inspect/1).
+
+-spec reordered() -> item().
+reordered() ->
+    Box = #box{flag=begin self() ! first, true end,
+               value=begin self() ! second, #sample{count=41,tag=1} end},
+    {ok,C} = ebi_heap:alloc(Box#box.value),
+    ebi_heap:take(C).

@@ -1,0 +1,39 @@
+-module(version_proof).
+-export([main/0]).
+-total([main/0, bump/1, prefix/1, tagged/1, hit/1, last/1, nested/1, plain/1,
+         known/0, later/1, guarded/1]).
+
+-spec bump(ebi:nat(N)) -> ebi:nat(ebi:add(N,1)).
+bump(X) -> X := X+1, X.
+
+-spec prefix(ebi:nat(N)) -> ebi:nat(ebi:add(N,1)).
+prefix(X) -> maybe X := X+1, X end.
+
+-spec tagged(ebi:nat(N)) -> ebi:nat(ebi:add(N,1)).
+tagged(X) -> maybe {ok,V} ?= {ok,X}, X := V+1, X end.
+
+-spec hit(ebi:nat(N)) -> ebi:nat(N).
+hit(X) -> maybe 1 ?= X, X := 1, X end.
+
+-spec last(ebi:nat(N)) -> ebi:nat(N).
+last(X) -> maybe 1 ?= X end.
+
+-spec nested(ebi:nat(N)) -> ebi:nat(N).
+nested(X) -> maybe 0 ?= X, 1 ?= X, X end.
+
+-spec plain(ebi:nat(N)) -> ebi:nat(N).
+plain(X) -> maybe Y ?= X end.
+
+-spec known() -> ebi:nat(0).
+known() -> maybe 0 ?= 0 end.
+
+-spec later(ebi:nat(N)) -> ebi:nat(N).
+later(X) -> Result = maybe 0 ?= X, X := X+0, X end, Result.
+
+-spec guarded(ebi:nat(N)) -> ebi:nat(N).
+guarded(X) -> maybe 1 ?= X, _ = 1 div X, X end.
+
+-spec main() -> ebi:nat().
+main() ->
+    nested(known()) + guarded(hit(last(1))) +
+    later(plain(hit(last(tagged(prefix(bump(38))))))).

@@ -1,0 +1,99 @@
+-module(protected).
+-export([test/3, access/1, fail/1, during/2, holds/2, release/0,
+         pending/2, nested/2, stages/2, chain/2]).
+
+-type point() :: {byte(),byte()}.
+-spec make(byte(),byte(),byte()) -> local(point()).
+make(X,Y,N) ->
+    try
+        P = stack:hint({X,Y}),
+        P
+    after
+        _=1 div N
+    end.
+
+-spec test(byte(),byte(),byte()) -> 0..510.
+test(X,Y,N) ->
+    {A,B} = make(X,Y,N),
+    A+B.
+
+-spec access(byte()) -> byte().
+access(X) ->
+    {ok, B} = ebi_mem:alloc(3),
+    try 5 div X after ebi_mem:free(B) end.
+
+-spec fail(byte()) -> byte().
+fail(N) -> try 5 div N after 1 = N end.
+
+-spec during(byte(),byte()) -> 0..510.
+during(X,Y) ->
+    {ok, H}=ebi_mem:alloc(8),
+    P=stack:hint({X,Y}),
+    try
+        receive
+            ready -> {A,B}=P, A+B;
+            end_now -> 7;
+            fault -> X div Y
+        end
+    after
+        ebi_mem:free(H)
+    end.
+
+-spec holds(byte(),byte()) -> 0..510.
+holds(X,Y) ->
+    {ok, H}=ebi_mem:alloc(8),
+    try
+        X+Y
+    after
+        receive ready -> ebi_mem:free(H) end
+    end.
+
+-spec release() -> ok.
+release() ->
+    {ok, B} = ebi_mem:alloc(1),
+    try ok after ebi_mem:free(B) end.
+
+-spec pending(byte(),byte()) -> byte().
+pending(X,Y) ->
+    {ok, H} = ebi_mem:alloc(8),
+    try
+        X div Y
+    after
+        receive
+            ready -> ebi_mem:free(H);
+            replace -> ebi_mem:free(H), 1 = Y
+        end
+    end.
+
+-spec nested(byte(),byte()) -> byte().
+nested(X,Y) ->
+    {ok, H} = ebi_mem:alloc(4),
+    try
+        try 120 div X after 1 = Y end
+    after
+        ebi_mem:free(H)
+    end.
+
+-spec stages(byte(),byte()) -> byte().
+stages(X,Y) ->
+    {ok, H} = ebi_mem:alloc(8),
+    P = stack:hint({X,Y}),
+    try
+        receive body -> {A,B} = P, A div B end
+    after
+        receive cleanup -> ebi_mem:free(H) end
+    end.
+
+-spec chain(byte(),byte()) -> byte().
+chain(X,Y) ->
+    {ok, A} = ebi_mem:alloc(3),
+    {ok, B} = ebi_mem:alloc(5),
+    try
+        try
+            X div Y
+        after
+            receive inner -> ebi_mem:free(B) end
+        end
+    after
+        receive outer -> ebi_mem:free(A) end
+    end.

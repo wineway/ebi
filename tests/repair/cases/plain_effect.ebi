@@ -1,0 +1,14 @@
+-module(plain_effect).
+-export([main/0]).
+-spec diff(fun(() -> non_neg_integer())) -> integer().
+diff(F) ->
+    A = F(),
+    B = F(),
+    A - B.
+-spec pop() -> non_neg_integer().
+pop() -> receive zero -> 0; one -> 1 end.
+-spec main() -> integer().
+main() ->
+    self() ! zero,
+    self() ! one,
+    diff(fun pop/0).

@@ -1,0 +1,9 @@
+-module(sigma).
+-export([pack/1, main/0]).
+-total([pack/1, main/0]).
+
+-spec pack(ebi:vec(N, A)) -> ebi:sigma(ebi:nat(L), ebi:vec(L, A)).
+pack(Xs) -> {length(Xs), Xs}.
+
+-spec main() -> ebi:sigma(ebi:nat(N), ebi:vec(N, ebi:nat())).
+main() -> pack([2, 3, 5]).

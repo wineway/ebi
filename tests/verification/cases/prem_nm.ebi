@@ -1,0 +1,5 @@
+-module(premise).
+-proof([test/3]).
+-spec test(ebi:nat(N), ebi:nat(M), ebi:val(I, ebi:fin(N) | ebi:fin(M))) ->
+  ebi:eq(ebi:sub(N,I), ebi:sub(N,I)).
+test(_,_,_) -> ebi:refl().

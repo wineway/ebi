@@ -1,0 +1,8 @@
+-module(demo).
+-export([main/0]).
+
+-spec main() -> integer().
+main() ->
+    double(21).
+
+double(X) -> X * 2.

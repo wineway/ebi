@@ -1,0 +1,79 @@
+-module(typed_native).
+-export([byte/2, release/1, implicit/1, ignored/1, mixed/1, fail/2, encode/1, versions/0,
+         prepare/2, guarded/2, finish/2]).
+
+-spec byte(u8(), u8()) -> {ok, {u8(), u8()}} | {error, atom()}.
+byte(X,Y) ->
+    maybe
+        {ok, C} ?= ebi_heap:alloc(X),
+        Before = ebi_heap:load(C),
+        ebi_heap:store(C,Y),
+        {ok,{Before,ebi_heap:take(C)}}
+    end.
+
+-spec release(u32()) -> u32().
+release(X) ->
+    {ok, C} = ebi_heap:alloc(X),
+    Snapshot = ebi_heap:load(C),
+    ok = ebi_heap:free(C),
+    Snapshot.
+
+-spec implicit(u32()) -> u32().
+implicit(X) ->
+    {ok, C} = ebi_heap:alloc(X),
+    ebi_heap:load(C).
+
+-spec ignored(u32()) -> u32().
+ignored(X) -> ebi_heap:alloc(X), X.
+
+-spec mixed(u32()) -> {ok,u32()} | {error, atom()}.
+mixed(X) ->
+    maybe
+        {ok, C} ?= ebi_heap:alloc(X),
+        {ok, B} ?= ebi_mem:alloc(1),
+        ok = ebi_mem:free(B),
+        {ok, ebi_heap:take(C)}
+    end.
+
+-spec checked(unique(ebi_heap:cell(u32())), u32()) -> ebi_heap:cell(u32()).
+checked(C,N) -> 1 div N, C.
+
+-spec fail(u32(), u32()) -> u32().
+fail(X,N) ->
+    {ok, C} = ebi_heap:alloc(X),
+    C := checked(C,N),
+    ebi_heap:take(C).
+
+-spec prepare(u32(), u32()) -> u32().
+prepare(X,N) ->
+    {ok,C} = ebi_heap:alloc(X),
+    C := checked(C,1 div N),
+    ebi_heap:take(C).
+
+-spec guarded(u32(), u32()) -> u32().
+guarded(X,N) ->
+    {ok,C} = ebi_heap:alloc(X),
+    try ebi_heap:load(C) div N after ebi_heap:free(C) end.
+
+-spec finish(u32(), u32()) -> u32().
+finish(X,N) ->
+    {ok,C} = ebi_heap:alloc(X),
+    try ebi_heap:take(C) after _ = 1 div N end.
+
+-spec encode(binary()) -> {ok, binary()} | {error, atom()}.
+encode(Data) ->
+    maybe
+        {ok, B} ?= ebi_mem:alloc(1),
+        ok ?= ebi_mem:write(B,0,Data),
+        {ok, ebi_mem:freeze(B)}
+    end.
+
+-spec set(unique(buffer()), binary()) -> buffer().
+set(B,Data) -> ok = ebi_mem:write(B,0,Data), B.
+
+-spec versions() -> binary().
+versions() ->
+    {ok, B} = ebi_mem:alloc(1),
+    B := set(B,<<41>>),
+    B := set(B,<<42>>),
+    ebi_mem:freeze(B).

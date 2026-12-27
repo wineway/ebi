@@ -1,0 +1,15 @@
+-module(readback).
+-export([main/0]).
+
+-spec set(unique(buffer()), binary()) -> buffer().
+set(B, Data) ->
+    {ok, _Old} = ebi_mem:read(B, 0, 1),
+    ok = ebi_mem:write(B, 0, Data),
+    B.
+
+-spec main() -> binary().
+main() ->
+    {ok, B0} = ebi_mem:alloc(1),
+    B1 = set(B0, <<41>>),
+    B2 = set(B1, <<42>>),
+    ebi_mem:freeze(B2).

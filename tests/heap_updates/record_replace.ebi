@@ -1,0 +1,15 @@
+-module(record_replace).
+-export_ebi([change/2]).
+-record(sample,{tag :: u8(),count :: u32()}).
+-layout(sample,native).
+-export([demo/1]).
+-spec change(unique(ebi_heap:cell(#sample{})), #sample{}) -> ebi_heap:cell(#sample{}).
+change(C,V) ->
+    ok = ebi_heap:store(C,V),
+    C.
+
+-spec demo(#sample{}) -> #sample{}.
+demo(P) ->
+    {ok,C} = ebi_heap:alloc(P),
+    Next = change(C,#sample{tag=4,count=99}),
+    ebi_heap:take(Next).

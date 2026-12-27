@@ -1,0 +1,93 @@
+#pragma once
+
+#include "ebi/core.hpp"
+
+namespace ebi {
+enum class Permission { Value, Read, Write, Own };
+std::string_view permissionName(Permission permission);
+enum class Action { Acquire, Read, Write, Move, Return, Drop };
+using ResourceId = unsigned;
+using LoanId = unsigned;
+
+// One projection is one source tuple boundary. The tag, when present,
+// distinguishes an owning result from the non-owning alternatives.
+struct Projection {
+    unsigned field{}, arity{};
+    std::optional<std::string> tag;
+    auto operator<=>(const Projection&) const = default;
+};
+using Path = std::vector<Projection>;
+
+struct ResourceEvent {
+    Action action;
+    ResourceId resource;
+    unsigned valueId;
+    Loc loc;
+    LoanId loan{};
+    std::string source;
+    bool operator==(const ResourceEvent&) const = default;
+};
+struct ExistingOwner {
+    std::string binding;
+    Path path;
+    bool operator==(const ExistingOwner&) const = default;
+};
+struct Cleanup {
+    ResourceId resource;
+    Path path;
+    // Check only these result projections for a transferred owner. Empty
+    // means this expression does not deliver the resource to the caller.
+    std::vector<Path> forwarded;
+    bool immediate{}, exceptionOnly{};
+    // A branch can also publish an Erlang variable independent of its value.
+    std::string binding;
+    // A temporary can also be a reference to an existing owner on another
+    // path. Never drop the latter as if this expression had acquired it.
+    std::vector<ExistingOwner> existing;
+    bool operator==(const Cleanup&) const = default;
+};
+
+struct ParameterContract {
+    Ty type;
+    Permission permission{};
+    bool explicitMode{};
+    bool local{}, once{};
+};
+
+struct UpdateRelation;
+
+struct FunctionContract {
+    static constexpr unsigned version = 2;
+    std::vector<ParameterContract> inputs;
+    ParameterContract output;
+    std::set<std::string> resultSources;
+    // Direct return of an input permits only the independently required
+    // destructors, in the order specified here. Verify both after emission.
+    std::optional<size_t> directForward;
+    std::vector<size_t> forwardDrops;
+    // A write may retain logical identity without being a direct transfer.
+    std::shared_ptr<const UpdateRelation> update;
+    std::shared_ptr<const CallbackContract> callbacks;
+    std::vector<ResourceEvent> events;
+    // Before ownership is committed, an older interface must see only
+    // complete initialized buffers. Call sites are local to this program.
+    std::set<unsigned> initializedCalls;
+    std::map<unsigned, std::vector<Cleanup>> cleanups, argumentCleanups, pendingCleanups;
+    // A named binding inside an operand survives the call which uses it.
+    std::map<unsigned, std::vector<Cleanup>> boundCleanups;
+    // A declaration on an unchecked call cannot vouch for the returned data.
+    bool validateResult{};
+    bool pure{}, total{};
+    bool mayThrow{true}, mayDiverge{true};
+};
+
+bool resourceType(const Ty& t);
+bool modeType(const Ty& t);
+std::optional<Signature> memorySignature(const Node& x);
+void checkContracts(Program& program);
+void checkInitialization(Program& program);
+struct LocalResults;
+void checkOwnership(const Function& f, FunctionContract& contract, const LocalResults& locals);
+std::string normalizedContract(const Function& f);
+std::string dumpContract(const Function& f);
+} // namespace ebi

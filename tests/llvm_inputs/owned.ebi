@@ -1,0 +1,65 @@
+-module(owned).
+-export_ebi([pass/1, choose/2]).
+-export([copy/1, fail/1, early/0, held/0, loop/1, prepare/1, bounds/1, huge/0]).
+
+-spec pass(unique(buffer())) -> buffer().
+pass(B) -> B.
+
+-spec choose(unique(buffer()), unique(buffer())) -> buffer().
+choose(_, B) -> B.
+
+-spec copy(binary()) -> binary().
+copy(Data) ->
+    {ok, A} = ebi_mem:alloc(byte_size(Data)),
+    {ok, B} = ebi_mem:alloc(byte_size(Data)),
+    ok = ebi_mem:write(A, 0, Data),
+    ok = ebi_mem:copy(A, 0, B, 0, byte_size(Data)),
+    ebi_mem:freeze(B).
+
+-spec fail(u32()) -> non_neg_integer().
+fail(N) ->
+    {ok, _B} = ebi_mem:alloc(1),
+    1 div N.
+
+-spec early() -> ok.
+early() ->
+    {ok, _} = ebi_mem:alloc(1),
+    {ok, B} = ebi_mem:alloc(1),
+    ebi_mem:free(B).
+
+-spec held() -> ok.
+held() ->
+    R = {ok, _} = ebi_mem:alloc(1),
+    {ok, B} = ebi_mem:alloc(1),
+    {ok, _} = R,
+    ebi_mem:free(B).
+
+-spec loop(u32()) -> ok.
+loop(0) -> ok;
+loop(N) when N > 0 ->
+    {ok, B} = ebi_mem:alloc(1),
+    ok = ebi_mem:write(B, 0, <<1>>),
+    loop(N - 1).
+
+-spec consume(unique(buffer()), non_neg_integer()) -> ok.
+consume(B, _) -> ebi_mem:free(B).
+
+-spec prepare(u32()) -> ok.
+prepare(N) ->
+    {ok, B} = ebi_mem:alloc(1),
+    consume(B, 1 div N).
+
+-spec bounds(binary()) -> {ok, u8()} | {error, bounds}.
+bounds(Data) ->
+    {ok, B} = ebi_mem:alloc(1),
+    case ebi_mem:write(B, 1, Data) of
+        ok -> {ok, 1};
+        {error, bounds} -> {error, bounds}
+    end.
+
+-spec huge() -> {ok, u8()} | {error, atom()}.
+huge() ->
+    case ebi_mem:alloc(18446744073709551616) of
+        {error, Reason} -> {error, Reason};
+        {ok, _} -> {ok, 1}
+    end.

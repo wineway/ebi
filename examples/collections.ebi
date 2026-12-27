@@ -1,0 +1,24 @@
+-module(collections).
+-export([main/0, map/2, foldl/3, unwrap/2]).
+-export_type([result/1]).
+
+-type result(T) :: {ok, T} | {error, atom()}.
+
+-spec map(fun((A) -> B), [A]) -> [B].
+map(_, []) -> [];
+map(F, [X | Xs]) -> [F(X) | map(F, Xs)].
+
+-spec foldl(fun((A, B) -> B), B, [A]) -> B.
+foldl(_, Acc, []) -> Acc;
+foldl(F, Acc, [X | Xs]) -> foldl(F, F(X, Acc), Xs).
+
+-spec unwrap(result(T), T) -> T.
+unwrap({ok, Value}, _) -> Value;
+unwrap({error, _}, Default) -> Default.
+
+-spec main() -> integer().
+main() ->
+    Increment = 2,
+    Values = map(fun(X) -> X + Increment end, [1, 2, 3]),
+    Sum = foldl(fun(X, Acc) -> X + Acc end, 0, Values),
+    unwrap({ok, Sum}, 0).

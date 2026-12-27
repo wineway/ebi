@@ -1,0 +1,60 @@
+-module(rounds).
+-export([run/3, slot/3, check/1, step/3, pair/3]).
+-type point() :: {byte(), byte()}.
+
+-spec run(u32(), byte(), byte()) -> 0..65535.
+run(0, A, B) -> A * 256 + B;
+run(N, X, Y) when N > 0 ->
+    P = stack:hint({X, Y}),
+    true = erlang:yield(),
+    {A, B} = P,
+    run(N - 1, B, A).
+
+-spec rotate(u32(), byte(), byte()) -> local(point()).
+rotate(0, X, Y) -> stack:hint({X, Y});
+rotate(N, X, Y) when N > 0 ->
+    P = stack:hint({X, Y}),
+    erlang:yield(),
+    {A, B} = P,
+    rotate(N - 1, B, A).
+
+-spec slot(u32(), byte(), byte()) -> 0..65535.
+slot(N, X, Y) ->
+    {A, B} = rotate(N, X, Y),
+    A * 256 + B.
+
+-spec pause(boolean()) -> boolean().
+pause(Flag) -> erlang:yield(), Flag.
+
+-spec check(boolean()) -> byte().
+check(Flag) ->
+    true = pause(Flag),
+    7.
+
+-spec step(u32(), byte(), byte()) -> 0..65535.
+step(0, A, B) -> A * 256 + B;
+step(N, X, Y) when N > 0 ->
+    P = stack:hint({X, Y}),
+    erlang:yield(),
+    {A, B} = P,
+    next(N - 1, B, A).
+
+-spec next(u32(), byte(), byte()) -> 0..65535.
+next(N, X, Y) -> step(N, X, Y).
+
+-spec turn(u32(), byte(), byte()) -> local(point()).
+turn(0, X, Y) -> stack:hint({X, Y});
+turn(N, X, Y) when N > 0 ->
+    P = stack:hint({X, Y}),
+    erlang:yield(),
+    {A, B} = P,
+    relay(N - 1, B, A).
+
+-spec relay(u32(), byte(), byte()) -> local(point()).
+relay(N, X, Y) ->
+    receive after 0 -> turn(N, X, Y) end.
+
+-spec pair(u32(), byte(), byte()) -> 0..65535.
+pair(N, X, Y) ->
+    {A, B} = turn(N, X, Y),
+    A * 256 + B.

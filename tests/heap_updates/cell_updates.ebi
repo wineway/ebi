@@ -1,0 +1,15 @@
+-module(cell_updates).
+-export_ebi([swap8/2, swap32/2]).
+
+-spec swap8(u8(), unique(ebi_heap:cell(u8()))) -> ebi_heap:cell(u8()).
+swap8(V,C) ->
+    C1 = C,
+    V1 = V,
+    ok = ebi_heap:store(C1,V1),
+    C2 = C1,
+    C2.
+
+-spec swap32(unique(ebi_heap:cell(u32())), u32()) -> ebi_heap:cell(u32()).
+swap32(C,V) ->
+    ok = ebi_heap:store(C,V),
+    C.

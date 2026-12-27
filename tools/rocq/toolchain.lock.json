@@ -1,0 +1,115 @@
+{
+  "versions": {
+    "rocq": "9.2.0",
+    "rocq-stdlib": "9.2.0",
+    "iris": "4.5.0",
+    "stdpp": "1.13.0",
+    "ocaml": "5.5.2"
+  },
+  "banners": {
+    "rocq": "The Rocq Prover, version 9.2\ncompiled with OCaml 5.5.2",
+    "rocqchk": "The Rocq Proof Checker, version 9.2"
+  },
+  "mirrors": [
+    "https://snapshot.debian.org/archive/debian/20261210T000000Z/",
+    "https://snapshot-cloudflare.debian.org/archive/debian/20261210T000000Z/",
+    "https://deb.debian.org/debian/"
+  ],
+  "index": {
+    "suite": "unstable",
+    "date": "2026-12-09T20:09:44Z",
+    "architecture": "amd64",
+    "inrelease": "d219641e89c4d94a1da7a3591093f060bf9471f7cd527dfbe65dfc6276b70a64",
+    "packages_xz": "2e8f320e0216de1ae9abf6256064e3880ca5893b2aa93f7062287086bc2c7134",
+    "signers": [
+      "B8B80B5B623EAB6AD8775C45B7C5D7D6350947F8",
+      "04B54C3CDCA79751B16BC6B5225629DF75B188BD"
+    ],
+    "keyring": "https://archive.ubuntu.com/ubuntu/pool/universe/d/debian-archive-keyring/debian-archive-keyring_2025.1ubuntu1_all.deb",
+    "keyring_sha256": "b5f307b91c4491fc6f83d0a2dbd91a876244363a4910681db0177833656f6037"
+  },
+  "packages": [
+    {
+      "name": "coq",
+      "version": "9.2.0+dfsg-4+b2",
+      "path": "pool/main/c/coq/coq_9.2.0+dfsg-4+b2_amd64.deb",
+      "size": 43292392,
+      "sha256": "4ff7d013bcbcb0280bf5a0070d0bd1e3ea11f50bfa719b1ea49c7a9722e9ec83"
+    },
+    {
+      "name": "libcoq-core",
+      "version": "9.2.0+dfsg-4+b2",
+      "path": "pool/main/c/coq/libcoq-core_9.2.0+dfsg-4+b2_amd64.deb",
+      "size": 1153644,
+      "sha256": "ce7f72daf15a92c26a303e8ab4527b5e93755ae556579e54e45f94f0dacbee9a"
+    },
+    {
+      "name": "libcoq-core-ocaml",
+      "version": "9.2.0+dfsg-4+b2",
+      "path": "pool/main/c/coq/libcoq-core-ocaml_9.2.0+dfsg-4+b2_amd64.deb",
+      "size": 26868080,
+      "sha256": "7fe544c1ac3c0458a53e6ffc92560dc7c010222d63280f588a5b3c4ded82b8bb"
+    },
+    {
+      "name": "libcoq-stdlib",
+      "version": "9.2.0-1+b4",
+      "path": "pool/main/r/rocq-stdlib/libcoq-stdlib_9.2.0-1+b4_amd64.deb",
+      "size": 20086120,
+      "sha256": "0e1fec696e7cb25184bcc2a3878070d3b0134e0d03cc41c9f5151cfacc16f4e5"
+    },
+    {
+      "name": "libcoq-iris",
+      "version": "4.5.0-2+b4",
+      "path": "pool/main/c/coq-iris/libcoq-iris_4.5.0-2+b4_amd64.deb",
+      "size": 13241244,
+      "sha256": "f78fdeada7c588fb67945f7f4313254aac406609547758aef995c744faf9531a"
+    },
+    {
+      "name": "libcoq-stdpp",
+      "version": "1.13.0-2+b4",
+      "path": "pool/main/c/coq-stdpp/libcoq-stdpp_1.13.0-2+b4_amd64.deb",
+      "size": 5285728,
+      "sha256": "81799440a7d2933ab38aee2518c648c3f056b97d0ab1291096e1151ab415e6b8"
+    },
+    {
+      "name": "libzarith-ocaml",
+      "version": "1.14-6",
+      "path": "pool/main/o/ocaml-zarith/libzarith-ocaml_1.14-6_amd64.deb",
+      "size": 114564,
+      "sha256": "7829f85bc034fe408ca465c241fe6505db78abe289963c8edce803ef0415e7d0"
+    },
+    {
+      "name": "libfindlib-ocaml",
+      "version": "1.9.8-1+b5",
+      "path": "pool/main/f/findlib/libfindlib-ocaml_1.9.8-1+b5_amd64.deb",
+      "size": 203648,
+      "sha256": "f2fc424c7ba42712d2bd7acb85a20132156ee79862b14592c0d9a1a412ff7a17"
+    },
+    {
+      "name": "libstdlib-ocaml",
+      "version": "5.5.2-2",
+      "path": "pool/main/o/ocaml/libstdlib-ocaml_5.5.2-2_amd64.deb",
+      "size": 433448,
+      "sha256": "71e08a76110deb79fa5777e8aa9f709062ca60815767ebf2476243cd1ff7751d"
+    },
+    {
+      "name": "ocaml-base",
+      "version": "5.5.2-2",
+      "path": "pool/main/o/ocaml/ocaml-base_5.5.2-2_amd64.deb",
+      "size": 554404,
+      "sha256": "caef8e66945568b907eb75606e67e9be465d30c8ffcf7f8886acfe2555fd3207"
+    },
+    {
+      "name": "ocaml-findlib",
+      "version": "1.9.8-1+b5",
+      "path": "pool/main/f/findlib/ocaml-findlib_1.9.8-1+b5_amd64.deb",
+      "size": 625752,
+      "sha256": "d62ad033a2d7292f7938ec09f31a26997a5d6117dd423792b89dee2acb6910ba"
+    }
+  ],
+  "trees": {
+    "pure": "92bb810d7b9c5e9e23b4e0372183ce5b9f14b078a32fedf2ce3a0859ac532554",
+    "iris": "8d6fe4fe0ef6a199494a03e60244d8b7067cfea9b790460ab46eda9f44d37483",
+    "stdpp": "6659a8475bc4deead3efaa57d9d654ca1dccbcb3910f513d39035e3a4974ae10"
+  }
+}

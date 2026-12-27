@@ -1,0 +1,17 @@
+-module(points).
+-export([sum_coords/2, main/0]).
+-type point() :: {byte(), byte()}.
+
+-spec make_point(byte(), byte()) -> local(point()).
+make_point(X, Y) ->
+    P = stack:hint({X, Y}),
+    P.
+
+-spec sum_coords(byte(), byte()) -> 0..510.
+sum_coords(X, Y) when is_integer(X), X >= 0, X =< 255,
+                      is_integer(Y), Y >= 0, Y =< 255 ->
+    {A, B} = make_point(X, Y),
+    A + B.
+
+-spec main() -> 0..510.
+main() -> sum_coords(1, 2).

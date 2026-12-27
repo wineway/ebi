@@ -1,0 +1,112 @@
+-module(bindings).
+-export([versions/1, names/0, maybe/1, scope/0, match/1, conditional/1, last/1,
+         nested/1, sequence/1, ordinary/1, abrupt/0, encode/1, encode_case/1,
+         local/1, dynamic/1, fixed/0, float_test/1, compare/1]).
+-spec versions(boolean()) -> {integer(), integer(), integer()}.
+-check({versions/1,[pure]}).
+versions(Flag) ->
+    X = 1, X1 = 99, Saved = fun() -> X end,
+    X := X + 1,
+    X := case Flag of true -> X*2; false -> X end,
+    {Saved(), X, X1}.
+
+-spec value(#{key := integer()}) -> integer().
+value(#{key := X}) -> X.
+-spec maybe(integer()) -> integer().
+maybe(N) -> N.
+-spec set(integer()) -> integer().
+set(N) -> N+1.
+-spec names() -> tuple().
+names() ->
+    M = #{key => 1},
+    M := M#{key := 2},
+    {maybe, maybe(1), 'maybe', bindings:maybe(2), set, set(41), value(M), ?MODULE, ?LINE}.
+
+-spec scope() -> tuple().
+scope() ->
+    X = 1,
+    V = maybe
+        X := X + 1,
+        {ok, Y} ?= {ok, X},
+        X := Y*2, X
+    end,
+    Y = 17,
+    {V, X, Y}.
+
+-spec match(atom()) -> atom().
+match(A) -> ok = A.
+
+-spec conditional(atom()) -> atom().
+conditional(A) -> maybe ok ?= A, success end.
+
+-spec last({ok,integer()} | false) -> {ok,integer()} | false.
+last(V) -> maybe {ok, N} ?= V end.
+
+-spec nested(atom()) -> tuple().
+nested(A) ->
+    maybe
+        Y = maybe ok ?= A, yes end,
+        {finished, Y}
+    end.
+
+-spec mark(atom()) -> atom().
+mark(Tag) -> self() ! Tag, Tag.
+
+-spec sequence(atom()) -> atom().
+sequence(Tag) ->
+    V = maybe ok ?= mark(Tag), mark(next) end,
+    mark(outside), V.
+
+-spec ordinary(atom()) -> atom().
+ordinary(Tag) -> mark(Tag), mark(next).
+
+-spec abrupt() -> atom().
+abrupt() ->
+    try maybe ok ?= error(raised), mark(skip) end
+    after mark(cleanup)
+    end.
+
+-spec local(integer()) -> integer().
+local(X) ->
+    F = fun(Y) -> Y := Y + 1, Y end,
+    F(X).
+
+-spec dynamic(boolean()) -> integer().
+dynamic(Flag) ->
+    X = 1,
+    X := case Flag of true -> mark(left), X+1; false -> mark(right), error(right) end,
+    X.
+
+-spec fixed() -> tuple().
+fixed() ->
+    {maybe ok ?= false, mark(skip) end,
+     maybe ok ?= ok, 42 end,
+     maybe X = 1, X end,
+     maybe {error, R} ?= {ok,41}, R end}.
+
+-spec float_test(float()) -> float() | yes.
+float_test(F) -> maybe 1.5 ?= F, yes end.
+
+-spec compare(integer()) -> integer() | equal.
+compare(N) ->
+    X = 42,
+    maybe X ?= N, equal end.
+
+-spec encode(binary()) -> {ok, binary()} | {error, atom()}.
+encode(Data) ->
+    maybe
+        {ok, B} ?= ebi_mem:alloc(1),
+        ok ?= ebi_mem:write(B, 0, Data),
+        {ok, ebi_mem:freeze(B)}
+    end.
+
+-spec encode_case(binary()) -> {ok, binary()} | {error, atom()}.
+encode_case(Data) ->
+    case ebi_mem:alloc(1) of
+        {ok, B} ->
+            case ebi_mem:write(B, 0, Data) of
+                ok -> {ok, ebi_mem:freeze(B)};
+                Error -> Error
+            end;
+        Error -> Error
+    end.

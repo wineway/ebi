@@ -1,0 +1,6 @@
+-module(direct_guard).
+-spec choose(ebi:nat(N), ebi:fin(N)) -> integer().
+choose(_,I) -> I.
+-spec within(ebi:nat(N), ebi:nat(I)) -> integer().
+within(N,I) when 0 + I < N -> choose(N,I);
+within(_,_) -> -1.

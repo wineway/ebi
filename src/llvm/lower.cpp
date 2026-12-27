@@ -1,0 +1,686 @@
+#include "ebi/contracts.hpp"
+#include "ebi/heap.hpp"
+#include "ebi/layout.hpp"
+#include "ebi/updates.hpp"
+#include "emitter.hpp"
+
+#include <llvm/IR/Constants.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
+
+#include <algorithm>
+#include <array>
+
+namespace ebi::aot {
+bool Emitter::booleanType(const Ty& type) {
+    return (type->kind == K::Union && equal(type, boolean())) ||
+           (type->kind == K::Literal && (type->name == "true" || type->name == "false"));
+}
+
+namespace {
+bool plainName(const std::string& name) {
+    return std::ranges::all_of(name, [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_';
+    });
+}
+
+unsigned bits(const Ty& type, const Loc& loc) {
+    auto lo = lower(type), hi = upper(type);
+    // The controlled ABI bounds dynamic integer inputs and storage to 128 bits.
+    // Expressions use widened SSA values and every store checks its range.
+    if (!lo || !hi) {
+        const bool isSigned = !lo || *lo < 0;
+        mpz_class limit = mpz_class(1) << (128 - isSigned);
+        if ((lo && (*lo < -limit || *lo >= limit)) || (hi && (*hi < -limit || *hi >= limit)))
+            fail(loc, "E_LLVM_RANGE: dynamic bound exceeds integer ABI for " + show(type));
+        return 128;
+    }
+    for (unsigned width : {8, 16, 32, 64, 128}) {
+        mpz_class bound = mpz_class(1) << (width - (*lo < 0));
+        if (*lo >= -bound && *hi < bound)
+            return width;
+    }
+    fail(loc, "E_LLVM_RANGE: no bounded integer ABI for " + show(type));
+}
+
+Ty physicalField(const Ty& type, size_t index) {
+    if (type->name.starts_with('#')) {
+        if (type->layout && !type->layout->fieldStorage.empty())
+            return base(type->layout->fieldStorage.at(index));
+        ++index;
+    }
+    return base(type->args.at(index));
+}
+} // namespace
+
+std::string symbol(const std::string& module, const Key& key) {
+    return "ebi_" + std::to_string(module.size()) + "_" + module + "_" + key.first + "_" +
+           std::to_string(key.second);
+}
+
+void Emitter::reject(const Loc& loc, const std::string& reason) {
+    fail(loc, "E_LLVM_UNSUPPORTED: llvm/linux-x86_64 " + reason);
+}
+
+Block* Emitter::block(std::string_view name) {
+    return Block::Create(context, llvm::StringRef(name), current->function);
+}
+
+void Emitter::branch(V* condition, Block* failure) {
+    auto* next = block("pass");
+    b.CreateCondBr(condition, next, failure);
+    b.SetInsertPoint(next);
+}
+
+void Emitter::require(V* condition, unsigned status) {
+    if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(condition); known && known->isOne())
+        return;
+    if (failedGuard) {
+        branch(condition, failedGuard);
+        return;
+    }
+    auto* failure = block("reject");
+    branch(condition, failure);
+    failBlock(failure, b.getInt32(status));
+}
+
+void Emitter::propagate(V* status, bool tagged) {
+    auto* success = b.CreateICmpEQ(status, b.getInt32(Success));
+    if (tagged)
+        success = b.CreateOr(success, b.CreateICmpUGE(status, b.getInt32(FirstReason)));
+    auto* failure = block("propagate");
+    branch(success, failure);
+    failBlock(failure, status);
+}
+
+llvm::AllocaInst* Emitter::temporary(T* type) {
+    auto& entry = current->function->getEntryBlock();
+    llvm::IRBuilder<> storageBuilder(&entry, entry.begin());
+    return storageBuilder.CreateAlloca(type);
+}
+
+unsigned Emitter::atomId(const std::string& name) {
+    auto [it, _] = atoms.try_emplace(name, FirstReason + static_cast<unsigned>(atoms.size()));
+    return it->second;
+}
+
+Value Emitter::atomValue(const std::string& name) {
+    if (name == "true" || name == "false")
+        return {Value::Bool, b.getInt1(name == "true")};
+    return {Value::Atom, b.getInt32(atomId(name))};
+}
+
+bool Emitter::view(const Ty& type) {
+    return type->kind == K::Name && type->module == "ebi" &&
+           (type->name == "slice" || type->name == "array");
+}
+
+bool Emitter::record(const Ty& type) {
+    return type->kind == K::Product && type->name.starts_with('#');
+}
+
+bool Emitter::signedInt(const Ty& type) {
+    auto lo = lower(type);
+    return !lo || *lo < 0;
+}
+
+T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
+    if (contextual && handle(type))
+        return b.getInt64Ty();
+    if (contextual && type->kind == K::Binary)
+        return llvm::StructType::get(context, {b.getPtrTy(), b.getInt64Ty()});
+    if (simpleInt(type))
+        return b.getIntNTy(bits(type, loc));
+    if (type->kind == K::Float)
+        return type->name == "f32" ? b.getFloatTy() : b.getDoubleTy();
+    if (booleanType(type))
+        return b.getInt8Ty();
+    if (type->kind == K::Literal)
+        return b.getInt32Ty();
+    if (view(type)) {
+        const auto& element = type->args.back();
+        if ((!simpleInt(element) && element->kind != K::Float) || element->module != "ebi")
+            reject(loc, "requires scalar machine elements, got " + show(type));
+        return llvm::StructType::get(context, {b.getPtrTy(), b.getInt64Ty()});
+    }
+    if (type->kind == K::Product) {
+        if (type->layout && (type->layout->alignment ||
+                             (type->layout->mode != "native" && type->layout->mode != "c")))
+            reject(type->layout->loc, "requires native or C layout");
+        // Only private slots may hold atom IDs and booleans in a tuple.
+        // Restoring a live tuple after suspension must use the same layout.
+        bool privateTuple = !nativeABI && !stackPlans.empty() && !record(type) && !type->layout;
+        std::vector<T*> fields;
+        for (size_t i = record(type) ? 1 : 0; i < type->args.size(); ++i) {
+            auto field = physicalField(type, i - record(type));
+            bool immediate = privateTuple && (field->kind == K::Literal || booleanType(field));
+            if (!immediate && !simpleInt(field) && field->kind != K::Float)
+                reject(loc, "requires scalar aggregate fields, got " + show(type));
+            fields.push_back(storage(field, loc));
+        }
+        return llvm::StructType::get(context, fields);
+    }
+    reject(loc, "has no controlled ABI for " + show(type));
+}
+
+Ty Emitter::resultType(const Ty& type, bool& tagged, const Loc& loc) {
+    auto result = scalarDomain(type);
+    if (result->kind != K::Union || booleanType(result))
+        return result;
+    Ty payload;
+    for (const auto& alternative : result->args) {
+        if (contextual && alternative->kind == K::Literal && alternative->name == "ok" &&
+            !payload) {
+            payload = alternative;
+            continue;
+        }
+        if (alternative->kind != K::Product || alternative->args.size() != 2 ||
+            alternative->args[0]->kind != K::Literal)
+            reject(loc, "requires a scalar or {ok, T} | {error, Reason} result");
+        const auto& tag = alternative->args[0]->name;
+        if (tag == "ok" && !payload)
+            payload = scalarDomain(alternative->args[1]);
+        else if (tag != "error")
+            reject(loc, "unsupported result tag " + tag);
+    }
+    if (!payload)
+        reject(loc, "no successful result case in " + show(type));
+    tagged = true;
+    return payload;
+}
+
+Value Emitter::unpack(const Ty& type, V* scalar, V* length, const Loc& loc) {
+    if (simpleInt(type))
+        return {Value::Int, scalar, signedInt(type)};
+    if (type->kind == K::Float)
+        return {Value::Float, scalar};
+    if (booleanType(type))
+        return {Value::Bool, b.CreateTrunc(scalar, b.getInt1Ty())};
+    if (type->kind == K::Literal)
+        return {Value::Atom, scalar};
+    if (contextual && handle(type))
+        return {heapCell(type) ? Value::Cell : Value::Buffer, scalar, false, nullptr, type};
+    if (view(type) || (contextual && type->kind == K::Binary)) {
+        if (!length) {
+            length = b.CreateExtractValue(scalar, 1);
+            scalar = b.CreateExtractValue(scalar, 0);
+        }
+        return {type->kind == K::Binary ? Value::Bytes : Value::View, scalar, false, length, type};
+    }
+    if (type->kind == K::Product) {
+        Value aggregate{Value::Aggregate, scalar, false, nullptr, type};
+        auto* layout = llvm::cast<llvm::StructType>(storage(type, loc));
+        if (record(type))
+            aggregate.fields.push_back(atomValue(type->args.front()->name));
+        for (unsigned i = 0; i < layout->getNumElements(); ++i) {
+            auto* ptr = b.CreateStructGEP(layout, scalar, i);
+            auto* field = b.CreateAlignedLoad(layout->getElementType(i), ptr, llvm::Align(1));
+            aggregate.fields.push_back(unpack(physicalField(type, i), field, nullptr, loc));
+        }
+        return aggregate;
+    }
+    reject(loc, "cannot unpack " + show(type));
+}
+
+V* Emitter::fits(const Value& value, const Ty& type, const Loc& loc) {
+    if (value.kind != Value::Int || !simpleInt(type))
+        reject(loc, "requires integer conversion to " + show(type));
+    auto width = std::max(value.width(), bits(type, loc)) + 1;
+    auto bound = mpz_class(1);
+    bound <<= bits(type, loc) - signedInt(type);
+    auto lo = lower(type).value_or(-bound);
+    auto hi = upper(type).value_or(bound - 1);
+    // An exact unsigned ABI input already spans the cell field's complete
+    // domain. Do not introduce impossible rejection paths at either the
+    // checked probe boundary or the store. Refined ranges still need checks.
+    if (current && current->source.contract) {
+        auto& update = current->source.contract->update;
+        if (update && update->cell && update->checkedWrite && !value.negative && lo == 0 &&
+            hi == (mpz_class(1) << value.width()) - 1)
+            return b.getTrue();
+    }
+    auto* n = extend(value, width);
+    auto* low = b.getInt(llvm::APInt(width, lo.get_str(), 10));
+    auto* high = b.getInt(llvm::APInt(width, hi.get_str(), 10));
+    return b.CreateAnd(b.CreateICmpSGE(n, low), b.CreateICmpSLE(n, high));
+}
+
+V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
+    if (value.kind == Value::BufferView)
+        reject(loc, "a buffer-backed slice cannot cross a function boundary");
+    auto* format = storage(type, loc);
+    if (value.kind == Value::Int && simpleInt(type)) {
+        require(fits(value, type, loc), IntegerLimit);
+        return b.CreateIntCast(value.data, format, value.negative);
+    }
+    if (value.kind == Value::Float && value.data->getType() == format)
+        return value.data;
+    if (value.kind == Value::Bool && booleanType(type))
+        return b.CreateZExt(value.data, format);
+    if (value.kind == Value::Atom && type->kind == K::Literal)
+        return value.data;
+    if (value.kind == Value::Cell && heapCell(type) && equal(value.type, type))
+        return value.data;
+    if (value.kind == Value::Buffer && buffer(type))
+        return value.data;
+    if ((value.kind == Value::View && view(type)) ||
+        (value.kind == Value::Bytes && type->kind == K::Binary)) {
+        V* data = b.CreateInsertValue(llvm::PoisonValue::get(format), value.data, 0);
+        return b.CreateInsertValue(data, value.length, 1);
+    }
+    reject(loc, "cannot represent a value as " + show(type));
+}
+
+// Prepare and check all fields before publishing even the first one. A native
+// record's tag is implicit and the padding is neither read nor copied.
+void Emitter::storeFields(const Value& value, const Ty& type, V* destination, const Loc& loc) {
+    if (value.kind != Value::Aggregate || value.fields.size() != type->args.size())
+        reject(loc, "invalid flat aggregate result");
+    auto* layout = llvm::cast<llvm::StructType>(storage(type, loc));
+    if (record(type))
+        require(compare("=:=", value.fields.front(), atomValue(type->args.front()->name), loc),
+                BadArgument);
+    std::vector<V*> fields;
+    for (unsigned i = 0; i < layout->getNumElements(); ++i)
+        fields.push_back(pack(value.fields[i + record(type)], physicalField(type, i), loc));
+    for (unsigned i = 0; i < fields.size(); ++i)
+        b.CreateAlignedStore(fields[i], b.CreateStructGEP(layout, destination, i), llvm::Align(1));
+}
+
+V* Emitter::finite(V* value) {
+    auto width = value->getType()->isFloatTy() ? 32 : 64;
+    auto* bitsValue = b.CreateBitCast(value, b.getIntNTy(width));
+    auto* mask = llvm::ConstantInt::get(bitsValue->getType(),
+                                        width == 32 ? 0x7f800000ULL : 0x7ff0000000000000ULL);
+    return b.CreateICmpNE(b.CreateAnd(bitsValue, mask), mask);
+}
+
+void Emitter::scan(const Value& input) {
+    auto* before = b.GetInsertBlock();
+    auto* loop = block("validate");
+    auto* body = block("check.finite");
+    auto* exit = block("validated");
+    b.CreateBr(loop);
+    b.SetInsertPoint(loop);
+    auto* index = b.CreatePHI(b.getInt64Ty(), 2);
+    index->addIncoming(b.getInt64(0), before);
+    b.CreateCondBr(b.CreateICmpULT(index, input.length), body, exit);
+    b.SetInsertPoint(body);
+    auto* cell = storage(input.type->args.back(), current->source.loc);
+    auto* address = b.CreateGEP(cell, input.data, index);
+    auto* value = b.CreateAlignedLoad(cell, address, llvm::Align(1));
+    require(finite(value), Nonfinite);
+    index->addIncoming(b.CreateAdd(index, b.getInt64(1)), b.GetInsertBlock());
+    b.CreateBr(loop);
+    b.SetInsertPoint(exit);
+}
+
+void Emitter::validateInputs(const Values& inputs) {
+    const auto& fn = current->source;
+    // Validate all scalar indices and shared lengths before scanning views.
+    validateIndices(inputs);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& value = inputs[i];
+        auto type = scalarDomain(fn.inputs[i]);
+        if (value.kind == Value::View || value.kind == Value::Bytes) {
+            auto* cell =
+                value.kind == Value::Bytes ? b.getInt8Ty() : storage(type->args.back(), fn.loc);
+            auto size = output.getDataLayout().getTypeAllocSize(cell).getFixedValue();
+            require(b.CreateICmpULE(value.length, b.getInt64(INT64_MAX / size)), BadArgument);
+            auto* bytes = b.CreateMul(value.length, b.getInt64(size));
+            auto* pointer = b.CreatePtrToInt(value.data, b.getInt64Ty());
+            require(b.CreateOr(b.CreateIsNotNull(value.data), b.CreateIsNull(value.length)),
+                    BadArgument);
+            require(b.CreateICmpULE(bytes, b.CreateNot(pointer)), BadArgument);
+        } else if (value.kind == Value::Float)
+            require(finite(value.data), Nonfinite);
+        else if (value.kind == Value::Int)
+            require(fits(value, type, fn.loc), BadArgument);
+        else if (type->kind == K::Literal)
+            require(compare("=:=", value, atomValue(type->name), fn.loc), BadArgument);
+        else if (value.kind == Value::Aggregate) {
+            // Physical storage is fixed at declaration. Refinements on every
+            // field, including unused fields, still constrain the entry.
+            for (size_t j = record(type) ? 1 : 0; j < type->args.size(); ++j) {
+                const auto& field = value.fields.at(j);
+                if (field.kind == Value::Float)
+                    require(finite(field.data), Nonfinite);
+                else
+                    require(fits(field, base(type->args[j]), fn.loc), BadArgument);
+            }
+        }
+    }
+    for (const auto& value : inputs)
+        if (value.kind == Value::View && value.type->args.back()->kind == K::Float)
+            scan(value);
+}
+
+llvm::json::Object Emitter::describe(const Ty& input, const Loc& loc) {
+    using namespace llvm::json;
+    auto type = scalarDomain(input);
+    auto* repr = storage(type, loc, true);
+    const auto& data = output.getDataLayout();
+    Object info{{"type", show(input)},
+                {"bytes", data.getTypeAllocSize(repr).getFixedValue()},
+                {"alignment", data.getABITypeAlign(repr).value()}};
+    if (type->kind == K::Product) {
+        auto* layout = data.getStructLayout(llvm::cast<llvm::StructType>(repr));
+        auto contract = solveLayout(type, layoutAbi(program.wordBits), loc);
+        if (contract.size != layout->getSizeInBytes().getFixedValue() ||
+            contract.alignment != layout->getAlignment().value() ||
+            contract.offsets.size() != repr->getStructNumElements())
+            reject(loc, "physical aggregate layout differs from its declaration");
+        Array offsets, fields;
+        for (unsigned i = 0; i < repr->getStructNumElements(); ++i) {
+            auto field = layout->getElementOffset(i).getFixedValue();
+            if (contract.offsets[i].second != field)
+                reject(loc, "physical offset differs for " + contract.offsets[i].first);
+            offsets.push_back(field);
+            fields.push_back(Object{{"name", contract.offsets[i].first},
+                                    {"offset", field},
+                                    {"storage", show(physicalField(type, i))},
+                                    {"domain", show(type->args[i + record(type)])}});
+        }
+        info["offsets"] = std::move(offsets);
+        info["fields"] = std::move(fields);
+        info["stride"] = contract.size.get_ui();
+        info["tag"] = record(type) ? type->args.front()->name : "";
+        info["passing"] = "pointer";
+    } else if (type->kind == K::Binary) {
+        info["passing"] = "byte pointer and count";
+        info["stride"] = 1;
+    } else if (handle(type)) {
+        if (heapCell(type))
+            info["cell"] = describe(type->args.front(), loc);
+        info["passing"] = "opaque handle";
+        info["ownership"] = takes(input) ? "consumed" : "borrowed";
+    } else if (view(type)) {
+        info["passing"] = "pointer and count";
+        info["stride"] = data.getTypeAllocSize(storage(type->args.back(), loc)).getFixedValue();
+    } else
+        info["passing"] = "scalar";
+    return info;
+}
+
+void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& function) {
+    const auto& loc = function.loc;
+    if (!plainName(module.name) || !plainName(function.key.first))
+        reject(loc, "requires identifier names in the controlled ABI");
+    bool checkedProbe = probe && &module == &owner && function.checkedExport;
+    bool boundary = (&module == &owner && function.exported) || checkedProbe;
+    if (function.exported) {
+        for (auto input : function.inputs) {
+            while (modeType(input))
+                input = input->args.front();
+            if (!dependent(input))
+                continue;
+            if (view(input) && !dependent(input->args.back()))
+                continue;
+            while (input->kind == K::Val)
+                input = input->args[1];
+            if (input->kind == K::Fin || input->kind == K::Nat || finUnion(input) ||
+                simpleInt(input))
+                continue;
+            fail(input->loc.file.empty() ? loc : input->loc,
+                 "E_EXPORT: LLVM cannot validate dependent fields in " + show(input) + " at " +
+                     module.name + ":" + label(function.sourceKey));
+        }
+    }
+    auto key = KeyedFunction{module.name, function.key};
+    auto* slots = stackPlans.empty() ? nullptr : &stackPlans.at(key);
+    bool callerSlot = slots && slots->callerSlot;
+    if (callerSlot && boundary)
+        reject(loc, "a stack result requires a checked internal caller");
+    bool tagged{};
+    auto payload = callerSlot ? slots->slotType : resultType(function.output, tagged, loc);
+    if (!callerSlot && view(payload) && (payload->name != "slice" || function.exported))
+        reject(loc, "returning a view requires a checked entry and a borrowed slice");
+    if (contextual && function.contract) {
+        const auto& c = *function.contract;
+        static constexpr std::array actions{"acquire", "read", "write", "move", "return", "drop"};
+        for (const auto& event : c.events) {
+            ownership.push_back(
+                llvm::json::Object{{"function", module.name + ":" + label(function.sourceKey)},
+                                   {"source", event.loc.str()},
+                                   {"value_id", event.valueId},
+                                   {"resource_id", event.resource},
+                                   {"action", actions.at(unsigned(event.action))},
+                                   {"origin", event.source},
+                                   {"evidence", "checked source event"}});
+        }
+        if (!c.argumentCleanups.empty() || !c.boundCleanups.empty() || !c.pendingCleanups.empty())
+            reject(loc, "nested resource scopes need pending-cleanup support");
+        for (const auto& [_, plans] : c.cleanups)
+            for (const auto& plan : plans)
+                if (!plan.existing.empty())
+                    reject(loc, "conditional ownership requires an alias-aware cleanup");
+        if (function.exported &&
+            (resourceType(function.output) || std::ranges::any_of(function.inputs, resourceType)))
+            reject(loc, "handles require a checked-only entry");
+    }
+    std::vector<T*> params{b.getPtrTy()};
+    if (contextual)
+        params.push_back(b.getPtrTy());
+    llvm::json::Array args;
+    for (const auto& raw : function.inputs) {
+        auto type = scalarDomain(raw);
+        bool local = !stackPlans.empty() && !boundary && raw->kind == K::Name &&
+                     raw->name == "local" && (type->kind == K::Product || view(type));
+        if (raw->kind == K::Name && raw != type && raw->name != "borrow" && !local &&
+            !(contextual && handle(type) && (takes(raw) || raw->name == "borrow_mut")))
+            reject(loc, "cannot honor " + show(raw) + " in the prototype");
+        auto* physical = storage(type, loc);
+        if (view(type) || type->kind == K::Binary) {
+            params.push_back(b.getPtrTy());
+            params.push_back(b.getInt64Ty());
+        } else
+            params.push_back(type->kind == K::Product ? b.getPtrTy() : physical);
+        args.push_back(local && type->kind == K::Product ? describeStack(type, loc)
+                                                         : describe(raw, loc));
+    }
+    auto name = symbol(module.name, function.key);
+    auto* signature = llvm::FunctionType::get(b.getInt32Ty(), params, false);
+    auto linkage = boundary ? llvm::Function::ExternalLinkage : llvm::Function::InternalLinkage;
+    auto* fn = llvm::Function::Create(signature, linkage, name, output);
+    if (checkedProbe)
+        fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+    if (function.contract && function.contract->directForward) {
+        // Keep a distinct machine-code body to audit, including private
+        // functions which the optimizer would otherwise specialize away.
+        if (function.exported || !handle(payload) ||
+            !std::ranges::all_of(function.inputs, [](auto& t) { return handle(base(t)); }))
+            reject(loc, "direct handoff verification requires checked handle parameters");
+    }
+    if (function.contract &&
+        (function.contract->directForward ||
+         (function.contract->update && function.contract->update->checkedWrite))) {
+        fn->addFnAttr(llvm::Attribute::NoInline);
+        llvm::appendToCompilerUsed(output, {fn});
+    }
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->getArg(0)->setName("out");
+    if (contextual)
+        fn->getArg(1)->setName("context");
+    bool command = tagged && payload->kind == K::Literal && payload->name == "ok" &&
+                   std::ranges::any_of(base(function.output)->args, [](const auto& t) {
+                       return t->kind == K::Literal && t->name == "ok";
+                   });
+    definitions.emplace(key, Definition{function, fn, payload, tagged, boundary, command, slots});
+    auto resultInfo = callerSlot ? describeStack(payload, loc) : describe(payload, loc);
+    resultInfo["passing"] = "caller-owned result slot";
+    if (callerSlot)
+        resultInfo["region"] = "caller stack";
+    else if (handle(payload))
+        resultInfo["ownership"] = "transferred";
+    if (payload->kind == K::Binary)
+        resultInfo["release"] = "ebi_rt_v1_release_binary";
+    reports.push_back(
+        llvm::json::Object{{"source", loc.str()},
+                           {"function", module.name + ":" + label(function.sourceKey)},
+                           {"symbol", name},
+                           {"visibility", checkedProbe ? "test-hidden"
+                                          : boundary   ? "external"
+                                                       : "internal"},
+                           {"parameters", std::move(args)},
+                           {"payload", std::move(resultInfo)},
+                           {"tagged", tagged}});
+}
+
+void Emitter::define(Definition& definition) {
+    current = &definition;
+    owners.clear();
+    auto& fn = definition.source;
+    auto* entry = block("entry");
+    b.SetInsertPoint(entry);
+    auto* func = current->function;
+    if (fn.contract && fn.contract->directForward) {
+        // Checked-only calls always receive the caller's result slot and
+        // validated context. Lower the actual clause and cleanup obligations.
+        // An independent audit compares the computed result with the claim.
+        runtimeContext = func->getArg(1);
+        Values args;
+        for (size_t i = 0; i < fn.inputs.size(); ++i) {
+            args.push_back(unpack(base(fn.inputs[i]), func->getArg(i + 2), nullptr, fn.loc));
+            if (takes(fn.inputs[i]))
+                acquire(args.back(), b.getTrue());
+        }
+        clauses(fn.clauses, args, {});
+        owners.clear();
+        return;
+    }
+    require(b.CreateIsNotNull(func->getArg(0)), BadArgument);
+    Values inputs;
+    unsigned n = 1;
+    runtimeContext = contextual ? func->getArg(n++) : nullptr;
+    if (runtimeContext)
+        require(b.CreateIsNotNull(runtimeContext), BadArgument);
+    for (const auto& arg : fn.inputs) {
+        auto type = scalarDomain(arg);
+        auto* data = func->getArg(n++);
+        V* length = (view(type) || type->kind == K::Binary) ? func->getArg(n++) : nullptr;
+        if (type->kind == K::Product)
+            require(b.CreateIsNotNull(data), BadArgument);
+        if (definition.boundary && booleanType(type))
+            require(b.CreateICmpULE(data, b.getInt8(1)), BadArgument);
+        inputs.push_back(unpack(type, data, length, fn.loc));
+    }
+    if (definition.boundary)
+        validateInputs(inputs);
+
+    auto proof = reduction();
+    llvm::json::Object version{{"symbol", func->getName().str()},
+                               {"applied", versionLoops && bool(proof)}};
+    if (proof && versionLoops) {
+        const auto& array = inputs.at(proof->view);
+        auto* initial = b.CreateAnd(b.CreateIsNull(inputs.at(proof->index).data),
+                                    b.CreateIsNull(inputs.at(proof->accumulator).data));
+        auto* bounded = b.CreateICmpULE(array.length, b.getInt64(proof->lengthBound));
+        auto* fallback = block("checked.loop");
+        branch(b.CreateAnd(initial, bounded), fallback);
+        loop(&*proof);
+        b.SetInsertPoint(fallback);
+        version["reason"] = "unsigned reduction from zero, immutable view, unit step";
+        version["length_limit"] = proof->lengthBound;
+        version["checked_conversion"] = proof->conversion->valueId;
+        version["source"] = proof->conversion->loc.str();
+        version["fallback"] = "original checked operations";
+    } else {
+        version["reason"] = versionLoops ? "no verified reduction" : "versioning disabled";
+    }
+    versions.push_back(std::move(version));
+    loop(nullptr);
+}
+
+void Emitter::loop(const Reduction* proof) {
+    active = proof;
+    const auto& fn = current->source;
+    auto* func = current->function;
+    // Self tail calls jump to PHIs even at -O0. Those calls already carry
+    // validated inputs, so they never repeat a whole-view boundary scan.
+    auto* before = b.GetInsertBlock();
+    head = block(active ? "bounded.loop" : "loop");
+    b.CreateBr(head);
+    b.SetInsertPoint(head);
+    loopArgs.clear();
+    for (unsigned i = contextual ? 2 : 1; i < func->arg_size(); ++i) {
+        auto* phi = b.CreatePHI(func->getArg(i)->getType(), 2);
+        phi->addIncoming(func->getArg(i), before);
+        loopArgs.push_back(phi);
+    }
+    Values inputs;
+    unsigned n = 0;
+    for (const auto& arg : fn.inputs) {
+        auto type = scalarDomain(arg);
+        V* data = loopArgs[n++];
+        V* length = (view(type) || type->kind == K::Binary) ? loopArgs[n++] : nullptr;
+        if (active && active->index == inputs.size() && data->getType()->getIntegerBitWidth() > 64)
+            data = b.CreateTrunc(data, b.getInt64Ty());
+        inputs.push_back(unpack(type, data, length, fn.loc));
+    }
+    owners.clear();
+    for (size_t i = 0; i < inputs.size(); ++i)
+        if (takes(fn.inputs[i]))
+            acquire(inputs[i], b.getTrue());
+    clauses(fn.clauses, inputs, {});
+    owners.clear();
+    active = nullptr;
+}
+
+llvm::json::Object Emitter::generate() {
+    if (needsStack(program))
+        stackPlans = planStackSlots(program);
+    // Keep every checked dependency private to this compilation unit.
+    for (const auto& module : program.modules)
+        for (const auto& function : module.functions)
+            declare(module, function);
+    if (needsMailbox(program))
+        findWaiters();
+    for (auto& [key, function] : definitions)
+        define(function);
+    checkTailCycles();
+    llvm::json::Object reasons;
+    for (const auto& [atom, number] : atoms)
+        reasons[atom] = number;
+    return llvm::json::Object{
+        {"schema", 1},
+        {"module", owner.name},
+        {"entries", std::move(reports)},
+        {"atoms", std::move(reasons)},
+        {"operations", std::move(operations)},
+        {"ownership", std::move(ownership)},
+        {"cells", std::move(cells)},
+        {"stack_sites", std::move(stackSites)},
+        {"receives", std::move(waits)},
+        {"yields", std::move(yields)},
+        {"invokes", std::move(invokes)},
+        {"loop_versions", std::move(versions)},
+        {"status", llvm::json::Object{{"ok", unsigned(Success)},
+                                      {"badarith", unsigned(BadArithmetic)},
+                                      {"badarg", unsigned(BadArgument)},
+                                      {"match", unsigned(NoMatch)},
+                                      {"integer_limit", unsigned(IntegerLimit)},
+                                      {"length", unsigned(Length)},
+                                      {"nonfinite", unsigned(Nonfinite)},
+                                      {"resource_trap", unsigned(ResourceTrap)},
+                                      {"not_owner", unsigned(NotOwner)},
+                                      {"closed", unsigned(Closed)},
+                                      {"abi_mismatch", unsigned(AbiMismatch)},
+                                      {"resource_enomem", unsigned(OutOfMemory)},
+                                      {"resource_system_limit", unsigned(SystemLimit)},
+                                      {"waiting", unsigned(Waiting)}}},
+        {"resource_context", contextual},
+        {"calling_convention", contextual
+                                   ? "i32 status (ptr result, ptr context, ...), System V x86-64"
+                                   : "i32 status (ptr result, ...), System V x86-64"},
+        {"preconditions",
+         contextual
+             ? "live caller storage and exclusive V1 context, valid checked handles, nonaliasing "
+               "result, nearest-even, gradual underflow"
+             : "live caller storage, nonaliasing result, nearest-even, gradual underflow"}};
+}
+
+llvm::json::Object translate(const RuntimeProgram& program, const RuntimeModule& owner,
+                             llvm::Module& output, bool probe, bool versionLoops) {
+    return Emitter(program, owner, output, probe, versionLoops).generate();
+}
+} // namespace ebi::aot

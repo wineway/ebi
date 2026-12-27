@@ -1,0 +1,22 @@
+-module(bench_parse).
+-export_ebi([parse/2]).
+
+-spec parse(slice(u8()), usize()) ->
+    {ok, slice(u8())} | {error, header | limit | truncated}.
+parse(Input, Cap) ->
+    Length = ebi_slice:length(Input),
+    case Length < 2 of
+        true -> {error, header};
+        false ->
+            {ok, High} = ebi_slice:at(Input, 0),
+            {ok, Low} = ebi_slice:at(Input, 1),
+            Count = High * 256 + Low,
+            case Count > Cap of
+                true -> {error, limit};
+                false ->
+                    case ebi_slice:checked_sub(Input, 2, Count) of
+                        {ok, View} -> {ok, View};
+                        {error, bounds} -> {error, truncated}
+                    end
+            end
+    end.

@@ -1,0 +1,33 @@
+-module(heap_demo).
+-export([main/0, swap/2, encode/1]).
+-export_ebi([set/2]).
+
+-spec main() -> {ok, {u32(), u32()}} | {error, atom()}.
+main() -> swap(41, 42).
+
+-spec swap(u32(), u32()) -> {ok, {u32(), u32()}} | {error, atom()}.
+swap(Initial, Next) ->
+    maybe
+        {ok, C} ?= heap:new(Initial),
+        Old = ebi_heap:load(C),
+        C := replace(C, Next),
+        {ok, {Old, ebi_heap:take(C)}}
+    end.
+
+-spec replace(unique(ebi_heap:cell(u32())), u32()) -> ebi_heap:cell(u32()).
+replace(C, Next) ->
+    ok = ebi_heap:store(C, Next),
+    C.
+
+-spec set(unique(buffer()), binary()) -> buffer().
+set(B, Data) ->
+    ok = ebi_mem:write(B, 0, Data),
+    B.
+
+-spec encode(binary()) -> {ok, binary()} | {error, atom()}.
+encode(Data) ->
+    maybe
+        {ok, B} ?= heap:zalloc(1),
+        ok ?= ebi_mem:write(B, 0, Data),
+        {ok, ebi_mem:freeze(B)}
+    end.

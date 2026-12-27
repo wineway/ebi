@@ -1,0 +1,31 @@
+-module(packet).
+-export_ebi([encode/1]).
+-export([preview/1, encode_binary/1]).
+
+-spec encode(binary()) -> {ok, buffer()} | {error, atom()}.
+encode(Data) ->
+    case ebi_mem:alloc(byte_size(Data)) of
+        {error, _} = Failure -> Failure;
+        {ok, B} = Result ->
+            case ebi_mem:write(B, 0, Data) of
+                {error, _} = WriteError -> WriteError;
+                ok -> Result
+            end
+    end.
+
+-spec preview(binary()) -> {ok, binary()} | {error, atom()}.
+preview(Data) ->
+    case encode(Data) of
+        {error, _} = Failure -> Failure;
+        {ok, B} ->
+            Snapshot = ebi_mem:read(B, 0, min(16, byte_size(Data))),
+            ok = ebi_mem:free(B),
+            Snapshot
+    end.
+
+-spec encode_binary(binary()) -> {ok, binary()} | {error, atom()}.
+encode_binary(Data) ->
+    case encode(Data) of
+        {error, _} = Failure -> Failure;
+        {ok, B} -> {ok, ebi_mem:freeze(B)}
+    end.

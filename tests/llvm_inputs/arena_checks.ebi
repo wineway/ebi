@@ -1,0 +1,48 @@
+-module(arena_checks).
+-ebi([arena]).
+-export([snapshot/1, retry/0, exhausted/0, fail/1, limit/1]).
+
+-spec snapshot(binary()) -> {ok, binary()} | {error, atom()}.
+snapshot(Data) ->
+    arena 64 of A ->
+        {ok, B} = ebi_mem:alloc(A, 64),
+        case ebi_mem:write(B, 0, Data) of
+            ok -> ebi_mem:read(B, 0, byte_size(Data));
+            {error, Why} -> {error, Why}
+        end
+    end.
+
+-spec retry() -> {ok, binary()} | {error, atom()}.
+retry() ->
+    arena 4 of A ->
+        {ok, B} = ebi_mem:alloc(A, 2),
+        case ebi_mem:alloc(A, 3) of
+            {error, enomem} ->
+                {ok, C} = ebi_mem:alloc(A, 2),
+                ok = ebi_mem:write(B, 0, <<5, 9>>),
+                ok = ebi_mem:copy(B, 0, C, 0, 2),
+                ebi_mem:read(C, 0, 2);
+            {ok, _} -> {error, unexpected}
+        end
+    end.
+
+-spec exhausted() -> ok | {error, atom()}.
+exhausted() ->
+    arena 4 of A ->
+        {ok, _} = ebi_mem:alloc(A, 5),
+        ok
+    end.
+
+-spec fail(u32()) -> {ok, non_neg_integer()} | {error, atom()}.
+fail(N) ->
+    arena 4 of A ->
+        {ok, _B} = ebi_mem:alloc(A, 1),
+        {ok, 1 div N}
+    end.
+
+-spec limit(u32()) -> {ok, u8()} | {error, atom()}.
+limit(N) ->
+    arena N of A ->
+        {ok, _B} = ebi_mem:alloc(A, 0),
+        {ok, 1}
+    end.

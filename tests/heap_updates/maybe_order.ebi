@@ -1,0 +1,35 @@
+-module(maybe_order).
+-export([earliest/0, plain/0, inner/1, grouped/0, maps/0, handlers/0]).
+
+%% Record the choices even when competing parses return the same value.
+-spec maybe(integer()) -> integer().
+maybe(N) -> self() ! N, N.
+
+-spec earliest() -> integer().
+earliest() ->
+    maybe(0), begin maybe(1), maybe(2) end end, maybe(3) end, 0 ?= 0 end.
+
+-spec plain() -> integer().
+plain() ->
+    maybe (0), maybe(1), maybe (2) end, maybe(3) end, 0 ?= 0 end.
+
+-spec inner(integer()) -> integer().
+inner(N) ->
+    maybe (N), case N of 0 -> N; _ -> maybe(N) end, ok ?= ok, N end.
+
+-spec grouped() -> integer().
+grouped() ->
+    maybe (maybe (maybe (4), maybe(5) end) end) end.
+
+-spec maps() -> tuple().
+maps() ->
+    {#{a => maybe(1), maybe(2), maybe(3) end, 0 ?= 0 end},
+     #{a => maybe(1), maybe(2), maybe(maybe(4), maybe(5) end end) end}}.
+
+-spec handlers() -> integer().
+handlers() ->
+    maybe(0),
+        try maybe(1), maybe(2) end after maybe(3) end,
+        try maybe(4), maybe(5) end after maybe(6) end,
+        0 ?= 0
+    end.

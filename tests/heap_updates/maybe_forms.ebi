@@ -1,0 +1,164 @@
+-module(maybe_forms).
+-export([forms/1, nested/1, nested_blocks/1, groups/1, branch/1, handler/1, mixed/1, hygiene/1,
+         repeated/0, equal/0, compare/2, abrupt/0, generic/0, literal/1,
+         same/2, bound/2, alias/1, pick/1, choose/1, whole/1, increment/1,
+         map_cases/1]).
+
+%% Distinguish the ordinary call from a block whose first item is (N).
+-spec maybe(integer()) -> integer().
+maybe(N) -> N+100.
+
+-spec hygiene(integer()) -> tuple().
+hygiene(N) ->
+    _EbiTemp1 = N+8,
+    _EbiTemp2 = N+9,
+    V = case N of _ -> (maybe (N), {ok,_} ?= {ok,N} end) end,
+    {_EbiTemp1,_EbiTemp2,V}.
+
+-spec forms(integer()) -> tuple().
+forms(N) ->
+    {maybe(N), maybe (N),
+     maybe (N) + 1 end,
+     maybe -(N+1) end,
+     maybe +N*2 end,
+     maybe (N), N := N+1, N end,
+     maybe (N), {ok,V} ?= {ok,N}, V end,
+     N}.
+
+-spec nested(integer()) -> tuple().
+nested(N) ->
+    {case N of _ -> maybe (N) end,
+     case N of _ -> maybe (N) + 1 end,
+     case N of _ -> maybe (N) end + 1 end,
+     case N of _ -> {maybe (N) + 1 end, maybe(N)} end,
+     begin case N of _ -> maybe(N) end end,
+     maybe (maybe (N) + 1 end) + 1 end,
+     maybe ok ?= ok, maybe(N), ok ?= ok, maybe(N) end}.
+
+%% A complete inner block must survive the retry of its enclosing form.
+-spec nested_blocks(integer()) -> tuple().
+nested_blocks(N) ->
+    {maybe (N), X = maybe (N) end, X end,
+     begin maybe (N), maybe (N) end, ok ?= ok, N+1 end end,
+     maybe (N), (maybe (N), (maybe (N) end) end) end,
+     case N of _ -> maybe (N), maybe -(N+1) end, N := N+1, N end end,
+     N}.
+
+%% A call inside a completed group cannot claim an outer end on retry.
+-spec groups(integer()) -> tuple().
+groups(N) ->
+    {try maybe (case N of _ -> maybe(N) end) + 1 end after ok end,
+     case N of 0 -> maybe (begin maybe(N) end) end; _ -> N end,
+     begin maybe (N), [case N of _ -> maybe(N) end] end, N end,
+     try maybe (N), {begin maybe(N) end} end after ok end,
+     try maybe (N), #{a => begin maybe(N) end} end after ok end,
+     try maybe (N), <<(begin maybe(N) end)>> end after ok end}.
+
+-spec branch(integer()) -> integer().
+branch(N) ->
+    case N of
+        0 -> maybe (N) + 1 end;
+        _ -> maybe(N)
+    end.
+
+-spec handler(integer()) -> tuple().
+handler(N) ->
+    {try maybe (N) + 1 end after ok end,
+     try maybe(N) after ok end,
+     try maybe catch _:_ -> error end}.
+
+-record(pair, {a :: integer(), b :: integer()}).
+-spec mixed(integer()) -> tuple().
+mixed(N) ->
+    P = #pair{a=N,b=1},
+    V = maybe (N),
+        Q = #pair{a=N,b=2},
+        {Y} ?= {maybe(N)},
+        N := case Y of _ -> N+1 end,
+        {P#pair.a, Q#pair.b, Y, N}
+    end,
+    {V,N}.
+
+%% A contradictory equality skips the success path, including all effects.
+-spec repeated() -> tuple().
+-check({repeated/0, [pure]}).
+repeated() ->
+    {maybe {X,X} ?= {1,2}, self() ! unreachable end,
+     maybe [X,X] ?= [1,2], impossible end,
+     maybe {X,{X,_}} ?= {ok,{error,false}}, X end,
+     maybe {X,X} ?= {ok,false} end,
+     maybe #{a := X,b := X} ?= #{a => 1,b => 2}, X end}.
+
+-spec equal() -> {ok,ok,ok,ok}.
+equal() ->
+    N = 1,
+    {maybe {X,X} ?= {1,1}, ok end,
+     maybe [X,X] ?= [yes,yes], ok end,
+     maybe #{a := X,b := X} ?= #{a => 1,b => 1}, ok end,
+     maybe N ?= 1, ok end}.
+
+-spec compare(integer(),integer()) -> equal | {integer(),integer()}.
+compare(A,B) -> maybe {X,X} ?= {A,B}, equal end.
+
+-spec abrupt() -> 2.
+abrupt() ->
+    try maybe ok ?= begin X = 1, error(no) end, X end
+    catch error:no -> ignored
+    end,
+    X = 2, X.
+
+%% Type variables may describe equal values at run time. A failed match
+%% still returns the original instantiation, including all its components.
+-spec literal(T) -> same | T.
+literal(A) -> maybe 1 ?= A, same end.
+
+-spec same(T,U) -> same | {T,U}.
+same(A,B) -> maybe {X,X} ?= {A,B}, same end.
+
+-spec bound(T,U) -> same | U.
+bound(A,B) -> maybe A ?= B, same end.
+
+-spec alias(T) -> same | 1.
+alias(A) -> maybe A=1 ?= 1, same end.
+
+-spec pick(#{data := T,key := U}) -> T | #{data := T,key := U}.
+pick(M) -> maybe #{data := V,key := 1} ?= M, V end.
+
+-spec choose([T]) -> T | [T].
+choose(L) -> maybe [V,1] ?= L, V end.
+
+-spec generic() -> tuple().
+generic() ->
+    {literal(1),literal(2),same(1,1),same(1,2),bound(1,1),bound(1,2)}.
+
+%% The last conditional returns the subject. A user alias in a continuing
+%% block still refers to the successfully matched literal.
+-spec whole(T) -> T.
+whole(A) -> maybe 1 ?= A end.
+
+-spec increment(T) -> integer() | T.
+increment(A) -> maybe 1=X ?= A, X+1 end.
+
+-spec whole_map(#{data := T,key := U}) -> #{data := T,key := U}.
+whole_map(M) -> maybe #{key := 1} ?= M end.
+
+-spec numbered(#{1 := {T,U},2 := V}) -> {U,T,V}.
+numbered(#{1 := {X,Y},2 := Z}) -> {Y,X,Z}.
+
+%% These calls must infer the field types in Ebi, including a union
+%% passed directly as an argument without a named intermediate value.
+-spec map_cases(boolean()) -> tuple().
+map_cases(B) ->
+    M = case B of
+            true -> #{data=>42,key=>1};
+            false -> #{key=>2,data=>miss,extra=>kept}
+        end,
+    {pick(#{data=>good,key=>1}),
+     pick(#{extra=>kept,key=>2,data=>no}),
+     pick(M),
+     pick(case B of
+              true -> #{key=>1,data=>ok};
+              false -> #{data=>wrong,key=>0}
+          end),
+     numbered(#{2=>second,extra=>other,1=>{first,42}}),
+     whole_map(M)}.

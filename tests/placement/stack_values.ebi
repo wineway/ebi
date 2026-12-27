@@ -1,0 +1,71 @@
+-module(stack_values).
+-export([ok_value/1, error_value/1, flags/2, records/1, ordered/2, empty/1, unused/1,
+         ordinary/2, pause/1]).
+-zero_alloc([ok_value/1, error_value/1, make_error/1, flags/2, records/1, unused/1]).
+
+-record(ok, {value :: u8()}).
+-layout(ok, native).
+-record(error, {value :: u8()}).
+-layout(error, native).
+-record(row, {first :: u8(), second :: u32()}).
+-layout(row, native).
+
+-spec read_ok(local({ok, u8()})) -> u8().
+read_ok({ok, Y}) -> Y.
+
+-spec ok_value(u8()) -> u8().
+ok_value(X) ->
+    P = stack:hint({ok, X}),
+    Y = read_ok(P),
+    Y.
+
+-spec make_error(u8()) -> local({error, u8()}).
+make_error(X) ->
+    stack:hint(
+        {error, X}).
+
+-spec error_value(u8()) -> u8().
+error_value(X) -> {error, Y} = make_error(X), Y.
+
+-spec flags(boolean(), u8()) -> boolean().
+flags(B, X) ->
+    {tag, Y, _, true} = stack:hint({tag, B, X, true}),
+    Y.
+
+%% A record's name is implicit in its layout, even for the same logical tuple.
+-spec records(u8()) -> u8().
+records(X) ->
+    #ok{value=Y} = stack:hint(#ok{value=X}),
+    #error{value=Z} = stack:hint(#error{value=Y}),
+    Z.
+
+%% Store before loading. A failing division must skip both load and reservation.
+-spec ordered(u8(), u8()) -> u64().
+ordered(X, D) ->
+    {ok, C} = ebi_heap:alloc(X),
+    P = stack:hint(#row{
+        second = begin ok = ebi_heap:store(C, 42), _ = 1 div D, X end,
+        first = ebi_heap:load(C)}),
+    #row{first=Y, second=Z} = P,
+    Y * 256 + Z.
+
+-spec empty(u8()) -> 0..1.
+empty(X) ->
+    {ok, C} = ebi_heap:alloc(X),
+    A = stack:hint(ebi_array:fill(0, begin ok = ebi_heap:store(C, 41), X end)),
+    41 = ebi_heap:load(C),
+    _ = stack:hint(ebi_mem:buffer(0)),
+    ebi_array:length(A).
+
+-spec unused(u8()) -> u8().
+unused(X) -> _ = stack:hint(ebi_mem:buffer(4)), X.
+
+-spec ordinary(boolean(), u8()) -> {ok, u8()} | {error, missing}.
+ordinary(true, X) -> {ok, X};
+ordinary(false, _) -> {error, missing}.
+
+-spec pause(u8()) -> u8().
+pause(X) ->
+    P = stack:hint({error, X}),
+    erlang:yield(),
+    receive ready -> {error, Y} = P, Y end.

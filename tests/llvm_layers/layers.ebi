@@ -1,0 +1,20 @@
+-module(layers).
+-zero_alloc([outer/2]).
+-export([outer/2]).
+
+-spec child(byte(), byte()) -> 0..510.
+child(X, Y) ->
+    {A, B} = stack:hint({X, Y}),
+    A + B.
+
+-spec middle(byte(), byte()) -> 0..510.
+middle(X, Y) -> child(Y, X).
+
+-spec relay(byte(), byte()) -> 0..510.
+relay(X, Y) -> middle(X, Y).
+
+-spec outer(byte(), byte()) -> 0..1020.
+outer(X, Y) ->
+    {A, B} = stack:hint({X, Y}),
+    C = relay(A, B),
+    A + B + C.

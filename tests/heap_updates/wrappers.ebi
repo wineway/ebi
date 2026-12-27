@@ -1,0 +1,110 @@
+-module(wrappers).
+-export_ebi([pass/2, mixed/3, save/2]).
+-spec set(unique(buffer()), binary()) -> buffer().
+set(B,D) -> ok = ebi_mem:write(B,0,D),B.
+-spec pass(unique(buffer()), binary()) -> buffer().
+pass(B,D) -> B := set(B,D), B.
+-spec fresh(unique(buffer()),binary()) -> buffer().
+fresh(_B,D) -> {ok,X} = ebi_mem:alloc(1), ok = ebi_mem:write(X,0,D), X.
+-spec mixed(unique(buffer()),binary(),boolean()) -> buffer().
+mixed(B,D,C) -> case C of true -> set(B,D); false -> fresh(B,D) end.
+-spec read(buffer()) -> ok.
+read(Buffer) -> {ok,_} = ebi_mem:read(Buffer,0,1), ok.
+-spec save(unique(buffer()), binary()) -> buffer().
+save(B,D) -> A=B, read(A), set(A,D).
+
+-spec make() -> buffer().
+make() -> {ok,B}=ebi_mem:alloc(1), B.
+
+-spec replace(unique(buffer()),binary()) -> buffer().
+replace(_B,D) -> set(make(),D).
+
+-spec overwrite(borrow_mut(buffer()),binary()) -> ok.
+overwrite(B,D) -> ok = ebi_mem:write(B,0,D), ok.
+
+-spec via_borrow(unique(buffer()),binary()) -> buffer().
+via_borrow(B,D) -> overwrite(B,D), B.
+
+-spec checked(unique(buffer()),binary()) -> buffer().
+checked(B,D) ->
+    case ebi_mem:write(B,0,D) of
+        ok -> B;
+        _ -> error(failed)
+    end.
+
+-spec readonly(unique(buffer()),binary()) -> buffer().
+readonly(B,_D) -> {ok,_} = ebi_mem:read(B,0,1), B.
+
+-spec skipped(unique(buffer()),binary()) -> buffer().
+skipped(B,D) -> case D of <<>> -> B; _ -> set(B,D) end.
+
+-spec ignored(unique(buffer()),binary()) -> buffer().
+ignored(B,D) -> ebi_mem:write(B,0,D), B.
+
+-spec unrelated(unique(buffer()),binary()) -> buffer().
+unrelated(B,D) -> {ok,X}=ebi_mem:alloc(1), ok=ebi_mem:write(X,0,D), B.
+
+%% Returning a write status only establishes a write on its ok exit.
+-spec status(binary(),borrow_mut(buffer())) -> ok | {error,bounds}.
+status(D,B) -> ebi_mem:write(B,0,D).
+
+-spec relay(borrow_mut(buffer()),binary()) -> ok | {error,bounds}.
+relay(B,D) -> S = status(D,B), S.
+
+-spec via_status(unique(buffer()),binary()) -> buffer().
+via_status(B,D) -> S = relay(B,D), ok = S, B.
+
+-spec alias_status(unique(buffer()),binary()) -> buffer().
+alias_status(B,D) ->
+    S = ebi_mem:write(B,0,D),
+    Old = S,
+    S := ok,
+    ok = Old,
+    B.
+
+-spec branch_status(unique(buffer()),binary()) -> buffer().
+branch_status(B,D) ->
+    S = ebi_mem:write(B,0,D),
+    case S of ok -> B; _ -> error(failed) end.
+
+-spec last_status(unique(buffer()),binary()) -> buffer().
+last_status(B,D) ->
+    ok = maybe ok ?= status(D,B) end,
+    B.
+
+-spec match_status(unique(buffer()),binary()) -> buffer().
+match_status(B,D) ->
+    ok = maybe ok ?= ebi_mem:write(B,0,D), ok end,
+    B.
+
+-spec stale_status(unique(buffer()),binary()) -> buffer().
+stale_status(B,D) -> S = status(D,B), S := ok, ok = S, B.
+
+-spec ignored_status(unique(buffer()),binary()) -> buffer().
+ignored_status(B,D) -> maybe ok ?= status(D,B), ok end, B.
+
+-spec other_status(unique(buffer()),binary()) -> buffer().
+other_status(B,D) ->
+    {ok,X} = ebi_mem:alloc(1),
+    S = status(D,B),
+    S := status(D,X),
+    ok = S,
+    B.
+
+-spec caught_status(unique(buffer()),binary()) -> buffer().
+caught_status(B,D) ->
+    try ok = status(D,B) catch _:_ -> ok end,
+    B.
+
+-spec masked_status(unique(buffer()),binary()) -> buffer().
+masked_status(B,D) ->
+    ok = case status(D,B) of ok -> ok; _ -> ok end,
+    B.
+
+-spec read_status(borrow_mut(buffer()),binary()) -> ok | {error,bounds}.
+read_status(B,D) ->
+    {ok,_} = ebi_mem:read(B,0,1),
+    status(D,B).
+
+-spec snapshot_status(unique(buffer()),binary()) -> buffer().
+snapshot_status(B,D) -> ok = read_status(B,D), B.

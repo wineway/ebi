@@ -1,0 +1,32 @@
+-module(test_abi).
+-export([exact/2, soft/2, neq/2, valid/1, yes/1, only/1, score/1, guarded/2, quotient/2]).
+-record(item, {score :: u32(), flags :: u8(), reading :: f32()}).
+-layout(item, native).
+
+-spec exact(f32(), f32()) -> boolean().
+exact(X, Y) -> X =:= Y.
+
+-spec soft(f32(), f32()) -> boolean().
+soft(X, Y) -> X == Y.
+
+-spec neq(f64(), f64()) -> boolean().
+neq(X, Y) -> X =/= Y.
+
+-spec valid(boolean()) -> boolean().
+valid(X) -> X.
+
+-spec yes(true) -> true.
+yes(X) -> X.
+
+-spec only(ready) -> u8().
+only(ready) -> 7.
+
+-spec score(borrow(#item{flags :: 1})) -> u32().
+score(#item{score = X}) -> X.
+
+-spec guarded(u32(), u32()) -> boolean().
+guarded(X, Y) when X div Y > 0 -> true;
+guarded(_, _) -> false.
+
+-spec quotient(u32(), u32()) -> non_neg_integer().
+quotient(X, Y) -> X div Y.

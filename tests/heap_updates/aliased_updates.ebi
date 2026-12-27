@@ -1,0 +1,25 @@
+-module(aliased_updates).
+-export_ebi([wide/2, scalar/2, replace/2]).
+-record(sample, {tag :: u8(), count :: u32()}).
+-layout(sample, native).
+
+-spec wide(binary(), unique(buffer())) -> buffer().
+wide(Data, B) ->
+    Data := Data,
+    Next = Data,
+    Data := Next,
+    ok = ebi_mem:write(B, 18446744073709551615, Data),
+    B.
+
+-spec scalar(unique(ebi_heap:cell(u32())), u32()) -> ebi_heap:cell(u32()).
+scalar(C, V) ->
+    X = V,
+    X := X,
+    ok = ebi_heap:store(C, X),
+    C.
+
+-spec replace(#sample{}, unique(ebi_heap:cell(#sample{}))) -> ebi_heap:cell(#sample{}).
+replace(V, C) ->
+    V := V,
+    ok = ebi_heap:store(C, V),
+    C.

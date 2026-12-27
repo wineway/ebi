@@ -1,0 +1,160 @@
+# 05 Ownership, borrowing, transfer, and destruction
+
+[Specification](README.md) · [Previous — Numbers and layout](04-numbers-layout.md) · [Next — Regions and processes](06-regions.md)
+
+This chapter draws on `approved-plan.md`, section 3 (lines 571–826 and 922–944), section 4 (lines 1153–1198), and section 6 (lines 1704–1723). V1 defines resource semantics within a single process. Implementations may introduce local inference, control flow, higher-order calls, and runtime support in stages. Every optimization level must preserve the observable order of supported operations.
+
+## Who owns a resource?
+
+The runtime manages the lifetimes of ordinary lists, tuples, maps, closures, and immutable `binary()` values. The compiler must still track restricted fields inside aggregates. In V1, manually managed buffers and arenas store only bytes and are accessed through opaque handles. Ordinary binaries cannot be passed to `ebi_mem:free/1`. `unique` grants authority to dispose of a resource. The resource type determines its destructor. An ordinary value cannot acquire a release operation simply by being marked unique.
+
+For an [explicit allocation](10-library.md#placement), initialization facts belong to the object and its current generation. Aliases, borrows, version updates, and handoffs all preserve those facts. A conditional write establishes new facts only on its success path. At a control-flow join, only ranges known to be initialized on every incoming path remain statically known. If static analysis is inconclusive, the runtime must check the range before access. An owner may release a partially initialized standalone buffer. Arena allocations cannot be released individually, frozen, or allowed to escape.
+
+1. On success, `ebi_mem:alloc(N)` returns `{ok,B}`. The type of `B` is automatically `ebi:unique(ebi_mem:buffer())`. Failure creates no owner.
+2. **Resource parameters are read-only by default.** Declare `borrow_mut(T)` for writes and `unique(T)` to take ownership. The caller passes the value directly. The checked parameter determines whether the call borrows the value or transfers ownership.
+3. **The compiler can infer ownership of a standalone resource in a result.** The resource in `buffer()` or `{ok, buffer()}` needs no explicit `unique`. Every path that returns the resource must establish its origin and ownership. The caller takes ownership on success.
+4. Both normal and exceptional exits automatically destroy resources still owned by the exiting scope. The full-expression rules below govern cleanup of temporary results that are not retained. No `-auto_free` declaration is needed.
+5. `ebi_mem:free(B)` releases a resource early, consumes the ownership associated with the binding, and cancels implicit destruction on that path. Release is forbidden while any borrow remains active.
+
+| Position | Permitted actions | Prohibited actions |
+|---|---|---|
+| Parameter of type `buffer()` or `borrow(buffer())` | Read, reborrow for reading, or leave unused | Write, release, freeze, pass to a consumer, or return ownership of the resource |
+| Parameter of type `borrow_mut(buffer())` | Read and write within the exclusive range, or temporarily reborrow for reading | Consume, move the existing owner out of the borrowed location, allow overlapping access, or return ownership |
+| Parameter of type `unique(buffer())` | Take ownership on entry to the checked function, then read, write, transfer, release, or freeze | Use after consumption or conflict with an active borrow |
+| Result of type `buffer()` or `unique(buffer())` | Return a standalone resource allocated here, taken from an input, or received from a checked call | Return a read-only borrow, a mutable borrow, or a buffer in a region as an independently owned resource |
+| Checked read-only view in a result | Preserve the source parameter, range, and permissions so they remain traceable | Outlive any possible source or act as an owner |
+| `local(T)` and `once(F)` | Limit the region lifetime and the number of calls, respectively | Infer write or disposal rights from locality or call count |
+
+Resolve aliases by binding identity first, then determine permissions by position. The definition, caller, last read, pending destructor, and arguments to a specialization cannot increase a parameter's permissions. Even when a private function's data types can be inferred, it needs an explicit signature to write or take ownership. An anonymous function may use an explicit callback contract supplied by its context. Otherwise the same read-only default applies. A permission diagnostic should identify both the parameter and the offending operation.
+
+## Three similar functions
+
+```erlang
+-spec pass(unique(buffer())) -> buffer().
+pass(B) -> B.
+
+-spec pick(unique(buffer()), buffer()) -> buffer().
+pick(A, _) -> A.
+
+-spec first(unique(buffer()), unique(buffer())) -> buffer().
+first(A, _) -> A.
+```
+
+The normalized signature of `pass/1` is `-spec pass(ebi:unique(ebi_mem:buffer())) -> ebi:unique(ebi_mem:buffer()).` It returns the same resource. Changing the signature to `-spec pass(buffer()) -> buffer().` makes the body invalid. A function may compute from a read-only parameter and allocate a separate result, in which case it must handle allocation failure separately. `pick/2` returns the first owner. The caller retains the second. `first/2` takes both owners and cleans up the second before returning the first. Using `_` in both definitions leaves their respective parameter contracts unchanged.
+
+```erlang
+-spec dispose_or_keep(boolean(), unique(buffer())) -> ok | {kept, buffer()}.
+dispose_or_keep(true, B) -> ebi_mem:free(B);
+dispose_or_keep(false, B) -> {kept, B}.
+```
+
+The caller gives up the original binding on both paths. It can continue using the resource only through the result on the `{kept, NewB}` branch. If the second clause returned `ok` instead, that path would also destroy the resource on exit. If one path consumes a resource and another retains it, unconditional use after the join is invalid. The diagnostic should identify the allocation, consumption, and conflicting use.
+
+## Generics and aggregates
+
+```erlang
+-spec duplicate(A) -> {A, A} when A :: ebi:copy().
+duplicate(X) -> {X, X}.
+
+-spec discard(_A) -> ok.
+discard(_) -> ok.
+
+-spec discard_owned(unique(_A)) -> ok.
+discard_owned(_) -> ok.
+
+-spec pass_owned(unique(A)) -> A.
+pass_owned(X) -> X.
+```
+
+`_A` is a type variable. Consider each function separately with the same standalone buffer. `duplicate/1` is rejected, `discard/1` leaves ownership with the caller, `discard_owned/1` cleans up once on exit, and `pass_owned/1` returns the original resource. Generic definitions follow the same default permissions. `M(A)`, aggregates, open maps, `term()`, type aliases, and unions cannot hide restricted fields. Reject any widening that would lose a restriction. Moving out a field requires explicit transfer of the enclosing aggregate to the function. A repeated pattern variable imposes a match constraint. Aliasing, destructuring, and reborrowing never duplicate ownership.
+
+| Capability | Inference and checks |
+|---|---|
+| `Copy` | A value may be copied for use while retaining the original. Immutable GC values may be shared. Purely numeric aggregates derive this capability field by field. Unique resources, exclusive borrows, and closures that capture unique resources cannot be copied |
+| `Drop` | Track the active branch and the destruction obligations for fields still owned. Fields already moved out require no further cleanup. Discarding an uncalled closure also cleans up any captures it still owns |
+| `Send` | A value may be sent through a verified message representation. Purely numeric aggregates can be sent by value and immutable binaries can be shared. V1 forbids sending manually managed resources, borrows, local values, and closures that capture them |
+
+Infer required capabilities from actual use. A `when` clause may expose the constraints. Check the generic definition, every concrete instance, and any fallback implementation. Instances that require resource destruction cannot be used in totality proofs. `Send` alone gives no guarantee of zero-copy delivery.
+
+Native objects are also classified by field. Plain Native objects contain no GC references or destruction obligations and need no scanning. Traced Native objects contain managed fields and require precise roots, safepoints, and reference updates after relocation. Resource Native objects contain resources. They must preserve field identities, track partial moves, and support cleanup on exceptions. If they also contain managed fields, they require scanning. V1 prioritizes Plain Native layouts. Reject a layout if the target lacks the scanning or cleanup support it needs. A plain-data view of manually managed bytes requires valid layout, alignment, initialization, and value ranges. Storing GC pointers or fabricating ownership is forbidden.
+
+<a id="updates"></a>
+
+## Typed objects and resource versions
+
+`ebi_heap:cell(T)` is a standalone resource private to one process. A successful `alloc` creates one owner. `load` borrows the cell for shared access, `store` borrows it exclusively, and `take` and `free` take ownership. A resource parameter with no mode is read-only. Conflicting access must wait until the borrow ends. Restrictions follow aliases, aggregate fields, closures, and results returned across calls. Consumption invalidates the old name and all its aliases at once. Cross-module handoff uses `-export_ebi`. An external native entry point can return only the ordinary value extracted from the cell.
+
+In the first version, the right-hand side of `C := replace(C,V)` must be a direct call. The callee consumes the old owner on entry and returns a valid owned result on the normal path. The new object may differ from the original. Any identity guarantee requires a separate check of the [target guarantees](11-runtime-interop.md#updates). A version binding itself neither copies, releases, nor freezes the resource and grants no write permission. Reject `C := ebi_heap:store(C,V)` because it would lose an object that is still owned.
+
+During argument evaluation, the original holder remains responsible for each resource until handoff. If an exception occurs after handoff, the recipient is responsible. Check a conditional mismatch as a normal exit. Each owner carried by the result may be handed off only once. Clean up the remaining local resources in order. The actual transfers on each exit determine which resources remain accessible outside the block. Borrow escape, duplicate cleanup, and restoration of a consumed binding after an exception or mismatch are forbidden.
+
+## Scope of a borrow
+
+- Multiple read-only borrows may coexist. A mutable borrow grants exclusive access to its range and prohibits overlapping borrows and ownership transfers. Subranges proven disjoint may be borrowed mutably in parallel. A read-only borrow cannot be upgraded. See [Numbers and layout](04-numbers-layout.md) for invariance in writable positions.
+- A borrow used only for a call ends on return or exception. In V1, the only borrowed values a user function may return are read-only slices traceable to source parameters. A path extends the source borrow only if it actually returns a view. A failure or exception that delivers no view ends that borrow.
+- Until the last possible use of the result and all its aliases, the source cannot be released, frozen, or transferred, and active read-only ranges cannot be overwritten. If multiple parameters could be the source, the lifetime and permissions are limited to those common to every possible source. Equal capacity does not establish a common origin.
+- `ebi_mem:read/3` produces an independent snapshot without extending the source borrow. Even in syntactic tail position, the read must finish before the borrow ends, the owner is cleaned up, and the result is delivered. A tail call cannot justify releasing the source early.
+- The first version of `ebi_mem:copy/5` also requires two distinct, nonoverlapping buffers. Reject `ebi_mem:copy(B,0,B,8,4)` even though the ranges are disjoint. See the [library interfaces](10-library.md) for operations and errors.
+
+## When ownership changes hands
+
+Suppose `f/2` explicitly takes ownership of its first parameter. At every point where execution could fail, exactly one party is responsible for each resource.
+
+| Stage | Responsibility on failure or continuation |
+|---|---|
+| Evaluating the second argument of `f(B, g())` | Reserve `B` for this call. Later arguments cannot use it in conflicting ways. If `g()` throws, cancel the reservation. The original scope retains ownership and cleans up on exit |
+| `pass/1` has succeeded in `f(pass(B), g())` | The temporary result owns the resource. The original `B` is invalid. If `g()` throws, clean up the temporary exactly once without restoring the original binding |
+| Preparing the entry point, ABI, or result slot after evaluating all arguments | Complete all preparation that can fail before handoff. On failure, cancel reservations and clean up according to the caller's ownership at that point |
+| Successful entry into the checked function | The callee becomes responsible immediately. No exceptional edge during handoff may leave a resource without an owner. An entry point with an unspecified handoff point cannot accept ownership |
+| Result constructed, explicit `after` still pending | The callee still owns the pending result. The `after` block cannot consume it. If `after` throws, cancel delivery, clean up the result, and propagate the new exception under Erlang rules |
+| Successful return | Hand off all fields together. The previous owner no longer destroys them. If the recipient discards them, apply the temporary-result rules in the next section |
+
+A success branch that returns `{ok,B}` while an `after` block unconditionally calls `free(B)` must therefore be rejected. Only implicit destruction can be canceled. An explicit `after` must run. Tail calls must also complete all preparation that can fail before ending the implicit scope. See [caller regions](06-regions.md) for region handoff.
+
+## Destruction order and observable quotas
+
+```erlang
+probe_drop() ->
+    {ok, _} = ebi_mem:alloc(1),
+    ebi_mem:alloc(1).
+
+probe_keep() ->
+    R = {ok, _} = ebi_mem:alloc(1),
+    {R, ebi_mem:alloc(1)}.
+```
+
+Suppose a checked call has one byte of payload quota left, the first allocation succeeds, and there are no other failures. `probe_drop/0` returns the quota before the second allocation, so that allocation succeeds. In `probe_keep/0`, `R` retains the first result. The second allocation fails for lack of quota, and the first result is still delivered as part of `R`. The implementation may retain physical capacity but must return the logical quota on time.
+
+1. If a full expression in a sequence succeeds and no enclosing expression uses its result, destroy any unretained temporary owners **before the next expression starts**. This rule applies only to owners that have no outstanding borrows and have not been transferred. `_` simply leaves that position unbound. Determine whether a value is discarded only after checking the entire match, aliases, other fields, and enclosing uses.
+2. `_B` is a named binding. A named owner is cleaned up when its scope exits unless it has already been released, frozen, or transferred. The last read can end a borrow. It cannot by itself trigger early destruction of an owner. Discarding a view ends only its associated borrow.
+3. Arguments, fields under construction, a whole value retained by a pattern, return values, and results awaiting `after` are still in use. While patterns or guards are selecting a branch, preserve values that later branches may need.
+4. Both normal and exceptional exits clean up from the innermost scope outward. Within each scope, cleanup runs in **reverse order of acquiring cleanup responsibility**. Responsibility for fields received together is acquired in source order and discharged in reverse order. Aliases and destructuring patterns leave that order unchanged. Clean up only active fields still owned, once each. Destruction must preserve any existing error or exception.
+5. On forced process termination, the runtime ultimately reclaims all live resources. Each underlying allocation is released at most once. Individual implicit cleanup instructions need not all run.
+
+The [effect summary](07-functions-effects.md#inference) records implicit `drop` on the paths that actually perform cleanup, including failures during argument evaluation, exceptional exits, and canceled result delivery. Returning an owner directly adds no resource operation or destruction. Explicit `free/1` counts as `resource` and precludes later implicit destruction of the released resource. For both named definitions and anonymous closures, determine handoff from the function's own entry point and execution paths. Cleanup effects propagated across calls must remain traceable to the point of responsibility. A single summary tag cannot establish exactly-once cleanup.
+
+<a id="memory-contract"></a>
+
+## Identity and cleanup in memory contracts
+
+[Memory proofs](09-proof-erasure.md#memory-proof) track owners through the actual allocation and cleanup steps. Resource identity, generation, allocation site, and capacity belong to the proof model. A runtime handoff needs no additional record for them. A new identity is acquired only on successful allocation. Reusing the underlying storage cannot revive handles or borrows from an earlier generation. After release, only historical facts about the resource may be referenced.
+
+| Proof scope | State changes to verify |
+|---|---|
+| RI5 local allocation and exit | On success, record the actual capacity, active owner, and quota charge. Failure grants no ownership and leaves existing contents and quota unchanged. A local owner that was never transferred must release its resource exactly once before exit and return the corresponding quota |
+| RI6 borrowing and updates | Read permissions may be split and recombined according to their origin and lifetime. Combining them cannot grant disposal rights. Exclusive write permission is limited to the borrowed range. A successful write changes only the target slice, preserving all other bytes and disjoint resources. A failed write must leave no partial changes |
+| RI6 handoff and exceptions | For normal returns, error returns, match failures, exceptions, and `after`, check when each identity is acquired, held, transferred, frozen, or released. The original holder is responsible until handoff. Continue tracking the recipient afterward, including any result awaiting delivery |
+
+Each obligation must have exactly one valid disposition. At exit, use the actual state or execution steps to establish that every obligation has been discharged. Comparing total usage alone is insufficient. Releasing a different object of the same capacity cannot compensate for a leak. Removing an explicit `free/1` can preserve the cleanup guarantee if implicit destruction still runs at the specified time. Reject the guarantee if an actual cleanup path is missing or runs twice.
+
+## Ownership transfer adds no allocation
+
+In V1 this guarantee applies by default to transfers of `unique` values through bindings, arguments, and results within a process. The recipient takes over **the same resource and its destruction obligation**. `unique(T)` and `T` have the same runtime representation. An existing handle may be passed in a register. The transfer allocates no GC heap words, performs no native allocations, copies no payload bytes, and makes no updates to the runtime resource table. No `move` or extra attribute is required.
+
+| Operation | Accounting rule |
+|---|---|
+| `pass(B)` or forwarding an existing `Result = {ok,B}` | Reuse the original handle or the entire original result. Rebuilding the wrapper is forbidden |
+| Constructing a new `{ok,B}` from a separate `B` | The handoff still adds no allocation. Account for the outer tuple separately. Reuse is allowed if the tag, fields, identity, evaluation order, and effects are proven unchanged |
+| `alloc/1`, `read/3`, a copy during freezing, or destruction | Account for each operation's own cost. To constrain GC heap allocation throughout a function and its reachable calls, use `zero_alloc` separately |
+
+A handoff must introduce no boxing, control blocks, tokens, destructor records, or hidden preallocation. Two resources of the same type and capacity are not interchangeable. Explicit release followed by allocation establishes a new origin that must be tracked. GC relocation preserves logical identity. Check provenance and cost in LLVM IR before and after optimization, machine code, cross-module calls, exceptional paths, and fallback paths. If the target cannot verify the guarantee, reject the build and identify the transfer site.

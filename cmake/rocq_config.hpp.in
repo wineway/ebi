@@ -1,0 +1,11 @@
+#pragma once
+
+namespace ebi::config {
+inline constexpr auto rocq = R"ebi(@EBI_ROCQ@)ebi";
+inline constexpr auto rocqchk = R"ebi(@EBI_ROCQCHK@)ebi";
+inline constexpr auto arithmetic = R"ebi(@ROCQ_ARITHMETIC@)ebi";
+inline constexpr auto reserve = R"ebi(@ROCQ_RESERVE@)ebi";
+inline constexpr auto reserveAudit = R"ebi(@ROCQ_RESERVE_AUDIT@)ebi";
+inline constexpr auto storage = R"ebi(@ROCQ_STORAGE@)ebi";
+inline constexpr auto storageAudit = R"ebi(@ROCQ_STORAGE_AUDIT@)ebi";
+} // namespace ebi::config

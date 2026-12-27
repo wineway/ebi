@@ -1,0 +1,6 @@
+-module(checked).
+-spec choose(ebi:nat(N), ebi:fin(N)) -> integer().
+choose(_,I) -> I.
+-spec use(ebi:nat(N), ebi:nat(M), ebi:val(I, ebi:fin(N) | ebi:fin(M))) -> integer().
+use(N,_,I) when I < N -> choose(N,I);
+use(_,_,_) -> -1.
