@@ -61,6 +61,8 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
                      pat->type->args[0]->kind == K::Literal && pat->type->args[0]->name == "error";
         auto [it, fresh] =
             env.names.emplace(pat->binding, error ? Value{Value::Result, value.data} : value);
+        if (fresh && !error && !owners.empty())
+            checkBinding(pat, value, it->second);
         if (fresh && pat->type && !(specialized() && contains(pat->type, K::Var)))
             it->second.logical = pat->type;
         if (!fresh)
@@ -282,7 +284,11 @@ const Definition& Emitter::target(const RuntimeNode& node, bool resumable) const
 std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const Definition& callee,
                                                   Env& env, V** resultSlot) {
     std::vector<V*> values;
-    Values consumed;
+    struct Input {
+        Value value;
+        size_t index, operand;
+    };
+    std::vector<Input> consumed;
     std::vector<V*> complete;
     const bool legacy = !specialized() && current->source.contract &&
                         current->source.contract->initializedCalls.contains(node->valueId);
@@ -321,7 +327,7 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
             if (legacy && value.kind == Value::Buffer)
                 complete.push_back(value.data);
             if (takes(callee.source.inputs[i]))
-                consumed.push_back(value);
+                consumed.push_back({value, i, values.size() - 1});
             else
                 borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
         } else if (view(type) && value.kind == Value::View) {
@@ -358,8 +364,12 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
         else if (!current->callerSlot() || !current->slots->forwarded.contains(node.get()))
             reject(node->loc, "a recursive stack result must reuse the incoming slot");
     }
-    for (const auto& value : consumed)
-        transfer(value, node->loc);
+    for (const auto& [value, i, pos] : consumed) {
+        const auto& arg = node->args[i];
+        auto* loop = &callee == current && pos < loopArgs.size() ? loopArgs[pos] : nullptr;
+        values[pos] = transfer(value, arg->loc, values[pos], callee.function->getName().str(),
+                               pos + 2, arg->valueId, loop);
+    }
     if (node->tail && !specialized() && !owners.empty()) {
         // A direct call that borrows a byte range returns to finish() or
         // stop() for cleanup. A jump back to this function's own loop has
@@ -460,7 +470,7 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
 
     auto [result, success] = readPayload(callee.payload, type, dest,
                                          callee.tagged ? status : nullptr, loc);
-    acquire(result, success, dest);
+    acquire(result, success, dest, node.get());
     return callee.tagged ? Value::ok(status, result) : result;
 }
 
@@ -766,7 +776,7 @@ void Emitter::finish(const Value& value, const Loc& loc) {
         return;
     }
     auto* physical = pack(*result, current->payload, loc);
-    transfer(*result, loc);
+    physical = transfer(*result, loc, physical, {}, 0);
     unwind();
     b.CreateAlignedStore(physical, current->function->getArg(0), llvm::Align(1));
     returnStatus(b.getInt32(Success));

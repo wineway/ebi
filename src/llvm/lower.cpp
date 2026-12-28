@@ -780,6 +780,7 @@ llvm::json::Object Emitter::generate() {
         if (bytes)
             function->addFnAttr(llvm::Attribute::NoInline);
     finalizeTailCalls();
+    eraseHandoffs();
     for (const auto& read : resultReads)
         auditResultRead(read);
     llvm::json::Object reasons;
@@ -809,6 +810,7 @@ llvm::json::Object Emitter::generate() {
         {"process_calls", std::move(processCalls)},
         {"operations", std::move(operations)},
         {"ownership", std::move(ownership)},
+        {"handoffs", std::move(handoffReport)},
         {"cells", std::move(cells)},
         {"stack_sites", std::move(stackSites)},
         {"receives", std::move(waits)},

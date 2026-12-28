@@ -122,6 +122,7 @@ struct Owner {
     V* acquired;
     V* slot{};
     size_t afterDepth{};
+    unsigned origin{};
     bool operator==(const Owner&) const = default;
 };
 
@@ -177,6 +178,29 @@ class Emitter {
     llvm::json::Array processCalls;
     V* runtimeContext{};
     std::vector<Owner> owners;
+    // A transient SSA use ties a transfer to the precise input, checked
+    // recipient and operand. All witnesses are erased before optimization.
+    struct Handoff {
+        llvm::FreezeInst* marker;
+        V* input;
+        Loc loc;
+        std::string target;
+        unsigned operand;
+        llvm::PHINode* loop;
+    };
+    struct Acquisition {
+        Loc loc;
+        unsigned valueId;
+    };
+    std::vector<Acquisition> acquisitions;
+    std::vector<Handoff> handoffs;
+    llvm::json::Array handoffReport;
+    void noteHandoff(const Owner& owner, const Loc& loc, unsigned valueId,
+                     std::string_view kind, std::string_view target, unsigned operand,
+                     const std::string& path = {});
+    void checkBinding(const RuntimeNode& pat, const Value& input, const Value& bound,
+                      const std::string& path = {});
+    void eraseHandoffs();
     std::vector<ResultRead> resultReads;
     std::vector<AfterScope> afterScopes;
     std::map<KeyedFunction, Definition> definitions;
@@ -234,8 +258,9 @@ class Emitter {
     void unwind();
     void stop(V* status);
     void discard(const RuntimeNode& node, const Value& result);
-    void acquire(const Value& value, V* acquired, V* slot = nullptr);
-    void transfer(const Value& value, const Loc& loc);
+    void acquire(const Value& value, V* acquired, V* slot = nullptr, const RuntimeExpr* site = nullptr);
+    V* transfer(const Value& value, const Loc& loc, V* physical, std::string target,
+                unsigned operand, unsigned valueId = 0, llvm::PHINode* loop = nullptr);
     static bool buffer(const Ty& type);
     static bool handle(const Ty& type);
     static bool takes(const Ty& raw);

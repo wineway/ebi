@@ -73,7 +73,8 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
     if (!alloc) {
         operands.push_back(args.front().data);
         if (name == "take" || name == "free")
-            transfer(args.front(), loc);
+            operands.back() = transfer(args.front(), loc, operands.back(), "ebi_rt_v1_cell_" + name,
+                                       operands.size() - 1, node->args[0]->valueId);
     }
     operands.push_back(type);
     if (write)
@@ -96,7 +97,7 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
     if (alloc) {
         auto cellType = ty(K::Name, "cell", {payload}, "ebi_heap", loc);
         auto [result, success] = readPayload(cellType, b.getInt64Ty(), handleSlot, status, loc);
-        acquire(result, success);
+        acquire(result, success, nullptr, node.get());
         return Value::ok(status, result);
     }
     if (!read)

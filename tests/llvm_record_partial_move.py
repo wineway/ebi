@@ -101,6 +101,24 @@ def instructions(path):
             if not (line.startswith("!") and line[1:].split(" ", 1)[0] in ids)]
 
 
+def check_holders(rows, form, reverse):
+    # Returning a physical handle creates a fresh destruction obligation in
+    # the caller. Aliasing a field before that point keeps its original one.
+    symbol = "ebi_4_move_run_1"
+    run = [r for r in rows if r["symbol"] == symbol]
+    arg, = [r for r in run if r["kind"] == "argument"]
+    take, = [r for r in run if r["kind"] == "consume"]
+    result, = [r for r in rows if r["symbol"] == arg["target"] and r["kind"] == "result"]
+    check(len({r["holder"] for r in (arg, take, result)}) == 3, run)
+    check(arg["producer"] != take["producer"] and take["target"].endswith("_cell_take"), run)
+    check(all(len(r["transfer"]) == 4 and not any(r["transfer"].values()) for r in rows), rows)
+    if form != "direct":
+        field = "." + str(2 + reverse)
+        bindings = [r for r in run if r["kind"] == "binding" and r["path"] == field]
+        check(bindings[0]["holder"] == arg["holder"] and bindings[0]["target"] == "R", bindings)
+        check(bindings[-1]["holder"] == take["holder"], bindings)
+
+
 def run(root):
     host = Host(sys.argv[1:5] + [root] + sys.argv[5:])
     obj = root / "probe.o"
@@ -112,7 +130,9 @@ def run(root):
             src.write_text(program(form, reverse))
             dest = root / form
             host.run(host.ebi, "build", src, *flags, "-o", dest)
-            status = json.loads((dest / "move.abi.json").read_text())["status"]
+            abi = json.loads((dest / "move.abi.json").read_text())
+            check_holders(abi["handoffs"], form, reverse)
+            status = abi["status"]
             exe = root / "host"
             host.link(exe, obj, dest / "move.o")
             host.run(exe, str(status["match"]), str(status["badarith"]))

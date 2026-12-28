@@ -219,6 +219,7 @@ llvm::json::Array transferReport(const RuntimeProgram& program) {
             requirement = "zero_alloc";
         llvm::json::Object zero{{"native_allocations", 0},
                                 {"payload_bytes_copied", 0},
+                                {"resource_table_updates", 0},
                                 {"gc_heap_words", 0}};
         auto whole = zero;
         if (!claim.drops.empty())

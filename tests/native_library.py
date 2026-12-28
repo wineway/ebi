@@ -53,7 +53,8 @@ def cross_check(level, source=EXAMPLE / "relay.ebi", name=None):
             native["requirement"] != "zero_alloc" or native["destructor_inputs"] != [] or
             "ELF" not in native["evidence"]):
         raise AssertionError(native)
-    zero = {"native_allocations": 0, "payload_bytes_copied": 0, "gc_heap_words": 0}
+    zero = {"native_allocations": 0, "payload_bytes_copied": 0, "gc_heap_words": 0,
+            "resource_table_updates": 0}
     if native["transfer"] != zero or native["whole_function"] != zero:
         raise AssertionError(native)
     entries = {e["function"]: e for e in abi["entries"]}

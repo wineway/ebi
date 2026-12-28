@@ -115,19 +115,15 @@ V* Emitter::processStatus(V* status) {
     return b.CreateSelect(success, b.getInt32(Success), error);
 }
 
-void Emitter::acquire(const Value& value, V* acquired, V* slot) {
+void Emitter::acquire(const Value& value, V* acquired, V* slot, const RuntimeExpr* site) {
     if (value.kind == Value::Buffer || value.kind == Value::Cell || value.kind == Value::Bytes ||
-        value.kind == Value::Arena || value.kind == Value::ByteRoot)
+        value.kind == Value::Arena || value.kind == Value::ByteRoot) {
         owners.push_back({value.kind, value.data, acquired, slot, afterScopes.size()});
-}
-
-void Emitter::transfer(const Value& value, const Loc& loc) {
-    if (value.kind != Value::Buffer && value.kind != Value::Cell && value.kind != Value::Bytes)
-        return;
-    auto it = std::ranges::find(owners, value.data, &Owner::identity);
-    if (it == owners.end())
-        reject(loc, "cannot transfer a borrowed value or an untracked native allocation");
-    owners.erase(it);
+        if (value.kind == Value::Cell || value.kind == Value::Buffer) {
+            acquisitions.push_back({site ? site->loc : current->source.loc, site ? site->valueId : 0});
+            owners.back().origin = acquisitions.size();
+        }
+    }
 }
 
 void Emitter::release(const Owner& acquisition) {
@@ -315,7 +311,8 @@ Value Emitter::memory(const RuntimeNode& node, const Values& args) {
         if (name == "free" || name == "freeze") {
             // The operation accepts ownership before constructing the result.
             // In particular a freezing trap cannot return the handle.
-            transfer(buffer, loc);
+            operands.back() = transfer(buffer, loc, operands.back(), "ebi_rt_v1_" + name,
+                                       operands.size() - 1, node->args[0]->valueId);
         } else if (name == "write" || name == "read") {
             operands.push_back(integer(1));
             if (fromRoot)
@@ -366,7 +363,7 @@ Value Emitter::memory(const RuntimeNode& node, const Values& args) {
         value.kind = Value::Arena;
     // An arena owns its children collectively. No per-child destructor.
     if (!regional)
-        acquire(value, success, slot);
+        acquire(value, success, slot, node.get());
     return name == "freeze" ? value : Value::ok(status, value);
 }
 } // namespace ebi::aot

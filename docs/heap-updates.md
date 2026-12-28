@@ -89,6 +89,8 @@ A `cell` and a `buffer` draw on the same per-process quota for manual allocation
 
 ## Native objects and reports
 
+For a cell or buffer handoff, follow `holder` from `acquired_at` through the `binding` rows to its receiving argument, result or consuming operation in `handoffs`. A path such as `.2` denotes the second tuple element, the first field after the record tag. The four counters in `transfer` cover only the handoff. A replacement allocation or an explicit write in the callee has its own cost. See the [ownership guarantee](../spec/05-ownership.md#ownership-transfer-adds-no-allocation).
+
 Build again in the same output directory to generate a checked interface, LLVM IR before and after optimization, and the accompanying reports.
 
 ```sh
