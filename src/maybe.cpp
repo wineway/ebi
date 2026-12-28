@@ -57,8 +57,16 @@ void shadowPattern(const Node& pattern, Env& env) {
 // checker sees it. Never create obligations, consume owners or instantiate
 // functions on that edge. Unknown results are left to ordinary inference.
 struct Checker::StepDeclarations {
+    struct Producer {
+        Node call;
+        std::string name;
+        Types inputs;
+        bool selected{};
+    };
+    using Results = std::map<Ty, Producer>;
     Checker& checker;
     Env env;
+    Results& pending;
     std::map<Ty, const Signature*> references;
 
     // A nested ordinary maybe can contribute its final result if no
@@ -89,7 +97,7 @@ struct Checker::StepDeclarations {
                 auto value = type && key ? requiredMapField(type, key) : Ty{};
                 total &= !!value;
                 if (type && key && !value)
-                    value = mapValueType(type, key);
+                    value = lookup(type, key);
                 total &= remember(item->args[1], value, seen);
             }
         } else if (pattern->op == Op::Tuple || pattern->op == Op::Cons) {
@@ -101,7 +109,7 @@ struct Checker::StepDeclarations {
             if (shape->kind == K::Union)
                 shape = meet(shape, checker.shape(pattern, env, false));
             for (size_t i = 0; i < pattern->args.size(); ++i)
-                total &= remember(pattern->args[i], patternField(shape, i), seen);
+                total &= remember(pattern->args[i], field(shape, i), seen);
         } else if (pattern->op == Op::Binary) {
             for (auto& part : pattern->args)
                 remember(part->args.front(), {}, seen);
@@ -138,7 +146,7 @@ struct Checker::StepDeclarations {
                 changed = changed || it->second.type != prior->second.type;
             }
             if (changed && types.size() == arms.size())
-                env.bindings.insert_or_assign(name, Binding{unionOf(std::move(types)), 0});
+                env.bindings.insert_or_assign(name, Binding{choice(std::move(types)), 0});
         }
     }
 
@@ -156,7 +164,7 @@ struct Checker::StepDeclarations {
             results.push_back(t);
         }
         return function(Types(x->clauses.front().patterns.size(), ty(K::Any)),
-                        unionOf(std::move(results)));
+                        choice(std::move(results)));
     }
 
     // A data variable can be returned unchanged, including through a
@@ -164,7 +172,8 @@ struct Checker::StepDeclarations {
     // step result can pass the layer's receiver to a generic producer.
     Ty returned(const Node& call, const Signature& sig, const Ty& output, bool producer,
                 size_t first = 0, const Types& known = {}) {
-        if (!contains(output, K::Var) || sig.inputs.size() + first != call->args.size())
+        if (pending.contains(output) || !contains(output, K::Var) ||
+            sig.inputs.size() + first != call->args.size())
             return output;
         Subst actual;
         auto selected = [&](const Ty& formal) {
@@ -230,7 +239,7 @@ struct Checker::StepDeclarations {
         if (x->text == "map_get" && arity == 2) {
             auto key = expression(x->args[0]);
             auto map = expression(x->args[1]);
-            return key && map ? mapValueType(map, key) : Ty{};
+            return key && map ? lookup(map, key) : Ty{};
         }
         if (x->text == "element" && arity == 2) {
             auto i = expression(x->args[0]);
@@ -241,9 +250,8 @@ struct Checker::StepDeclarations {
             if (tuple->op == Op::Tuple && !tuple->sourceConstraint && slot < tuple->args.size())
                 return expression(tuple->args[slot], producer);
             auto t = expression(tuple);
-            return t && (base(t)->kind == K::Product || base(t)->kind == K::Union)
-                       ? patternField(t, slot)
-                       : Ty{};
+            return t && (base(t)->kind == K::Product || base(t)->kind == K::Union) ? field(t, slot)
+                                                                                   : Ty{};
         }
         if ((x->text == "hd" || x->text == "tl") && arity == 1) {
             auto& subject = x->args.front();
@@ -251,12 +259,99 @@ struct Checker::StepDeclarations {
             if (subject->op == Op::Cons)
                 return expression(subject->args[slot], producer);
             auto t = expression(subject);
-            return t && subtype(t, list(ty(K::Any))) ? patternField(t, slot) : Ty{};
+            return t && subtype(t, list(ty(K::Any))) ? field(t, slot) : Ty{};
         }
         return {};
     }
 
+    // A constructor can be hidden behind a projection or returned through
+    // an inferred data parameter. Only an application that reaches the
+    // entire step result receives this layer's constructor. Never constrain
+    // an unrelated argument, a field overwritten by a later write, or a
+    // payload nested inside a different application.
+    bool open(const Ty& t) const {
+        if (!t || pending.empty())
+            return false;
+        if (pending.contains(t))
+            return true;
+        return !t->application && t->kind == K::Union &&
+               std::ranges::all_of(t->args, [&](const Ty& v) { return pending.contains(v); });
+    }
+
+    // Ordinary union normalization flattens a named result in the
+    // presence of an unnamed arm. Keep the constructor and the open
+    // alternatives together until we know which field is selected.
+    Ty choice(Types arms) {
+        if (pending.empty())
+            return unionOf(std::move(arms));
+        Types known, inputs;
+        for (auto& arm : arms) {
+            if (arm->kind == K::Bottom)
+                continue;
+            bool deferred = open(arm);
+            if (deferred)
+                inputs.push_back(arm);
+            if (arm->application || arm->kind == K::Hkt)
+                known.push_back(arm);
+            else if (!deferred)
+                return unionOf(std::move(arms));
+        }
+        if (inputs.empty() || known.empty())
+            return unionOf(std::move(arms));
+        // Give the join its own identity. Using the only named arm
+        // twice must not attach the other arm's obligations to it.
+        auto joined = std::make_shared<const Type>(*unionOf(std::move(known)));
+        pending.emplace(joined, Producer{{}, {}, std::move(inputs)});
+        return joined;
+    }
+
+    Ty project(const Ty& input, auto extract) {
+        if (input->kind != K::Union || pending.empty())
+            return extract(input);
+        Types alternatives;
+        for (auto& arm : input->args)
+            alternatives.push_back(extract(arm));
+        return choice(std::move(alternatives));
+    }
+
+    Ty field(const Ty& input, size_t index) {
+        return project(input, [&](const Ty& arm) { return patternField(arm, index); });
+    }
+
+    Ty lookup(const Ty& input, const Ty& key) {
+        return project(input, [&](const Ty& arm) { return mapValueType(arm, key); });
+    }
+
+    void select(const Ty& t) {
+        auto it = pending.find(t);
+        if (it == pending.end()) {
+            for (auto& v : t->args)
+                select(v);
+            return;
+        }
+        auto& [call, name, inputs, selected] = it->second;
+        if (std::exchange(selected, true))
+            return;
+        if (call)
+            checker.maybe->producers[call].insert(name);
+        for (auto& input : inputs)
+            select(input);
+    }
+
     Ty expression(const Node& x, bool producer = false) {
+        auto t = declared(x, producer);
+        if (!producer || !open(t))
+            return t;
+        select(t);
+        if (t->application || t->kind == K::Hkt)
+            return t;
+        if (auto hint = checker.maybeStepHint(x))
+            return hint;
+        // A sibling branch may select the head before ordered checking.
+        return ty(K::Bottom);
+    }
+
+    Ty declared(const Node& x, bool producer) {
         switch (x->op) {
         case Op::Atom:
             return atom(x->text);
@@ -273,7 +368,7 @@ struct Checker::StepDeclarations {
                 auto t = expression(x->args.back());
                 if (!t)
                     t = x->args.back()->sourceConstraint;
-                return t ? patternField(t, x->recordField->slot) : Ty{};
+                return t ? field(t, x->recordField->slot) : Ty{};
             }
             if (!x->target && !x->abstractCall && (x->module.empty() || x->module == "erlang"))
                 return primitive(x, producer);
@@ -284,19 +379,27 @@ struct Checker::StepDeclarations {
                 for (size_t i = 0; i < arguments.size(); ++i)
                     if (contains(sig.inputs.at(i), K::Hkt))
                         arguments[i] = expression(x->args[i]);
-                auto it = sig.interfaces.find(sig.output->name);
-                bool constrained = producer && sig.output->kind == K::Hkt &&
-                                   it != sig.interfaces.end() && monadInterface(it->second);
-                if (constrained)
-                    checker.maybe->producers.insert(x);
-                if (auto t = declaredCallType(x, env, arguments, &checker.program);
-                    t || !constrained)
-                    return returned(x, sig, t, producer, 0, arguments);
-                if (auto hint = checker.maybeStepHint(x))
-                    return hint;
-                // An open producer contributes no head of its own. A
-                // sibling branch may supply one before ordered checking.
-                return ty(K::Bottom);
+                checker.maybe->declaredInputs[x] = arguments;
+                Subst holes;
+                for (auto& [name, iface] : sig.interfaces) {
+                    if (!monadInterface(iface))
+                        continue;
+                    auto slot = ty(K::Var, "$Step" + std::to_string(x->valueId) + "$" + name);
+                    Producer origin{x, name};
+                    // M(A) -> M(B) ties only the two constructors. Trace
+                    // that equality through an intervening data function.
+                    for (size_t i = 0; i < arguments.size(); ++i) {
+                        const auto& input = base(sig.inputs[i]);
+                        if (input->kind == K::Hkt && input->name == name && open(arguments[i]))
+                            origin.inputs.push_back(arguments[i]);
+                    }
+                    pending.emplace(slot, std::move(origin));
+                    holes.emplace(name, slot);
+                }
+                auto t = declaredCallType(x, env, arguments, &checker.program, holes);
+                if (producer && sig.output->kind == K::Hkt && holes.contains(sig.output->name))
+                    select(holes.at(sig.output->name));
+                return returned(x, sig, t, producer, 0, arguments);
             }
             if (x->target && x->target->sig)
                 return returned(x, *x->target->sig, declaredCallType(x, env), producer);
@@ -358,7 +461,8 @@ struct Checker::StepDeclarations {
             return sequence(x->args, producer);
         case Op::Case:
             if (scopedMatch(x)) {
-                auto inner = *this;
+                Results local;
+                StepDeclarations inner{checker, env, local, references};
                 return inner.layer(x, nullptr);
             }
             [[fallthrough]];
@@ -397,7 +501,7 @@ struct Checker::StepDeclarations {
             }
             if (std::ranges::contains(results, Ty{}))
                 return {};
-            return unionOf(std::move(results));
+            return choice(std::move(results));
         }
         default:
             return {};
@@ -507,12 +611,6 @@ void Checker::checkMaybeResult(const Node& e, const Ty& result) {
 Ty Checker::maybeStepHint(const Node& input) const {
     // Supply only the missing constructor of a polymorphic operation. A
     // literal subject cannot acquire a Monad from the result type.
-    if (!input->target || !input->target->sig || input->op != Op::Call)
-        return {};
-    auto& sig = *input->target->sig;
-    if (sig.output->kind != K::Hkt || !sig.interfaces.contains(sig.output->name) ||
-        !monadInterface(sig.interfaces.at(sig.output->name)))
-        return {};
     auto head = maybe->head ? maybe->head : monadApplication(maybe->expected, input->loc);
     if (!head)
         return {};
@@ -568,14 +666,18 @@ Ty Checker::maybeBlock(const Node& e, Env& outer, const Ty& hint) {
     // receiver even past a statically failing prefix or before the generic
     // operation that needs it. Other inputs contribute their actual types
     // as the ordered pattern environments become available.
-    StepDeclarations{*this, {env.bindings}}.layer(e, &context);
+    {
+        StepDeclarations::Results pending;
+        StepDeclarations{*this, {env.bindings}, pending}.layer(e, &context);
+    }
     auto result = maybeStatement(e, env, hint);
     // A discarded step never reaches genericCall. Its declared Monad
     // obligation still rules out falling back to ordinary matching.
     if (!context.head && !context.producers.empty()) {
-        auto first = *std::ranges::min_element(context.producers, {}, &Expr::valueId);
+        auto& [first, names] = *std::ranges::min_element(
+            context.producers, {}, [](auto& item) { return item.first->valueId; });
         fail(first->loc, "E_HKT_AMBIGUOUS: expected a named Monad constructor for " +
-                             first->target->sig->output->name + ", supply a named signature");
+                             *names.begin() + ", supply a named signature");
     }
     if (context.arrow && !context.head)
         fail(*context.arrow, "E_MONAD_CONTEXT: <- requires a named Monad step in this maybe");

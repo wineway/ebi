@@ -53,7 +53,9 @@ class Checker {
         Loc selected;
         std::optional<Loc> arrow;
         Node tail;
-        std::set<Node> checked, producers;
+        std::set<Node> checked;
+        std::map<Node, std::set<std::string>> producers;
+        std::map<Node, Types> declaredInputs;
     };
     MaybeContext* maybe{};
     Ty maybeBlock(const Node& e, Env& outer, const Ty& hint);

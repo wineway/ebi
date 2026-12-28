@@ -44,6 +44,8 @@ struct ConstructorSubstitution {
         Ty result;
         if (t->kind == K::Hkt && t->module.empty() && it != heads.end()) {
             auto& head = it->second;
+            if (head->kind == K::Var)
+                return head; // An opaque result in declaredCallType, never a selected constructor.
             result = head->module.empty() ? ty(K::Hkt, head->name, args, {}, t->loc)
                                           : applyConstructor(program, head, args.at(0));
         } else {
@@ -901,7 +903,8 @@ Ty Checker::moduleCall(const Node& e, Env& env, const Ty& hint) {
     return inferNode(e, env, hint);
 }
 
-Ty declaredCallType(const Node& call, const Env& env, const Types& arguments, Program* program) {
+Ty declaredCallType(const Node& call, const Env& env, const Types& arguments, Program* program,
+                    const Subst& pending) {
     auto sig = call->abstractCall                  ? call->abstractCall.get()
                : call->target && call->target->sig ? &*call->target->sig
                                                    : nullptr;
@@ -921,6 +924,8 @@ Ty declaredCallType(const Node& call, const Env& env, const Types& arguments, Pr
         else
             inner.type(sig->inputs.at(i), arguments.at(i), call->args[i]->loc);
     }
+    for (auto& [name, variable] : pending)
+        inner.heads.try_emplace(name, variable);
     if (program && !inner.heads.empty()) {
         // An unresolved variable belongs to the callee. Avoid exposing
         // it even under a projection of a returned tuple or callback.
@@ -958,8 +963,21 @@ Ty Checker::genericCall(const Node& e, Env& env, const Ty& hint) {
     } else {
         for (size_t i = 0; i < e->args.size(); ++i)
             selection.expression(original.inputs.at(i), e->args[i]);
+        // A projected call can have an argument whose constructor is
+        // visible only after inferring a data function or callback.
+        if (maybe && maybe->declaredInputs.contains(e)) {
+            const auto& inputs = maybe->declaredInputs.at(e);
+            for (size_t i = 0; i < inputs.size(); ++i)
+                selection.type(original.inputs.at(i), inputs[i], e->args[i]->loc);
+        }
         if (hint)
             selection.type(original.output, hint, e->loc);
+        // A step may project just one application from an aggregate. Supply
+        // that constructor only, leaving payload and sibling types open.
+        if (maybe && maybe->producers.contains(e))
+            if (auto selected = maybeStepHint(e))
+                for (auto& name : maybe->producers.at(e))
+                    selection.type(ty(K::Hkt, name, {ty(K::Any)}), selected, e->loc);
     }
     auto& heads = selection.heads;
     bool concrete = true;

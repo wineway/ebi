@@ -14,6 +14,7 @@ I ebi_5_steps_plain_1(I*, Ctx*, I);
 I ebi_5_steps_nested_1(I*, Ctx*, I);
 I ebi_5_steps_keep_1(I*, Ctx*, I);
 I ebi_5_steps_skipped_1(I*, Ctx*, I);
+I ebi_5_steps_projected_1(I*, Ctx*, I);
 }
 
 int main(int argc, char** argv) {
@@ -32,7 +33,8 @@ int main(int argc, char** argv) {
         run("71" + bind + "24", 0, -7, fn, 42, -7);
         run("71" + bind + "24", 1, 0, fn, 2, 0);
     }
-    run("3", mismatch, 0, ebi_5_steps_skipped_1, 42);
+    for (auto fn : {ebi_5_steps_skipped_1, ebi_5_steps_projected_1})
+        run("3", mismatch, 0, fn, 42);
     auto pass = "1" + bind;
     run(pass + pass + pass + pass, 0, 7, ebi_5_steps_chain_1, 7);
     run(pass, 0, 10, ebi_5_steps_version_1, 10);

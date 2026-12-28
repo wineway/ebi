@@ -15,8 +15,9 @@ void resolveOperation(Program& program, Function& f, const Node& e);
 // Declared result with any receiver fixed by the call arguments. This
 // does not instantiate a generic function or check/evaluate its body.
 // With a program, also expand the selected constructors inside aggregates.
+// A declaration pass may track an unresolved result using an opaque variable.
 Ty declaredCallType(const Node& call, const Env& env, const Types& arguments = {},
-                    Program* program = nullptr);
+                    Program* program = nullptr, const Subst& pending = {});
 void requireMonadFail(Program& program, const Ty& head, const Loc& loc, const std::string& missing);
 void validateBehaviours(Program& program);
 void checkSelectedHeads(const Node& call, const Subst& heads, const Types& arguments);

@@ -271,6 +271,55 @@ def skipped_steps():
              "E_HKT_AMBIGUOUS", output="false | result:result(boolean())", extra=PRODUCERS)
 
 
+def projected_producers():
+    extra = PRODUCERS + """
+-spec sides(M(A), N(B)) -> {M(A), N(B)} when M :: monad(), N :: monad().
+sides(X, Y) -> {X, Y}.
+"""
+    record = "R = #r{t = I, other = 0}, "
+    forms = (("", "X ?= {}", "X"), ("", "X <- {}", "X"),
+             (record, "R := R#r{{t <- {}}}", "R#r.t"))
+    result.write_text(CAPABLE)
+    # The selected result can be inferred before the step runs. In particular,
+    # a discarded step cannot silently turn ?= back into ordinary matching.
+    for rhs in ("map_get(a, #{b => other(I), a => wrap(I)})",
+                "element(2, boxed(same(wrap(I))))",
+                "apply_to(fun({A,_}) -> A end, {wrap(I),other(I)})"):
+        for prefix, form, value in forms:
+            body = form.format(rhs) + f", save({value}) end"
+            dump = step(prefix + "maybe " + body, extra=extra)
+            assert dump.count(" lambda ") == 1 + rhs.startswith("apply_to"), dump
+            skipped = prefix + "maybe true ?= false, " + body
+            dump = step(skipped, extra=extra)
+            assert dump.count("atom pattern_mismatch") == 1, dump
+            assert " lambda " not in dump and "call wrap" not in dump, dump
+            message = step(skipped, "E_HKT_AMBIGUOUS", extra=extra,
+                           output="false | result:result(boolean())")
+            assert "$Step" not in message, message
+            # No result hint. A later step supplies the constructor.
+            body = form.format(rhs) + f", Y <- fetch({value}), save(Y) end"
+            step(prefix + "B = maybe " + body + ", B", extra=extra)
+    for rhs in ("map_get(a, (#{a => other(I)})#{a := wrap(I)})",
+                "map_get(a, #{a => case I of 0 -> wrap(I); _ -> wrap(1) end})",
+                "element(1, sides(wrap(I), other(I)))",
+                "element(2, sides(other(I), wrap(I)))", "pass(same(wrap(I)))"):
+        step(f"maybe X <- {rhs}, save(X) end", extra=extra)
+    for rhs in ("element(1, case I of 0 -> {wrap(I),other(I)}; _ -> {fetch(I),other(I)} end)",
+                "map_get(a, #{a => case I of 0 -> wrap(I); _ -> fetch(I) end})",
+                "map_get(a, #{a => pass(same(fetch(I)))})", "element(2, boxed(same(fetch(I))))"):
+        step(f"B = maybe X <- {rhs}, save(X) end, B", extra=extra)
+        step(f"maybe true ?= false, X <- {rhs.replace('fetch', 'other')}, save(X) end",
+             "E_HKT_MISMATCH", extra=extra)
+    # Unrelated, overwritten and nested applications do not inherit the hint.
+    for rhs in ("element(1, sides(wrap(I), wrap(I)))",
+                "map_get(a, #{a => fetch(I), b => wrap(I)})",
+                "map_get(a, (#{a => wrap(I)})#{a := fetch(I)})",
+                "apply_to(fun({A,_}) -> A end, {fetch(I),wrap(I)})",
+                "maybe V <- wrap(I), fetch(V) end"):
+        step(f"maybe X <- {rhs}, save(X) end", "E_HKT_AMBIGUOUS", extra=extra)
+    result.write_text(BASE)
+
+
 def failure():
     for body in ("I ?= fetch(I), save(I)", "{X, X} <- pair(I), save(X)",
                  "true ?= valid(I), X <- fetch(I), save(X)",
@@ -333,5 +382,6 @@ with TemporaryDirectory(prefix="ebi-monad-maybe-") as tmp:
     fields()
     pattern_reads()
     skipped_steps()
+    projected_producers()
     failure()
     generic()

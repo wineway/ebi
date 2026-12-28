@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from llvm_host import Host, check
 from monad_fixtures import MONAD
-from monad_costs import compare
+from monad_costs import compare, measure
 from variant_local import cases
 
 
@@ -40,7 +40,7 @@ OPERATIONS = {
 }
 PROGRAM = """-module(steps).
 -export([direct/2, explicit/2, statement/2, field/2, chain/1, version/1, compare/2, shadow/2,
-         repeated/2, plain/1, nested/1, keep/1, skipped/1]).
+         repeated/2, plain/1, nested/1, keep/1, skipped/1, projected/1]).
 -record(r, {t :: i32(), other :: i32()}).
 
 -spec permitted(i32()) -> boolean().
@@ -105,6 +105,17 @@ skipped(I) ->
         save(R#r.t, R#r.other)
     end.
 
+-spec wrap(A) -> M(A) when M :: monad().
+wrap(V) -> M:pure(V).
+-spec projected(i32()) -> outcome:result(i32()).
+projected(I) ->
+    R = #r{t = I, other = 1},
+    maybe
+        true ?= false,
+        R := R#r{t <- map_get(k, #{k => wrap(R#r.t)})},
+        save(R#r.t, R#r.other)
+    end.
+
 -spec chain(i32()) -> outcome:result(i32()).
 chain(I) ->
     maybe A <- source(I), B ?= source(A), C <- source(B), D <- source(C), {ok, D} end.
@@ -151,6 +162,10 @@ def exercise(host, root, tools, kind, flags):
     host.run(root / "run", kind, *map(str, tags))
     pairs = dict.fromkeys(("explicit", "statement", "field"), "direct")
     compare(tools, out, "steps", pairs)
+    # The discarded source and projected producer both select fail/1.
+    # Neither the map nor an extra bind should survive at any level.
+    skipped = measure(tools, out, "steps", ("skipped", "projected"), arity=1)
+    check(skipped["skipped"] == skipped["projected"], (out, skipped))
 
 
 def journal(host, root, tools):
