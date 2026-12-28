@@ -140,7 +140,16 @@ def skipped_steps():
     suffixes = (
         "X <- begin fetch(I) end, save(X)",
         "X <- case I of 0 -> fetch(1); _ -> fetch(I) end, save(X)",
+        "case I of 0 -> V = fetch(1), ok; _ -> V = fetch(I), ok end, X <- V, save(X)",
+        "case I of 0 -> throw(missing); _ -> V = fetch(I) end, X <- V, save(X)",
+        "X <- if I == 0 -> exit(missing); true -> fetch(I) end, save(X)",
+        "X <- try fetch(I) catch _:_ -> erlang:error(missing, []) end, save(X)",
+        "if I == 0 -> V = fetch(1); true -> V = fetch(I) end, X <- V, save(X)",
+        "begin V = fetch(I), ok end, X <- V, save(X)",
+        "X <- try V = fetch(I), I of _ -> V after I end, save(X)",
         "{A,B} = {fetch(I),I}, X <- A, save(X)",
+        "X <- element(1, {fetch(I),other(I)}), save(X)",
+        "X <- hd([fetch(I)]), save(X)",
         "X <- wrap(I), save(X)",
         "F = fun fetch/1, X <- F(I), save(X)",
         "F = fun same/1, X <- F(fetch(I)), save(X)",
@@ -151,6 +160,9 @@ def skipped_steps():
         "X <- pass(same(fetch(I))), save(X)",
         "X <- try fetch(I) after I end, save(X)",
         "X <- maybe Y ?= fetch(I), fetch(Y) end, save(X)",
+        "X <- maybe {Y,_} ?= {I,I}, fetch(Y) end, save(X)",
+        "R = #r{t=I,other=2}, case I of 0 -> V = fetch(1); _ -> V = fetch(I) end, "
+        "R := R#r{t <- V}, save(R#r.t)",
         "R = #r{t=I,other=2}, R := R#r{t <- begin fetch(R#r.t) end}, save(R#r.t)",
         "R = #r{t=I,other=2}, R := R#r{t <- same(fetch(R#r.t))}, save(R#r.t)",
     )
@@ -164,6 +176,16 @@ def skipped_steps():
         result.write_text(BASE)
     step("maybe true ?= false, X <- begin fetch(I) end, Y <- other(X), save(Y) end",
          "E_HKT_MISMATCH")
+    step("maybe true ?= false, case I of 0 -> V = fetch(1); _ -> V = other(I) end, "
+         "X <- V, save(X) end", "E_HKT_MISMATCH")
+    step("maybe true ?= false, X <- element(2, {fetch(I),other(I)}), save(X) end",
+         "E_HKT_MISMATCH")
+    # A name missing from one branch and an inner ordinary maybe with a
+    # distinct failure alternative cannot supply a named result type.
+    step("maybe true ?= false, case I of 0 -> V = fetch(I); _ -> I end, X <- V, save(X) end",
+         "E_MONAD_CONTEXT", output="false | result:result(boolean())")
+    step("maybe true ?= false, X ?= maybe true ?= valid(I), fetch(I) end, save(I) end",
+         output="false | result:result(boolean())")
     step("maybe true ?= false, X <- pass(same(other(I))), save(X) end",
          "E_HKT_MISMATCH", extra=PRODUCERS)
     step("maybe true ?= false, X <- from(fun() -> other(I) end), save(X) end",

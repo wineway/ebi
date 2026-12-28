@@ -38,27 +38,63 @@ struct Checker::StepDeclarations {
     Env env;
     std::map<Ty, const Signature*> references;
 
-    void remember(const Node& pattern, const Ty& type, bool shadow = false) {
+    // A nested ordinary maybe can contribute its final result if no
+    // earlier match can instead return a different, complete subject.
+    bool remember(const Node& pattern, const Ty& type, bool shadow = false) {
         if (shadow)
             walk(pattern, [&](const Node& p) {
                 if (p->op == Op::Var)
                     env.bindings.erase(p->text);
             });
-        if (pattern->op == Op::Var && pattern->text != "_" && type)
-            env.bindings.try_emplace(pattern->text, Binding{type, 0});
-        if (pattern->op == Op::Match)
+        if (pattern->op == Op::Var)
+            return pattern->text == "_" ||
+                   env.bindings.try_emplace(pattern->text, Binding{type ? type : ty(K::Any), 0})
+                       .second;
+        bool total = pattern->op == Op::Match;
+        if (total) {
             for (auto& p : pattern->args)
-                remember(p, type);
-        if (type && (pattern->op == Op::Tuple || pattern->op == Op::Cons))
+                total &= remember(p, type);
+        } else if (type && (pattern->op == Op::Tuple || pattern->op == Op::Cons)) {
+            auto shape = base(type);
+            total = shape->kind == (pattern->op == Op::Tuple ? K::Product : K::Cons) &&
+                    shape->args.size() == pattern->args.size();
             for (size_t i = 0; i < pattern->args.size(); ++i)
-                remember(pattern->args[i], patternField(type, i));
+                total &= remember(pattern->args[i], patternField(type, i));
+        }
+        return total;
+    }
+
+    void prefix(const Nodes& body) {
+        for (auto& x : body)
+            if (x != body.back() && (x->op == Op::Match || x->op == Op::Block || x->op == Op::If ||
+                                     (x->op == Op::Case && !scopedMatch(x))))
+                expression(x);
     }
 
     Ty sequence(const Nodes& body, bool producer) {
-        for (auto& x : body)
-            if (x != body.back() && x->op == Op::Match)
-                expression(x);
+        prefix(body);
         return expression(body.back(), producer);
+    }
+
+    // Merge declared types only. Checker::merge also creates real binding
+    // identities and proof facts, neither of which belongs to this pass.
+    void publish(const std::vector<Env>& arms) {
+        if (arms.empty())
+            return;
+        for (auto& [name, _] : arms.front().bindings) {
+            auto prior = env.bindings.find(name);
+            bool changed = prior == env.bindings.end();
+            Types types;
+            for (auto& arm : arms) {
+                auto it = arm.bindings.find(name);
+                if (it == arm.bindings.end())
+                    break;
+                types.push_back(it->second.type);
+                changed = changed || it->second.type != prior->second.type;
+            }
+            if (changed && types.size() == arms.size())
+                env.bindings.insert_or_assign(name, Binding{unionOf(std::move(types)), 0});
+        }
     }
 
     Ty lambda(const Node& x, bool producer = false) {
@@ -124,8 +160,43 @@ struct Checker::StepDeclarations {
         return actual.empty() ? output : substitute(output, actual);
     }
 
+    Ty primitive(const Node& x, bool producer) {
+        auto arity = x->args.size();
+        if ((arity == 1 && (x->text == "error" || x->text == "throw" || x->text == "exit")) ||
+            (arity == 2 && x->text == "error"))
+            return ty(K::Bottom);
+        if (x->text == "element" && arity == 2) {
+            auto i = expression(x->args[0]);
+            if (!i || i->kind != K::Integer || *lower(i) <= 0 || !lower(i)->fits_ulong_p())
+                return {};
+            auto slot = lower(i)->get_ui() - 1;
+            auto& tuple = x->args[1];
+            if (tuple->op == Op::Tuple && !tuple->sourceConstraint && slot < tuple->args.size())
+                return expression(tuple->args[slot], producer);
+            auto t = expression(tuple);
+            return t && (base(t)->kind == K::Product || base(t)->kind == K::Union)
+                       ? patternField(t, slot)
+                       : Ty{};
+        }
+        if ((x->text == "hd" || x->text == "tl") && arity == 1) {
+            auto& subject = x->args.front();
+            auto slot = x->text == "hd" ? 0 : 1;
+            if (subject->op == Op::Cons)
+                return expression(subject->args[slot], producer);
+            auto t = expression(subject);
+            return t && subtype(t, list(ty(K::Any))) ? patternField(t, slot) : Ty{};
+        }
+        return {};
+    }
+
     Ty expression(const Node& x, bool producer = false) {
         switch (x->op) {
+        case Op::Atom:
+            return atom(x->text);
+        case Op::Int:
+            return integer(mpz_class(x->text));
+        case Op::Nil:
+            return ty(K::Nil);
         case Op::Var:
             if (auto it = env.bindings.find(x->text); it != env.bindings.end())
                 return it->second.type;
@@ -137,6 +208,8 @@ struct Checker::StepDeclarations {
                     t = x->args.back()->sourceConstraint;
                 return t ? patternField(t, x->recordField->slot) : Ty{};
             }
+            if (!x->target && !x->abstractCall && (x->module.empty() || x->module == "erlang"))
+                return primitive(x, producer);
             if (x->target && x->target->sig && x->target->sig->output->kind == K::Hkt) {
                 const auto& sig = *x->target->sig;
                 Types arguments(x->args.size());
@@ -179,6 +252,7 @@ struct Checker::StepDeclarations {
                 return base(t)->args.back();
             return {};
         }
+        case Op::Cons:
         case Op::Tuple: {
             if (x->sourceConstraint)
                 return x->sourceConstraint;
@@ -187,7 +261,7 @@ struct Checker::StepDeclarations {
                 auto field = expression(arg);
                 fields.push_back(field ? field : ty(K::Any));
             }
-            return ty(K::Product, {}, std::move(fields));
+            return ty(x->op == Op::Tuple ? K::Product : K::Cons, {}, std::move(fields));
         }
         case Op::Match: {
             auto t = expression(x->args.at(1), producer);
@@ -206,12 +280,17 @@ struct Checker::StepDeclarations {
         case Op::Try:
         case Op::Receive: {
             Types results;
-            auto branches = [&](const Clauses& clauses, const Ty& input = {}) {
+            std::vector<Env> arms;
+            bool exportNames = x->op == Op::Case || x->op == Op::If;
+            auto branches = [&](const StepDeclarations& scope, const Clauses& clauses,
+                                const Ty& input = {}) {
                 for (auto& c : clauses) {
-                    auto arm = *this;
+                    auto arm = scope;
                     if (input && !c.patterns.empty())
                         arm.remember(c.patterns.front(), input);
                     results.push_back(arm.sequence(c.body, producer));
+                    if (exportNames && (!results.back() || results.back()->kind != K::Bottom))
+                        arms.push_back(std::move(arm.env));
                 }
             };
             if (x->op == Op::Try) {
@@ -220,10 +299,11 @@ struct Checker::StepDeclarations {
                 if (x->clauses.empty())
                     results.push_back(result);
                 else
-                    branches(x->clauses, result);
-                branches(x->args.at(1)->clauses);
+                    branches(body, x->clauses, result);
+                branches(*this, x->args.at(1)->clauses);
             } else {
-                branches(x->clauses, x->op == Op::Case ? expression(x->args.front()) : Ty{});
+                branches(*this, x->clauses, x->op == Op::Case ? expression(x->args.front()) : Ty{});
+                publish(arms);
                 if (x->op == Op::Receive && !x->args.empty()) {
                     auto timeout = *this;
                     results.push_back(timeout.expression(x->args.back(), producer));
@@ -242,11 +322,10 @@ struct Checker::StepDeclarations {
     // contribute to the enclosing layer. They receive no hints from it.
     Ty layer(Node edge, MaybeContext* context) {
         Ty nested;
-        bool conditional = false;
+        bool mayMiss = false;
         for (;;) {
             auto step = edge->maybeStep;
             if (step == MaybeStep::Match || step == MaybeStep::Bind || step == MaybeStep::Field) {
-                conditional = true;
                 auto rhs = stepInput(edge);
                 auto t = expression(rhs, context != nullptr);
                 auto app = checker.monadApplication(t, rhs->loc);
@@ -260,14 +339,12 @@ struct Checker::StepDeclarations {
                 } else if (app)
                     nested = app;
                 if (step != MaybeStep::Field)
-                    remember(edge->clauses.front().patterns.front(), app ? app->args.front() : t,
-                             step == MaybeStep::Bind);
+                    mayMiss |= !remember(edge->clauses.front().patterns.front(),
+                                         app ? app->args.front() : t, step == MaybeStep::Bind);
             }
             auto& body = edge->clauses.front().body;
             auto& last = body.back();
-            for (auto& item : body)
-                if (item != last && item->op == Op::Match)
-                    expression(item);
+            prefix(body);
             if (last->op == Op::Case && last->text == "?=") {
                 edge = last;
                 continue;
@@ -276,7 +353,7 @@ struct Checker::StepDeclarations {
                 context->tail = last;
                 return {};
             }
-            if (conditional && !nested)
+            if (mayMiss && !nested)
                 return {};
             auto result = expression(last);
             if (nested && !checker.monadApplication(result, last->loc))
