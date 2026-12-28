@@ -101,6 +101,19 @@ def run(work):
               flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
     result = host.run(work / "probe", *atoms, "nested-alloc")
     check(result == "450 observations\n", result)
+    # A closed selection stores an SSA discriminator and the selected
+    # captures. Only that lambda can run, even through derived ap.
+    main.write_text(source.replace("4 -> bind_option:pure(above(0));",
+                                   "4 -> bind_option:pure(below(0));") + """
+-spec below(i32()) -> fun((i32()) -> boolean()).
+below(T) -> mark(1), fun(V) -> mark(3), V < T end.
+""")
+    build("-O3", "--no-inline")
+    atoms = inspect(out, ("-O3", "--no-inline"))
+    host.link(work / "probe", out / "closures.o", work / "host.o",
+              flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
+    result = host.run(work / "probe", *atoms, "reverse")
+    check(result == "444 observations\n", result)
     main.write_text(source)
     saved = inventory(out)
     # This switch also turns off the private layout for option_input/2.
@@ -118,7 +131,8 @@ def run(work):
         check(source.count(old) == 1, old)
         main.write_text(source.replace(old, new) +
                         "\n-spec below(i32()) -> fun((i32()) -> boolean()).\n"
-                        "below(T) -> fun(V) -> V < T end.\n")
+                        "below(T) -> fun(V) -> {ok,B} = heap:zalloc(1), "
+                        "ebi_mem:free(B), V < T end.\n")
         build("-O3", reject=reason)
         check(inventory(out) == saved, ("lost previous batch", reason))
     print("PASS callback type, storage, target and publication boundaries")

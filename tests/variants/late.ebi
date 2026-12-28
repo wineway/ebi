@@ -1,0 +1,62 @@
+-module(late).
+-export([direct/1, run/1, explicit/1, field/1, ignored/1, twice/1]).
+-record(r, {t :: u32(), other :: u32()}).
+
+-spec build(u32()) -> task:job(u32()).
+build(N) ->
+    maybe
+        X <- task:pure(N),
+        marks:event(3),
+        true ?= X =/= 7,
+        task:pure(X)
+    end.
+
+-spec check(task:job(u32())) -> u32().
+check(Job) ->
+    case Job() of
+        {ok,R} -> R;
+        {error,pattern_mismatch} -> 11;
+        {error,_} -> 12
+    end.
+
+-spec run(u32()) -> u32().
+run(N) ->
+    Job = build(N),
+    marks:event(4),
+    check(Job).
+
+-spec explicit(u32()) -> u32().
+explicit(N) ->
+    Job = task:bind(task:pure(N),fun(X) ->
+        marks:event(3),
+        case X of
+            7 -> task:fail(pattern_mismatch);
+            _ -> task:pure(X)
+        end
+    end),
+    marks:event(4),
+    check(Job).
+
+-spec field(u32()) -> u32().
+field(N) ->
+    R = #r{t=N,other=7},
+    Job = maybe
+        R := R#r{t <- task:pure(R#r.t)},
+        marks:event(3),
+        true ?= R#r.t =/= R#r.other,
+        task:pure(R#r.t)
+    end,
+    marks:event(4),
+    check(Job).
+
+-spec ignored(u32()) -> u32().
+ignored(N) -> _ = build(N), marks:event(4), 42.
+
+-spec twice(u32()) -> u32().
+twice(N) ->
+    Job = build(N),
+    marks:event(4),
+    V = check(Job),
+    marks:event(2),
+    V = check(Job),
+    V.

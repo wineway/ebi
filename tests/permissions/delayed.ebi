@@ -1,0 +1,66 @@
+-module(delayed).
+-export([run/1, ignored/1, read/1, guard/1, record/1, skipped/1]).
+-type cell() :: ebi_heap:cell(u32()).
+
+-spec build(unique(cell())) -> task:job(u32()).
+build(C) ->
+    maybe
+        X <- task:pure(1),
+        V = ebi_heap:take(C),
+        task:pure(V)
+    end.
+
+-spec run(u32()) -> u32().
+run(N) ->
+    {ok,C} = heap:new(N),
+    Job = build(C),
+    {ok,X} = Job(), X.
+
+-spec ignored(u32()) -> u32().
+ignored(N) -> {ok,C} = heap:new(N), _ = build(C), 42.
+
+-spec reader(unique(cell())) -> task:job(u32()).
+reader(C) ->
+    maybe
+        X <- task:pure(1),
+        V = ebi_heap:load(C),
+        task:pure(V)
+    end.
+
+-spec read(u32()) -> u32().
+read(N) ->
+    {ok,C} = heap:new(N),
+    Job = reader(C),
+    {ok,X} = Job(), {ok,X} = Job(), X.
+
+-spec guard(u32()) -> u32().
+guard(N) ->
+    {ok,C} = heap:new(N),
+    Job = build(C),
+    _ = 1 div N,
+    {ok,X} = Job(), X.
+
+-record(r,{t :: cell(), other :: cell()}).
+
+-spec prepare(unique(#r{})) -> task:job(u32()).
+prepare(R) ->
+    maybe
+        R := R#r{t <- task:pure(R#r.t)},
+        #r{t=T,other=Other} = R,
+        X = ebi_heap:take(T),
+        X = ebi_heap:take(Other),
+        task:pure(X)
+    end.
+
+-spec record(u32()) -> u32().
+record(N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(N),
+    Job = prepare(#r{t=C,other=D}),
+    {ok,X} = Job(), X.
+
+-spec skipped(u32()) -> u32().
+skipped(N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(N),
+    _ = prepare(#r{t=C,other=D}), 42.

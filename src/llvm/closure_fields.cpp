@@ -98,4 +98,76 @@ void Emitter::captureFields(LocalClosure& closure) {
     }
 }
 
+// Different local targets can meet without a function-pointer ABI. Keep
+// one column per checked lambda, using inert captures on all other edges.
+// In particular, either arm of a delayed fail/1 can return a different job.
+Value Emitter::joinClosures(const Values& values, const std::vector<Block*>& exits,
+                            const Loc& loc) {
+    std::map<const RuntimeExpr*, unsigned> indices;
+    std::vector<Values> columns;
+    auto* choice = b.CreatePHI(b.getInt32Ty(), values.size(), "closure.target");
+    Ty type;
+    for (size_t i = 0; i < values.size(); ++i) {
+        auto add = [&](const Value& value) {
+            if (!value.closure || value.closure->resources)
+                reject(loc, "cannot merge different local callback targets with resource or ABI "
+                            "obligations");
+            if (!type)
+                type = value.type;
+            auto [it, added] = indices.try_emplace(value.closure->source.get(), columns.size());
+            if (added)
+                columns.emplace_back(values.size(), Value{Value::Callback});
+            columns[it->second][i] = value;
+            return b.getInt32(it->second);
+        };
+        const auto& item = values[i];
+        V* tag = b.getInt32(0);
+        if (item.callbackChoice()) {
+            // Flatten a prior choice while keeping the order in which
+            // its alternatives were discovered on that predecessor.
+            llvm::IRBuilderBase::InsertPointGuard saved(b);
+            b.SetInsertPoint(exits[i]->getTerminator());
+            for (unsigned j = 0; j < item.fields.size(); ++j) {
+                auto* to = add(item.fields[j]);
+                tag = j ? b.CreateSelect(b.CreateICmpEQ(item.data, b.getInt32(j)), to, tag) : to;
+            }
+        } else if (item.callback || item.closure)
+            tag = add(item);
+        choice->addIncoming(tag, exits[i]);
+    }
+    Value result{Value::Callback, choice, false, nullptr, type};
+    for (auto& column : columns)
+        result.fields.push_back(mergeValues(column, exits, type, loc));
+    return result;
+}
+
+Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, const Values& inputs) {
+    auto* join = block("closure.join");
+    auto* first = block("closure.arm");
+    auto* select = b.CreateSwitch(receiver.data, first, receiver.fields.size() - 1);
+    std::vector<Block*> exits;
+    Values results;
+    auto incoming = owners;
+    for (unsigned i = 0; i < receiver.fields.size(); ++i) {
+        auto* arm = i ? block("closure.arm") : first;
+        if (i)
+            select->addCase(b.getInt32(i), arm);
+        b.SetInsertPoint(arm);
+        owners = incoming;
+        auto value = applyClosure(receiver.fields[i], node, inputs, false, false);
+        if (value) {
+            exits.push_back(b.GetInsertBlock());
+            results.push_back(std::move(*value));
+            b.CreateBr(join);
+        }
+    }
+    owners = std::move(incoming);
+    if (results.empty()) {
+        join->eraseFromParent();
+        return {};
+    }
+    b.SetInsertPoint(join);
+    return mergeValues(results, exits, node->type, node->loc, true);
+}
+
 } // namespace ebi::aot

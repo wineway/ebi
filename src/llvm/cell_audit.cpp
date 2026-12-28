@@ -39,13 +39,12 @@ struct Site {
 // captures its lexical environment here. Counting its operations at the
 // definition would miss repeated calls and invent work when it is skipped.
 struct Callable {
-    const RuntimeExpr* body{};
+    std::set<const RuntimeExpr*> bodies;
     std::map<unsigned, Callable> fields;
 
-    bool empty() const { return !body && fields.empty(); }
+    bool empty() const { return bodies.empty() && fields.empty(); }
     void merge(const Callable& other) {
-        if (other.body)
-            body = other.body;
+        bodies.insert(other.bodies.begin(), other.bodies.end());
         for (auto& [i, field] : other.fields)
             fields[i].merge(field);
     }
@@ -109,16 +108,13 @@ struct Trace {
         return result;
     }
 
-    Callable invoke(const RuntimeNode& e, const Callable& receiver, std::vector<Callable> operands,
-                    bool finalizer) {
+    Callable invoke(const RuntimeNode& e, const RuntimeExpr* ref, const Scope& captures,
+                    const std::vector<Callable>& operands, bool finalizer) {
         const RuntimeClauses* clauses{};
         Scope env;
-        auto* ref = e->op == Op::Apply ? receiver.body : e.get();
-        if (!ref)
-            return {};
         if (ref->op == Op::Lambda) {
             clauses = &ref->clauses;
-            env = receiver.fields;
+            env = captures;
         } else if (ref->target && !ref->target->external) {
             auto callee = expanded.find({ref->target->module, ref->target->key});
             if (callee == expanded.end())
@@ -142,7 +138,7 @@ struct Trace {
         if (e->op == Op::Var)
             return env.contains(e->binding) ? env.at(e->binding) : Callable{};
         if (e->op == Op::Ref || e->op == Op::Lambda) {
-            Callable result{e.get()};
+            Callable result{{e.get()}};
             for (auto id : e->captures)
                 if (env.contains(id))
                     result.fields.emplace(id, env.at(id));
@@ -184,11 +180,16 @@ struct Trace {
                 releases.pop_back();
         }
         if (e->op == Op::Call && e->target)
-            return invoke(e, {}, std::move(args), finalizer);
+            return invoke(e, e.get(), {}, args, finalizer);
         if (e->op == Op::Apply) {
             auto receiver = std::move(args.front());
             args.erase(args.begin());
-            return invoke(e, receiver, std::move(args), finalizer);
+            // A local choice has one checked expansion per possible
+            // target. The arguments above are shared by all arms.
+            Callable result;
+            for (auto* ref : receiver.bodies)
+                result.merge(invoke(e, ref, receiver.fields, args, finalizer));
+            return result;
         }
         if (e->op == Op::Tuple) {
             Callable result;

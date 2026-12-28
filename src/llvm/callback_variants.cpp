@@ -38,7 +38,8 @@ bool independentArgument(const Value& value) {
     case Value::Bytes:
         return value.literalBytes;
     case Value::Callback:
-        return value.callback || (value.closure && !value.closure->resources);
+        return value.callback || value.callbackChoice() ||
+               (value.closure && !value.closure->resources);
     case Value::Aggregate:
     case Value::Result:
     case Value::Variant:
@@ -248,18 +249,14 @@ void Emitter::specializeHandoff(const Value& value, const RuntimeNode& site,
     }
 }
 
-Normal Emitter::applyClosure(const Value& receiver, const RuntimeNode& node, Env& env, bool tail,
-                             bool terminal) {
+Normal Emitter::applyClosure(const Value& receiver, const RuntimeNode& node, const Values& inputs,
+                             bool tail, bool terminal) {
     const auto& closure = *receiver.closure;
     const auto& fn = closure.source;
     const auto& loc = node->loc;
     auto type = base(fn->type);
     if (type->args.size() != node->args.size())
         reject(loc, "local callback arity mismatch");
-    auto evaluated = operands(llvm::ArrayRef(node->args).drop_front(), env);
-    if (!evaluated)
-        return {};
-    auto& inputs = *evaluated;
     auto first = acquisitions.size();
     if (closure.consuming)
         specializeHandoff(receiver, node->args.front(), "closure call", 1);
@@ -366,8 +363,14 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         if (!operand)
             return {};
         auto& ref = *operand;
-        if (ref.kind == Value::Callback && ref.closure)
-            return applyClosure(ref, node, env, tailCall, terminal);
+        if (ref.kind == Value::Callback && (ref.closure || ref.callbackChoice())) {
+            // The operand and arguments run once, before dispatch.
+            auto inputs = operands(llvm::ArrayRef(node->args).drop_front(), env);
+            if (!inputs)
+                return {};
+            return ref.callbackChoice() ? applyChoice(ref, node, *inputs)
+                                        : applyClosure(ref, node, *inputs, tailCall, terminal);
+        }
         if (ref.kind != Value::Callback || !ref.callback || ref.callback->external)
             reject(loc, "requires a known, capture-free callback target");
         // This call descriptor is local to emission. The callee expression

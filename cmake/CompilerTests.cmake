@@ -45,6 +45,9 @@ if(EBI_ENABLE_RUNTIME)
     ebi_test(llvm_retry_field llvm_retry_field.py "${CMAKE_CXX_COMPILER}"
         "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${EBI_OBJDUMP}"
         "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_callback_timing llvm_callback_timing.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${EBI_OBJDUMP}"
+        "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(llvm_monad_maybe llvm_monad_maybe.py "${CMAKE_CXX_COMPILER}"
         "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${EBI_OBJDUMP}"
         "${CMAKE_EXE_LINKER_FLAGS}")

@@ -57,6 +57,9 @@ struct Value {
     Ty type;
     std::vector<Value> fields;
     V* offset{};
+    // A finite choice of local targets has an SSA index in data and
+    // static environments in fields. No code pointer is materialized.
+    bool callbackChoice() const { return kind == Callback && data; }
     const TargetFunction* callback{};
     Ty logical;
     // Only an unchanged, unpacked private variant may reuse its original bits.
@@ -429,8 +432,10 @@ class Emitter {
     Normal callback(const RuntimeNode& node, Env& env) { return emitCallback(node, env, false); }
     void closureFields(Value& value);
     void captureFields(LocalClosure& closure);
-    Normal applyClosure(const Value& receiver, const RuntimeNode& node, Env& env, bool tail,
-                        bool terminal);
+    Value joinClosures(const Values& values, const std::vector<Block*>& exits, const Loc& loc);
+    Normal applyChoice(const Value& receiver, const RuntimeNode& node, const Values& inputs);
+    Normal applyClosure(const Value& receiver, const RuntimeNode& node, const Values& inputs,
+                        bool tail, bool terminal);
     void prepareCallback(const Values& inputs, bool tail, const Loc& loc);
     // An empty result means the call has already transferred control.
     std::optional<Value> directCall(const RuntimeNode& node, const Definition& callee, Env& env,

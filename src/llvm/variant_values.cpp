@@ -212,18 +212,22 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         return value;
     };
     if (all(Value::Callback)) {
+        if (values.size() == 1)
+            return first;
         auto target = std::ranges::find_if(values, [](const Value& value) {
-            return value.callback || value.closure;
+            return value.callback || value.closure || value.callbackChoice();
         });
         if (target == values.end())
             return first;
+        if (std::ranges::any_of(values, [&](const Value& item) {
+                return item.callbackChoice() ||
+                       (item.closure &&
+                        (!target->closure || item.closure->source != target->closure->source));
+            }))
+            return joinClosures(values, exits, loc);
         for (const auto& item : values) {
-            if (!item.callback && !item.closure)
+            if (!item.callback)
                 continue;
-            if (target->closure && item.closure && target->closure->source == item.closure->source)
-                continue;
-            if (target->closure || item.closure)
-                reject(loc, "cannot merge different local callback targets");
             if (!target->callback || !item.callback ||
                 target->callback->module != item.callback->module ||
                 target->callback->key != item.callback->key)
@@ -237,6 +241,26 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         auto closure = std::make_shared<LocalClosure>(*target->closure);
         closure->captures.clear();
         for (const auto& [binding, field] : target->closure->captures) {
+            // An immutable argument or constant already dominates every
+            // incoming edge. An inactive target does not need to overwrite
+            // it with zero (which would keep a redundant capture phi).
+            auto* phi = llvm::dyn_cast_or_null<llvm::PHINode>(field.data);
+            bool parameter = field.data && (llvm::isa<llvm::Argument, llvm::Constant>(field.data) ||
+                                            (phi && phi->getParent() == head &&
+                                             head->getParent() == b.GetInsertBlock()->getParent()));
+            if (parameter &&
+                (field.kind == Value::Int || field.kind == Value::Bool ||
+                 field.kind == Value::Float || field.kind == Value::Atom) &&
+                std::ranges::all_of(values, [&](const auto& item) {
+                    if (!item.closure)
+                        return true;
+                    auto& arg = item.closure->captures.at(binding);
+                    return arg.kind == field.kind && arg.data == field.data &&
+                           arg.negative == field.negative;
+                })) {
+                closure->captures.emplace(binding, field);
+                continue;
+            }
             Values column;
             for (const auto& item : values)
                 column.push_back(item.closure ? item.closure->captures.at(binding)
