@@ -233,8 +233,10 @@ def summarize(files, profile, deps):
     require(deps["host"] == ["Linux", "x86_64"] and deps["compiler"]["bytes"] > 0 and
             re.fullmatch(r"[0-9a-f]{64}", deps["compiler"]["sha256"]), "invalid compiler metadata")
     remaining = files.copy()
-    sources = take(remaining, "inputs")
-    require(sources == inputs(profile), "changed source closure")
+    # The build recipe defines the entry module. Directory enumeration can
+    # change after extraction even when all source bytes are identical.
+    sources = inputs(profile)
+    require(take(remaining, "inputs") == sources, "changed source closure")
     if profile != "plain":
         require(remaining.pop("toolchain.lock.json") == (TOOLS / "toolchain.lock.json").read_bytes(),
                 "different tool lock")
@@ -365,7 +367,10 @@ def finish(out, profile, deps, baseline=None):
             continue
         raise AssertionError(f"accepted altered archive ({operation})")
     write_json(out / "report.json", report)
-    validate(read_tree(out))
+    stored = read_tree(out)
+    validate(stored)
+    # A sorted Iris archive lists local_size before the entry plus_auto.
+    validate(dict(sorted(stored.items())))
     count = len(report["archive_rejections"])
     print(f"PASS {profile} publication, recovery and {count} archive rejections")
 
