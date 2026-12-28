@@ -24,7 +24,9 @@ def publish(host, work):
 -spec fail(atom()) -> result(A).
 fail(E) -> {error,E}.
 """
-    for name, text in (("bind_result", capable), ("error_result", error)):
+    raising = capable.replace("bind_result", "abort_result").replace(
+        "fail(E) ->", "fail(pattern_mismatch) -> erlang:error(badarith);\nfail(E) ->")
+    for name, text in (("bind_result", capable), ("error_result", error), ("abort_result", raising)):
         source = work / f"{name}.ebi"
         source.write_text(text)
         host.run(host.ebi, "check", source, "--emit-interface", "-o", package)
@@ -43,6 +45,12 @@ def run():
         path = root / f"{name}.ebi"
         path.write_bytes((CASES / path.name).read_bytes())
         inputs.append(path)
+    # The same mismatch now raises inside the imported fail/1. The
+    # borrowed case cannot reach the caller's subsequent explicit take.
+    panic = root / "panic.ebi"
+    panic.write_text((CASES / "pats.ebi").read_text().replace("-module(pats)", "-module(panic)")
+                     .replace("bind_result", "abort_result"))
+    inputs.append(panic)
     for level, inline in product(range(4), (False, True)):
         out = root / f"O{level}-inline-{int(inline)}"
         switches = [] if inline else ["--no-inline"]
@@ -60,7 +68,7 @@ def run():
                   flags=["-Wl,--wrap=ebi_rt_v1_drop"])
         pats = json.loads((out / "pats.abi.json").read_bytes())
         host.run(root / "run", str(abi["status"]["resource_trap"]),
-                 str(pats["atoms"]["pattern_mismatch"]))
+                 str(pats["atoms"]["pattern_mismatch"]), str(abi["status"]["badarith"]))
         compare(SimpleNamespace(objdump=sys.argv[5]), out, "higher", DIRECT, level, arity=1)
 
 
