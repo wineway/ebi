@@ -1,17 +1,4 @@
-// Allocation sizes distinguish source evaluation, guards, fail, save, and
-// the custom implementation's own effects. An exception ends the trace.
-#include "ebi_runtime.h"
-
-#include <cassert>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <string>
-
-using I = int32_t;
-using Ctx = ebi_rt_context;
-static std::string trace;
-static size_t inject;
+#include "variants/alloc_trace.hpp"
 
 extern "C" {
 I ebi_5_steps_direct_2(I*, Ctx*, I, I);
@@ -26,35 +13,6 @@ I ebi_5_steps_repeated_2(I*, Ctx*, I, I);
 I ebi_5_steps_plain_1(I*, Ctx*, I);
 I ebi_5_steps_nested_1(I*, Ctx*, I);
 I ebi_5_steps_keep_1(I*, Ctx*, I);
-I __real_ebi_rt_v1_alloc(ebi_rt_handle*, Ctx*, uint64_t);
-I __wrap_ebi_rt_v1_alloc(ebi_rt_handle* out, Ctx* ctx, uint64_t bytes) {
-    trace.push_back(static_cast<char>('0' + bytes));
-    return trace.size() == inject ? EBI_RT_TRAP : __real_ebi_rt_v1_alloc(out, ctx, bytes);
-}
-}
-
-template <class Fn, class... Args>
-void run(const std::string& expected, I status, I value, Fn fn, Args... args) {
-    for (inject = 0; inject <= expected.size(); ++inject) {
-        Ctx* ctx{};
-        assert(!ebi_rt_v1_context_create(&ctx, EBI_RT_ABI_V1, 8, 8));
-        trace.clear();
-        I output = -99;
-        I actual = fn(&output, ctx, args...);
-        auto events = expected.substr(0, inject ? inject : expected.size());
-        I code = inject ? 7 : status;
-        if (trace != events || code != actual || output != (code ? -99 : value)) {
-            std::fprintf(stderr, "expected %s status=%d value=%d, got %s %d %d\n", events.c_str(),
-                         code, value, trace.c_str(), actual, output);
-            std::abort();
-        }
-        ebi_rt_stats stats{};
-        assert(!ebi_rt_v1_stats(&stats, ctx));
-        assert(!stats.charged_bytes && !stats.live_handles && !stats.copied_bytes);
-        assert(stats.allocations == events.size() - !!inject &&
-               stats.releases == stats.allocations);
-        ebi_rt_v1_context_destroy(ctx);
-    }
 }
 
 int main(int argc, char** argv) {

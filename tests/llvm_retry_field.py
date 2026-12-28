@@ -8,10 +8,10 @@ from types import SimpleNamespace
 
 from llvm_host import Host, check
 from monad_fixtures import MONAD
-from variant_local import excess, ir_cost, machine_code
+from monad_costs import compare
 
 TESTS = Path(__file__).parent
-FORMS = ("direct", "explicit", "statement", "field", "chain")
+PAIRS = dict.fromkeys(("explicit", "statement", "field", "chain"), "direct")
 WRAP = ("cell_load", "cell_store", "cell_take", "drop")
 
 
@@ -23,30 +23,6 @@ def check_handoffs(abi):
     check([p for call, p in args if call == "retry_field:save/1"] == [".2", ".3"], args)
     check(sum(h["kind"] == "consume" and h["target"] == "ebi_rt_v1_cell_take"
               for h in selected) == 2, selected)
-
-
-def metrics(out, level):
-    opt = json.loads((out / "retry_field.opt.json").read_bytes())
-    machine = machine_code(SimpleNamespace(objdump=sys.argv[5]), out / "retry_field.o")
-    costs = {}
-    for name in FORMS:
-        symbol = f"ebi_11_retry_field_{name}_2"
-        record = machine[symbol]
-        cost = {"machine": record["machine"], "bytes": len(record["code"]) // 2}
-        for stage in ("before", "after"):
-            row, = (item for item in opt[stage] if item["symbol"] == symbol)
-            check(not row["indirect_calls"], row)
-            check(all(call.startswith(("ebi_rt_", "llvm.", "ebi_11_retry_field_attempt_"))
-                      for call in row["direct_calls"]), row)
-            cost[stage] = dict(ir_cost(row), instructions=row["instructions"])
-        costs[name] = cost
-    (out / "costs.json").write_text(json.dumps(costs, indent=2, sort_keys=True) + "\n")
-    check(costs["field"]["before"] == costs["statement"]["before"], costs)
-    if level >= 2:
-        for name in FORMS[1:]:
-            for stage in ("after", "machine"):
-                over = excess(costs[name][stage], costs["direct"][stage])
-                check(not over, (out, name, stage, over, costs))
 
 
 def run():
@@ -72,7 +48,9 @@ def run():
         status = [abi["status"][name] for name in ("resource_trap", "badarith", "match")]
         atoms = [abi["atoms"][name] for name in ("exhausted", "save_failed")]
         host.run(root / "run", *map(str, status + atoms))
-        metrics(out, level)
+        tools = SimpleNamespace(objdump=sys.argv[5])
+        costs = compare(tools, out, "retry_field", PAIRS, level)
+        check(costs["field"]["before"] == costs["statement"]["before"], costs)
 
 
 if __name__ == "__main__":

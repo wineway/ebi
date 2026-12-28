@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from llvm_host import Host, check
 from monad_fixtures import MONAD
-from variant_local import excess, ir_cost, machine_code
+from monad_costs import compare
 
 
 MARKS = """-module(marks).
@@ -124,7 +124,7 @@ keep(I) -> whole(source(I)).
 REST = "case gate(X) of false -> outcome:fail(pattern_mismatch); true -> save(X, D) end"
 
 
-def exercise(host, root, tools, kind, flags):
+def exercise(host, root, tools, kind, level, flags):
     src = root / "steps.ebi"
     direct = OPERATIONS[kind].replace("F(X)", REST)
     src.write_text(PROGRAM.replace("DIRECT", direct).replace("REST", REST))
@@ -134,24 +134,37 @@ def exercise(host, root, tools, kind, flags):
                     "--dump-runtime", "-o", out)
     (out / "checked.txt").write_text(dump)
     abi = json.loads((out / "steps.abi.json").read_text())
-    opt = json.loads((out / "steps.opt.json").read_text())
     tags = [abi["atoms"].get(atom, -1) for atom in ("missing", "pattern_mismatch", "later",
                                                   "translated")]
     host.link(root / "run", root / "host.o", *sorted(out.glob("*.o")),
               flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
     host.run(root / "run", kind, *map(str, tags))
-    symbols = machine_code(tools, out / "steps.o")
-    costs = {}
-    for name in ("direct", "explicit", "statement", "field"):
-        symbol = f"ebi_5_steps_{name}_2"
-        measurement = symbols[symbol]
-        costs[name] = {"machine": measurement["machine"], "bytes": len(measurement["code"]) // 2}
-        for stage in ("before", "after"):
-            row, = (r for r in opt[stage] if r["symbol"] == symbol)
-            check(not row["indirect_calls"], row)
-            costs[name][stage] = ir_cost(row)
-    (out / "costs.json").write_text(json.dumps(costs, indent=2, sort_keys=True) + "\n")
-    return costs
+    pairs = dict.fromkeys(("explicit", "statement", "field"), "direct")
+    compare(tools, out, "steps", pairs, level)
+
+
+def journal(host, root, tools):
+    # No Option/Result shape and no law declarations. The implementation
+    # combines state after the call and has its own observable operations.
+    tests = Path(__file__).parent
+    host.compile(tests / "llvm_journal.cpp", root / "journal.o")
+    for name in ("journal.ebi", "ledger.ebi"):
+        (root / name).write_bytes((tests / "variants" / name).read_bytes())
+    pairs = dict.fromkeys(("explicit", "statement", "field", "chain"), "direct")
+    pairs.update(mapped="direct_map", applied="direct_ap")
+    for level, inline in product(range(4), (False, True)):
+        flags = [f"-O{level}"] + ([] if inline else ["--no-inline"])
+        out = root / "journal" / "-".join(flags)
+        dump = host.run(host.ebi, "build", root / "ledger.ebi", *flags, "--emit-llvm",
+                        "--opt-report", "--allocation-report", "--dump-core", "--dump-runtime",
+                        "-o", out)
+        (out / "checked.txt").write_text(dump)
+        for op in ("map", "ap", "bind", "pure"):
+            check(f"instance journal:{op}/" in dump, op)
+        host.link(root / "run", root / "journal.o", *sorted(out.glob("*.o")),
+                  flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
+        host.run(root / "run")
+        compare(tools, out, "ledger", pairs, level)
 
 
 def run(root):
@@ -162,12 +175,8 @@ def run(root):
     (root / "marks.ebi").write_text(MARKS)
     for kind, level, inline in product(OPERATIONS, range(4), (False, True)):
         flags = [f"-O{level}"] + ([] if inline else ["--no-inline"])
-        costs = exercise(host, root, tools, kind, flags)
-        if level >= 2:
-            for name in ("explicit", "statement", "field"):
-                for stage in ("after", "machine"):
-                    extra = excess(costs[name][stage], costs["direct"][stage])
-                    check(not extra, (kind, flags, name, stage, extra, costs))
+        exercise(host, root, tools, kind, level, flags)
+    journal(host, root, tools)
 
 
 if __name__ == "__main__":

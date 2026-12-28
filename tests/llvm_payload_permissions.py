@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from llvm_host import Host, check
 from monad_fixtures import MONAD
-from variant_local import excess, ir_cost, machine_code
+from monad_costs import compare
 
 TESTS = Path(__file__).parent
 CASES = TESTS / "permissions"
@@ -27,28 +27,6 @@ def publish(host, work):
         source.unlink()
     (work / "monad.ebi").unlink()
     return package
-
-
-def metrics(root, level):
-    opt = json.loads((root / "higher.opt.json").read_bytes())
-    machine = machine_code(SimpleNamespace(objdump=sys.argv[5]), root / "higher.o")
-    costs = {}
-    for name in set(DIRECT) | set(DIRECT.values()):
-        symbol = f"ebi_6_higher_{name}_1"
-        record = machine[symbol]
-        cost = {"machine": record["machine"], "bytes": len(record["code"]) // 2}
-        for stage in ("before", "after"):
-            row, = (item for item in opt[stage] if item["symbol"] == symbol)
-            check(not row["indirect_calls"], row)
-            check(not any("ebi.private" in call for call in row["direct_calls"]), row)
-            cost[stage] = ir_cost(row)
-        costs[name] = cost
-    (root / "costs.json").write_text(json.dumps(costs, indent=2, sort_keys=True) + "\n")
-    if level >= 2:
-        for name, direct in DIRECT.items():
-            for stage in ("after", "machine"):
-                over = excess(costs[name][stage], costs[direct][stage])
-                check(not over, (root, name, direct, stage, over, costs))
 
 
 def run():
@@ -77,7 +55,7 @@ def run():
         host.link(root / "run", root / "test.o", *sorted(out.glob("*.o")),
                   flags=["-Wl,--wrap=ebi_rt_v1_drop"])
         host.run(root / "run", str(abi["status"]["resource_trap"]))
-        metrics(out, level)
+        compare(SimpleNamespace(objdump=sys.argv[5]), out, "higher", DIRECT, level, arity=1)
 
 
 if __name__ == "__main__":
