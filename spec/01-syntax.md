@@ -129,6 +129,21 @@ A compiler may share a decision tree across explicit `case` and conditional matc
 
 The attribute `-lawful(monad, [option/1]).` requests proofs for the specified local unary constructor in a module with a corresponding `-behaviour` declaration. Write one request per constructor. A header cannot request or certify these laws. See [interface laws](09-proof-erasure.md#interface-laws).
 
+## Exception propagation
+
+A `try` expression can supply a value to a binding, an operand, a call argument or another expression. It can also appear as a discarded statement. Only a normal result continues the enclosing computation. An exception skips the remaining operands, the operation itself and all later statements on that path. Preserve effects already performed. Static checks still apply to the whole expression.
+
+```erlang
+-spec increment(i32()) -> integer().
+increment(X) ->
+    Q = try 10 div X catch error:badarith -> 0 end,
+    Q + 1.
+```
+
+Only the protected body is in scope for this `catch`. A normal body value selects the `of` clauses if present. A matching handler supplies a normal result if it succeeds. A failure in `of`, a handler or one of their guards propagates out of this handler. An unmatched exception retains its original reason. Run `after` exactly once on exit, including when the result will be discarded. A normal cleanup discards its own value and resumes the pending outcome. A cleanup exception supersedes it. A suspension resumes the same computation without repeating earlier effects or leaving the protected region prematurely.
+
+For example, `increment(0)` returns `1`. In `10 div (try X catch error:badarith -> 1 end)`, a zero divisor raises outside the inner handler. An ordinary `{error,Reason}` tuple continues as a value. See [effect inference](07-functions-effects.md#inference) and [native exception lowering](11-runtime-interop.md#exception-lowering).
+
 ## Guard evaluation
 
 A pattern mismatch advances to the next clause without evaluating its guards. The [ordered coverage rules](02-types.md#ordered-pattern-coverage) specify the outcome when no clause succeeds. After a match, try guard sequences in source order. Evaluate comma-separated tests from left to right. A `false` result skips the rest of that sequence and tries the next sequence (separated by `;`), or the next clause if none remain. The first sequence whose tests all return `true` selects the body. An unguarded match selects its body immediately.

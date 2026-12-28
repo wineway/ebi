@@ -12,7 +12,7 @@ void Emitter::yield(const RuntimeNode& node, const RuntimeNode& match, const Run
     yields.push_back(saved.report(llvm::json::Object{{"source", node->loc.str()},
                                                      {"value_id", node->valueId},
                                                      {"callback", next->getName().str()},
-                                                     {"after_depth", saved.scopes.size()}}));
+                                                     {"after_depth", saved.afterDepth()}}));
     auto* result = saved.schedule("yield_frame", {runtimeContext}, {next});
     auto* parked = block("yield.waiting");
     auto* failed = block("yield.failed");
@@ -77,7 +77,7 @@ void Emitter::receive(const RuntimeNode& node, const Env& env) {
                            {"patterns", std::move(patterns)},
                            {"timeout_ms", timeout == UINT64_MAX ? llvm::json::Value(nullptr)
                                                                 : llvm::json::Value(timeout)},
-                           {"after_depth", saved.scopes.size()}}));
+                           {"after_depth", saved.afterDepth()}}));
     auto* index = temporary(status);
     auto* result = saved.schedule(
         "receive_frame",

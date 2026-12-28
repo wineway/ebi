@@ -82,7 +82,7 @@ Value Emitter::spawnProcess(const RuntimeNode& node, Env& env) {
         const bool literal = arg->op == Op::Int || arg->op == Op::Float || arg->op == Op::Atom;
         if ((!variable && !literal) || arg->stack || arg->gc || !arg->args.empty())
             reject(arg->loc, "a spawn argument must be captured or literal");
-        auto value = expression(arg, env);
+        auto value = expression(arg, env).value();
         auto* packed = pack(value, domain, arg->loc);
         if (packed->getType() != child.function->getArg(i + 2)->getType() ||
             (!packed->getType()->isIntegerTy() && !packed->getType()->isFloatingPointTy()))

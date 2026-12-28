@@ -40,6 +40,16 @@ ctest --preset clang --output-on-failure -R '^(llvm_tail_calls|llvm_slots|llvm_r
 
 [`llvm_guards`](llvm_guards.py) distinguishes normal false results from exceptions in function clauses, `if`, `case`, `of` and `catch`. It also checks strict and short-circuit operators, nested `after` blocks and unchanged output slots at O0–O3. [Control-flow checks](flow.cpp) follow the corresponding exception edges. [Heap tests](heap_updates/cell_select_native.cpp) count writes and releases on both normal and exceptional exits. [Resumption tests](llvm_catch.py) cover exceptions in guards evaluated after message delivery and a second wait inside the handler.
 
+## Exception propagation
+
+[`llvm_exception_values`](llvm_exception_values.py) runs [non-tail `try` and operand failures](llvm_exceptions/values.ebi) at O0–O3. It checks status codes, untouched result storage, scalar and tuple joins, checked numeric domains, cross-module calls and unhandled errors in pure functions. At O2 and O3 it compares the instruction bytes of two protected divisions with their explicit zero-check equivalents.
+
+[`llvm_exception_waits`](llvm_exception_waits.py) runs [resumable expressions](llvm_exceptions/resume.ebi) in both scheduling modes. The driver records message order, distinct result slots, releases under a one-byte quota, cancellation, and process stack counters. The test checks the LLVM frame stores and reloads, zero copied wait bytes, and one static yield per source step for repeated protected divisions with a wait in the body or cleanup.
+
+```sh
+ctest --preset clang -R '^(llvm_exception_values|llvm_exception_waits|llvm_error_atoms|llvm_after|llvm_catch)$'
+```
+
 ## Standalone execution
 
 [Process groups](process_groups.cpp) and [compiled process programs](llvm_processes.py) exercise cooperative scheduling in independent concurrent groups. The host records the creating worker, one-time claim, published PID and local order for each process. Tests check overlapping lifetimes, parent and child messages, selective receive, repeated yields, a failed child, quota limits, stale PIDs, nested spawns, cancellation, owner-only cleanup and failure before publication. An idle group cannot take work from another. The standalone comparison repeats the source cases across optimization levels and verifies the fixed ownership and work stealing fields of the link report.

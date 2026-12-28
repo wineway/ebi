@@ -22,6 +22,7 @@ bool supportsPendingBuffer(const FunctionContract& contract, bool tagged);
 struct LocalClosure;
 
 struct Value {
+    static constexpr unsigned maxIntegerWidth = 2048;
     enum Kind {
         Int,
         Float,
@@ -80,14 +81,23 @@ struct Value {
     }
     unsigned width() const { return data->getType()->getIntegerBitWidth(); }
 };
+// An absent normal edge means emission already terminated this path.
+// No tag, placeholder payload or closure is produced in the generated code.
+using Normal = std::optional<Value>;
 using Values = std::vector<Value>;
-using Env = std::map<unsigned, Value>;
+struct Env {
+    std::map<unsigned, Value> names;
+    // Earlier strict operands live across a later suspending try. They are
+    // consumed by their original parent, never published as source bindings.
+    std::map<const RuntimeExpr*, Value> evaluated;
+};
+using OnSuccess = llvm::function_ref<void(const Value&, Env&)>;
 
 // A compile-time environment. Each entry already dominates creation of this
 // callback. It has no address in the generated program or public ABI.
 struct LocalClosure {
     RuntimeNode source;
-    Env captures;
+    std::map<unsigned, Value> captures;
 };
 
 struct Definition {
@@ -115,6 +125,14 @@ struct Owner {
     bool operator==(const Owner&) const = default;
 };
 
+// Each native segment has its own SSA predecessors and owner identities.
+struct NormalJoin {
+    Block* block;
+    std::vector<Owner> owners;
+    std::vector<Block*> exits;
+    Values results;
+};
+
 // While the body runs, cleanup and its lexical bindings are active. While
 // cleanup runs, a value or exception is pending instead. Neither state may
 // refer to the native frame of an earlier invocation after a receive.
@@ -128,6 +146,12 @@ struct AfterScope {
     std::map<Status, std::vector<const RuntimeClause*>> handlers;
     size_t protectedDepth{};
     std::map<std::pair<llvm::Function*, Status>, Block*> catchBlocks;
+    // Valid only while lowering this expression. Resumption blocks are
+    // built synchronously, with their own reloaded copies of bindings.
+    OnSuccess next{};
+    RuntimeNode source;
+    bool discarded{};
+    std::optional<NormalJoin> join;
 };
 
 struct Reduction {
@@ -182,6 +206,7 @@ class Emitter {
     Resident* resident{};
     void returnStatus(V* status, llvm::CallInst* transfer = nullptr);
     std::set<KeyedFunction> waiters;
+    std::set<const RuntimeExpr*> resumableTries;
     std::map<std::string, unsigned> atoms;
     std::map<std::string, Status> errorAtoms;
     std::map<const RuntimeExpr*, SequenceChain> sequencePlans;
@@ -242,7 +267,7 @@ class Emitter {
     Value asVariant(const Value& value, const Ty& type, const Loc& loc);
     Value logicalTuple(const Value& value, const Loc& loc);
     Value mergeValues(const Values& values, const std::vector<Block*>& exits, const Ty& type,
-                      const Loc& loc);
+                      const Loc& loc, bool localProduct = false);
     void planCalls();
     struct BindVariant {
         RuntimeNode site;
@@ -270,7 +295,7 @@ class Emitter {
     V* fits(const Value& value, const Ty& type, const Loc& loc);
     V* finite(V* value);
     void validateIndices(const Values& inputs);
-    Value indexedLiteral(const RuntimeNode& node, const Ty& type, Env& env);
+    Normal indexedLiteral(const RuntimeNode& node, const Ty& type, Env& env);
     bool indexedFold(const Values& inputs);
     void validateInputs(const Values& inputs);
     void scan(const Value& input);
@@ -285,11 +310,11 @@ class Emitter {
     V* extend(const Value& value, unsigned width);
     Value arithmetic(const std::string& op, const Value& lhs, const Value& rhs, const Loc& loc);
     V* compare(const std::string& op, const Value& lhs, const Value& rhs, const Loc& loc);
-    Value operation(const RuntimeNode& node, Env& env);
+    Normal operation(const RuntimeNode& node, Env& env);
     Value cast(const RuntimeNode& node, const Value& value);
     Value collection(const RuntimeNode& node, const Values& args);
     Value numericSequence(const RuntimeNode& node, const Values& args);
-    Value sequenceCallback(const RuntimeNode& operation, const Value& fn, Value input);
+    Normal sequenceCallback(const RuntimeNode& operation, const Value& fn, Value input);
     Value bufferSlice(const RuntimeNode& node, const Value& data, V* valid, V* index, V* size,
                       V* storedByte);
 
@@ -299,13 +324,14 @@ class Emitter {
                          Status miss, llvm::function_ref<void(size_t, Env&)> emit);
     void clauses(const RuntimeClauses& clauses, const Values& inputs, const Env& outer,
                  Status miss = FunctionClause);
-    Value selection(const RuntimeNode& node, Env& env);
-    Value selection(const RuntimeFunction& function, const Values& inputs, const Ty& outputType);
+    Normal selection(const RuntimeNode& node, Env& env);
+    Normal selection(const RuntimeFunction& function, const Values& inputs, const Ty& outputType);
     Value tupleArgument(Value value, const Ty& type, const Loc& loc);
-    Value selectClauses(const RuntimeClauses& clauses, const Values& inputs, Env& env,
-                        const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc,
-                        Status miss = FunctionClause);
-    Value blockValue(const RuntimeNodes& body, Env& env);
+    Normal selectClauses(const RuntimeClauses& clauses, const Values& inputs, Env& env,
+                         const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc,
+                         Status miss = FunctionClause);
+    bool emitStatement(const RuntimeNode& node, Env& env);
+    Normal blockValue(const RuntimeNodes& body, Env& env);
     void sequence(const RuntimeNodes& body, Env& env);
     void finalizeTailCalls();
     void findWaiters();
@@ -316,21 +342,30 @@ class Emitter {
     void receive(const RuntimeNode& node, const Env& env);
     void yield(const RuntimeNode& node, const RuntimeNode& match, const RuntimeNodes& rest,
                const Env& env);
+    void bindScope(const RuntimeNode& node, const Env& env, OnSuccess next, bool discarded = false);
+    void finishBinds(size_t depth);
+    void joinNormal(AfterScope& scope, const Value& result);
+    void runAfter(const AfterScope& scope, const Value* result, V* error);
+    void bindExpression(const RuntimeNode& node, Env& env, OnSuccess next, bool discarded = false);
+    void bindBlock(llvm::ArrayRef<RuntimeNode> body, Env& env, OnSuccess next);
+    void bindOperands(llvm::ArrayRef<RuntimeNode> args, Env& env,
+                      llvm::function_ref<void(Env&)> ready);
+    void emitTail(const RuntimeNode& node, Env& env);
+    Normal protectedValue(const RuntimeNode& node, Env& env, bool resultUsed);
     void protectedSequence(const RuntimeNode& node, Env& env);
     void handleError(AfterScope& scope, V* error);
     void completeScope(const Value* result, V* error, const Loc& loc);
-    Value expression(const RuntimeNode& node, Env& env, bool resultUsed = true);
-    Value emitExpression(const RuntimeNode& node, Env& env, bool resultUsed);
-    Value call(const RuntimeNode& node, Env& env);
+    std::optional<Values> operands(llvm::ArrayRef<RuntimeNode> nodes, Env& env);
+    Normal expression(const RuntimeNode& node, Env& env, bool resultUsed = true);
+    Normal emitExpression(const RuntimeNode& node, Env& env, bool resultUsed);
+    Normal call(const RuntimeNode& node, Env& env);
     Value hostCall(const RuntimeNode& node);
     Value processId(const RuntimeNode& node);
     Value spawnProcess(const RuntimeNode& node, Env& env);
-    Value listLookup(const RuntimeNode& node, Env& env);
+    Normal listLookup(const RuntimeNode& node, Env& env);
     std::optional<Value> emitCallback(const RuntimeNode& node, Env& env, bool terminal);
-    Value callback(const RuntimeNode& node, Env& env) {
-        return emitCallback(node, env, false).value();
-    }
-    Value applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env, bool tail);
+    Normal callback(const RuntimeNode& node, Env& env) { return emitCallback(node, env, false); }
+    Normal applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env, bool tail);
     void prepareCallback(const Values& inputs, bool tail, const Loc& loc);
     // An empty result means the call has already transferred control.
     std::optional<Value> directCall(const RuntimeNode& node, const Definition& callee, Env& env,
@@ -339,8 +374,8 @@ class Emitter {
     bool compatibleTail(const Definition& callee) const;
     bool forwardTail(const RuntimeNode& node, const Definition& callee, std::vector<V*>& args,
                      V* dest);
-    std::vector<V*> arguments(const RuntimeNode& node, const Definition& target, Env& env,
-                              V** resultSlot = nullptr);
+    std::optional<std::vector<V*>> arguments(const RuntimeNode& node, const Definition& target,
+                                             Env& env, V** resultSlot = nullptr);
     void reportOperation(const RuntimeNode& node, bool tail);
     const Definition& target(const RuntimeNode& node, bool resumable = false) const;
     void finish(const Value& value, const Loc& loc);

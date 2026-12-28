@@ -59,7 +59,7 @@ Value Emitter::arithmetic(const std::string& op, const Value& lhs, const Value& 
         width = lhs.width() + extra;
         sign = lhs.negative || extra;
     }
-    if (width > 2048)
+    if (width > Value::maxIntegerWidth)
         reject(loc, "arithmetic expression exceeds the prototype's SSA limit");
     // The direct path uses a common widened type. Wide division instead
     // computes magnitudes from the original operands, at their own widths.
@@ -224,7 +224,7 @@ V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, c
     reject(loc, "unsupported comparison " + op);
 }
 
-Value Emitter::operation(const RuntimeNode& node, Env& env) {
+Normal Emitter::operation(const RuntimeNode& node, Env& env) {
     auto& op = node->text;
     auto& loc = node->loc;
     if (node->op == Op::BinaryOp && op == "!") {
@@ -243,9 +243,11 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
             status = runtimeCall("send_atom", {runtimeContext, spelling});
         } else {
             auto pid = expression(destination, env);
-            if (pid.kind != Value::Process)
+            if (!pid)
+                return {};
+            if (pid->kind != Value::Process)
                 reject(destination->loc, "native process send requires a PID");
-            status = runtimeCall("send_pid", {runtimeContext, pid.data, spelling});
+            status = runtimeCall("send_pid", {runtimeContext, pid->data, spelling});
             processCalls.push_back(llvm::json::Object{{"operation", "send"},
                                                        {"source", loc.str()},
                                                        {"value_id", node->valueId},
@@ -255,26 +257,19 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
         return atomValue(message->text);
     }
     const bool shortCircuit = op == "andalso" || op == "orelse";
-    const bool boolean = shortCircuit || op == "not" || op == "and" || op == "or" || op == "xor";
-    auto operand = [&](const RuntimeNode& arg, Env& local) {
-        if (boolean && literalError(arg)) {
-            // The throw has no normal successor. The surrounding boolean
-            // expression needs a typed operand only in this dead block.
-            b.SetInsertPoint(block("unreachable.bool"));
-            return Value{Value::Bool, llvm::PoisonValue::get(b.getInt1Ty())};
-        }
-        return expression(arg, local);
-    };
-    auto lhs = operand(node->args[0], env);
+    auto leftValue = expression(node->args[0], env);
+    if (!leftValue)
+        return {};
+    auto& lhs = *leftValue;
     if (node->op == Op::Unary) {
         if (op == "+")
             return lhs;
         if (op == "not" && lhs.kind == Value::Bool)
-            return {Value::Bool, b.CreateNot(lhs.data)};
+            return Value{Value::Bool, b.CreateNot(lhs.data)};
         if (op == "-" && lhs.kind == Value::Int)
             return arithmetic("-", constant("0", loc), lhs, loc);
         if (op == "-" && lhs.kind == Value::Float)
-            return {Value::Float, b.CreateFNeg(lhs.data)};
+            return Value{Value::Float, b.CreateFNeg(lhs.data)};
         reject(loc, "unsupported unary operator " + op);
     }
     if (shortCircuit) {
@@ -287,28 +282,49 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
         b.CreateCondBr(lhs.data, conjunction ? right : join, conjunction ? join : right);
         b.SetInsertPoint(right);
         auto branchEnv = env;
-        auto rhs = operand(node->args[1], branchEnv);
-        if (rhs.kind != Value::Bool)
+        auto incoming = owners;
+        auto rhs = expression(node->args[1], branchEnv);
+        if (!rhs) {
+            owners = std::move(incoming);
+            b.SetInsertPoint(join);
+            return Value{Value::Bool, b.getInt1(!conjunction)};
+        }
+        if (owners != incoming)
+            reject(loc, "short-circuit paths have different outstanding resource cleanups");
+        if (rhs->kind != Value::Bool)
             reject(loc, "expected a boolean result");
         auto* end = b.GetInsertBlock();
         b.CreateBr(join);
         b.SetInsertPoint(join);
         auto* phi = b.CreatePHI(b.getInt1Ty(), 2);
         phi->addIncoming(b.getInt1(!conjunction), left);
-        phi->addIncoming(rhs.data, end);
-        return {Value::Bool, phi};
+        phi->addIncoming(rhs->data, end);
+        return Value{Value::Bool, phi};
     }
-    auto rhs = operand(node->args[1], env);
+    auto rightValue = expression(node->args[1], env);
+    if (!rightValue)
+        return {};
+    auto& rhs = *rightValue;
+    // Both operands completed. A divisor narrowed to zero has no normal
+    // edge in the checked flow graph, so a continuation may have no
+    // bindings for this arm. Raise before constructing a fictitious join.
+    if ((op == "div" || op == "rem") && rhs.kind == Value::Int) {
+        auto* known = llvm::dyn_cast<llvm::ConstantInt>(rhs.data);
+        if ((known && known->isZero()) || (node->type && node->type->kind == K::Bottom)) {
+            stop(b.getInt32(BadArithmetic));
+            return {};
+        }
+    }
     if (op == "=:=" || op == "==" || op == "=/=" || op == "/=" || op == "<" || op == ">" ||
         op == "=<" || op == ">=")
-        return {Value::Bool, compare(op, lhs, rhs, loc)};
+        return Value{Value::Bool, compare(op, lhs, rhs, loc)};
     if (lhs.kind == Value::Bool && rhs.kind == Value::Bool) {
         if (op == "and")
-            return {Value::Bool, b.CreateAnd(lhs.data, rhs.data)};
+            return Value{Value::Bool, b.CreateAnd(lhs.data, rhs.data)};
         if (op == "or")
-            return {Value::Bool, b.CreateOr(lhs.data, rhs.data)};
+            return Value{Value::Bool, b.CreateOr(lhs.data, rhs.data)};
         if (op == "xor")
-            return {Value::Bool, b.CreateXor(lhs.data, rhs.data)};
+            return Value{Value::Bool, b.CreateXor(lhs.data, rhs.data)};
     }
     return arithmetic(op, lhs, rhs, loc);
 }

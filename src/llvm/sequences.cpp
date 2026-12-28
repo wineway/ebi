@@ -29,7 +29,7 @@ uint64_t capacity(const Ty& length, const std::optional<SequenceBound>& bound, c
 // Share the ordinary Apply path, including capture lookup, failure propagation
 // and call restrictions. The callback expression and the data argument have
 // already been evaluated. These two local bindings never enter the source IR.
-Value Emitter::sequenceCallback(const RuntimeNode& operation, const Value& fn, Value input) {
+Normal Emitter::sequenceCallback(const RuntimeNode& operation, const Value& fn, Value input) {
     const auto& ref = operation->args.front();
     auto signature = base(ref->type);
     if (fn.kind != Value::Callback || signature->kind != K::Fun || signature->args.size() != 2)
@@ -44,12 +44,8 @@ Value Emitter::sequenceCallback(const RuntimeNode& operation, const Value& fn, V
     apply->args = {use(1, ref->type), use(2, signature->args.front())};
     apply->valueId = ref->valueId;
     apply->type = signature->args.back();
-    // A predicate that always raises has no normal result. Its unreachable
-    // continuation uses the same i1 representation as a returning predicate.
-    if (operation->text == "filter" && apply->type->kind == K::Bottom)
-        apply->type = boolean();
     input.logical = signature->args.front();
-    Env bindings{{1, fn}, {2, std::move(input)}};
+    Env bindings{{{1, fn}, {2, std::move(input)}}};
     const auto incoming = owners;
     auto value = callback(apply, bindings);
     if (incoming != owners)
@@ -208,56 +204,70 @@ Value Emitter::numericSequence(const RuntimeNode& node, const Values& args) {
     b.CreateCondBr(b.CreateICmpULT(index, extent), body, exit);
     b.SetInsertPoint(body);
 
-    V* next{};
-    if (fill)
-        store(index, initial);
-    else {
-        const auto& source = input->type->args.back();
-        auto* physical = storage(source, loc);
-        auto* address = b.CreateGEP(physical, input->data, index);
-        auto* scalar = b.CreateAlignedLoad(physical, address, llvm::Align(1));
-        auto value = unpack(source, scalar, nullptr, loc);
-        if (map)
-            store(index, pack(sequenceCallback(node, args[0], value), element, loc));
-        if (chain) {
-            const auto& mapped = chain->map->type->args.back();
-            auto result = sequenceCallback(chain->map, *mapper, value);
-            value = unpack(mapped, pack(result, mapped, loc), nullptr, loc);
-        }
+    // A callback may have no normal exit. In that case the loop still
+    // has an empty-input edge but no backedge or fabricated payload.
+    auto iteration = [&]() {
+        V* next{};
+        if (fill)
+            store(index, initial);
+        else {
+            const auto& source = input->type->args.back();
+            auto* physical = storage(source, loc);
+            auto* address = b.CreateGEP(physical, input->data, index);
+            auto* scalar = b.CreateAlignedLoad(physical, address, llvm::Align(1));
+            auto value = unpack(source, scalar, nullptr, loc);
+            if (map) {
+                auto result = sequenceCallback(node, args[0], value);
+                if (!result)
+                    return;
+                store(index, pack(*result, element, loc));
+            }
+            if (chain) {
+                const auto& mapped = chain->map->type->args.back();
+                auto result = sequenceCallback(chain->map, *mapper, value);
+                if (!result)
+                    return;
+                value = unpack(mapped, pack(*result, mapped, loc), nullptr, loc);
+            }
 
-        // A rejected element never advances the initialized prefix. In a
-        // fused loop, select zero only for the proven integer reduction.
-        if (filter || chain) {
-            auto keep = chain ? sequenceCallback(chain->filter, *predicate, value)
-                              : sequenceCallback(node, args[0], value);
-            if (keep.kind != Value::Bool)
-                reject(loc, "expected a Boolean filter predicate");
-            if (filter) {
-                auto* append = block("sequence.filter.append");
-                auto* advance = block("sequence.filter.next");
-                b.CreateCondBr(keep.data, append, advance);
-                b.SetInsertPoint(append);
-                store(state, scalar);
-                b.CreateBr(advance);
-                b.SetInsertPoint(advance);
-                next = b.CreateAdd(state, b.CreateZExt(keep.data, b.getInt64Ty()));
-            } else {
-                if (value.kind != Value::Int)
-                    reject(loc, "sequence fusion requires an integer reduction");
-                value.data = b.CreateSelect(keep.data, value.data,
-                                            llvm::Constant::getNullValue(value.data->getType()));
+            // A rejected element never advances the initialized prefix. In a
+            // fused loop, select zero only for the proven integer reduction.
+            if (filter || chain) {
+                auto keep = chain ? sequenceCallback(chain->filter, *predicate, value)
+                                  : sequenceCallback(node, args[0], value);
+                if (!keep)
+                    return;
+                if (keep->kind != Value::Bool)
+                    reject(loc, "expected a Boolean filter predicate");
+                if (filter) {
+                    auto* append = block("sequence.filter.append");
+                    auto* advance = block("sequence.filter.next");
+                    b.CreateCondBr(keep->data, append, advance);
+                    b.SetInsertPoint(append);
+                    store(state, scalar);
+                    b.CreateBr(advance);
+                    b.SetInsertPoint(advance);
+                    next = b.CreateAdd(state, b.CreateZExt(keep->data, b.getInt64Ty()));
+                } else {
+                    if (value.kind != Value::Int)
+                        reject(loc, "sequence fusion requires an integer reduction");
+                    value.data =
+                        b.CreateSelect(keep->data, value.data,
+                                       llvm::Constant::getNullValue(value.data->getType()));
+                }
+            }
+            if (sum) {
+                auto accumulator = unpack(node->type, state, nullptr, loc);
+                next = pack(arithmetic("+", accumulator, value, loc), node->type, loc);
             }
         }
-        if (sum) {
-            auto accumulator = unpack(node->type, state, nullptr, loc);
-            next = pack(arithmetic("+", accumulator, value, loc), node->type, loc);
-        }
-    }
-    auto* from = b.GetInsertBlock();
-    index->addIncoming(b.CreateAdd(index, b.getInt64(1)), from);
-    if (state)
-        state->addIncoming(next, from);
-    b.CreateBr(header);
+        auto* from = b.GetInsertBlock();
+        index->addIncoming(b.CreateAdd(index, b.getInt64(1)), from);
+        if (state)
+            state->addIncoming(next, from);
+        b.CreateBr(header);
+    };
+    iteration();
     b.SetInsertPoint(exit);
     if (sum)
         return unpack(node->type, state, nullptr, loc);

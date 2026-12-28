@@ -74,9 +74,24 @@ After both resumptions, the host checks suspension and resumption counts, mailbo
 - [Waits across function calls](../tests/llvm_await/awaiting.ebi) support statically resolvable call chains. A call takes numeric or Boolean arguments and appears as a complete statement or a result binding. On success, it returns a number of up to 16 bytes, returns a Boolean, or writes into a process stack slot reserved by the caller. Compatible tail calls can forward the result destination directly after cleanup. Other calls use the caller's resident frame and run its continuation exactly once after the callee finishes.
 - Self-recursion and mutual recursion can span multiple scheduler turns. The compiler removes calls reachable only after a successful `erlang:yield/0` and resumption in the caller. The remaining call graph must be acyclic. An immediately ready `receive`, a yield on a different branch, or an `after` block reached only when recursion returns cannot guarantee a yield.
 - [Tail transfers](../tests/llvm_reschedule/rounds.ebi) release the outgoing frame. [Non-tail calls](../tests/llvm_recursive_waits/recursive_waits.ebi) keep the caller's frame, destination and cleanup state. The runtime follows the links iteratively when results arrive. Deeper recursion can require more process memory. A failed frame expansion raises `error:system_limit`. Explicit region reservations still use the separate logical stack quota.
-- A terminal [`try/after`](../tests/llvm_after/protected.ebi) preserves the pending value or exception. If cleanup raises an error, that error replaces the previous outcome. [`catch`](../tests/llvm_catch/recovery.ebi) accepts literal `error:Atom` patterns and the [match reasons](../spec/11-runtime-interop.md#native-match-failures) `error:{badmatch,_}`, `error:{case_clause,_}` and `error:{try_clause,_}`, each with optional [guards](../spec/01-syntax.md#guard-evaluation). For the same reason, a false guard tries the next handler in source order. If none succeeds, the original exception propagates. Inner slots are reclaimed before the handler runs. Outer slots remain valid.
-- In a terminal `try … of`, the protected block must produce a value that LLVM can lower directly as an expression. A guard in `of` or `catch` can raise a new exception. The current `after` runs before that exception reaches an outer handler. Restrictions still apply to stack traces, transferring outer resources across the handler boundary, and returning local objects from a handler.
+- A [`try/after`](../tests/llvm_after/protected.ebi) preserves the pending value or exception. If cleanup raises an error, that error replaces the previous outcome. [`catch`](../tests/llvm_catch/recovery.ebi) accepts literal `error:Atom` patterns and the [match reasons](../spec/11-runtime-interop.md#native-match-failures) `error:{badmatch,_}`, `error:{case_clause,_}` and `error:{try_clause,_}`, each with optional [guards](../spec/01-syntax.md#guard-evaluation). For the same reason, a false guard tries the next handler in source order. If none succeeds, the original exception propagates. Inner slots are reclaimed before the handler runs. Outer slots remain valid.
+- In `try … of`, the handler covers only the protected block. A wait inside that block preserves the bindings needed by the selected clause. A guard in `of` or `catch` can raise a new exception. The current `after` runs before that exception reaches an outer handler. Restrictions still apply to stack traces, transferring outer resources across the handler boundary, and returning local objects from a handler.
 - Live addresses borrowed from the host and binary snapshot descriptors cannot be carried directly across a wait. Hosts using the [read-only byte C ABI](../src/runtime/views.md) can save registered roots in the suspended state. Objects may move during a wait. Removing roots and running projection callbacks are prohibited while waiting. Process exit cancels pending resumptions. The host must wait until worker threads stop using the context before destroying it.
+
+## Exceptions in expressions
+
+A [`try` expression](../spec/01-syntax.md#exception-propagation) can supply a value to the next operation. For example, `increment(0)` returns `1` and `increment(2)` returns `6`.
+
+```erlang
+-spec increment(i32()) -> integer().
+increment(X) ->
+    Q = try 10 div X catch error:badarith -> 0 end,
+    Q + 1.
+```
+
+The compiler emits the addition once at the join of the division and handler. An uncaught error skips it. The same rule applies to arguments, tuple fields, comparisons and discarded statements. A literal `erlang:error(Reason)` has no normal result. A returned `{error,Reason}` is an ordinary value. The existing caller-owned output slot and status codes are unchanged.
+
+When a later operand suspends inside `try`, the process data stack retains the earlier operands. On resumption the compiler-generated continuation uses their original values. The [native tests](../tests/llvm_exceptions/resume.ebi) check send order, handler selection, cleanup, cancellation and resource reuse. The restrictions on which calls and values can cross a wait still apply. The [exception lowering rules](../spec/11-runtime-interop.md#exception-lowering) apply independently of the optimization switch for [variant binds](variants.md).
 
 ## Inspecting build artifacts
 

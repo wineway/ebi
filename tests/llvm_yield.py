@@ -52,6 +52,9 @@ def negative(work):
     effect = "E_SUSPEND_EFFECT: erlang:yield/0 requires an effectful body"
     deny("nested", 0, "-spec run() -> boolean().\nrun() -> erlang:yield() =:= true.\n",
          target + "erlang:yield/0 requires a complete statement or a result binding")
+    deny("protected_nested", 0, "-spec run() -> boolean().\n"
+         "run() -> B = try erlang:yield() =:= true after ok end, B.\n",
+         target + "erlang:yield/0 requires a complete statement or a result binding")
     deny("pure", 0, "-check({run/0, [pure]}).\n-spec run() -> ok.\nrun() -> erlang:yield(), ok.\n",
          effect, "E_PURE: effectful or unverified call to erlang:yield")
     deny("guarded", 0, "-spec run() -> ok.\nrun() when erlang:yield() -> ok.\n", effect)

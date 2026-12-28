@@ -41,7 +41,10 @@ bool Emitter::compatibleTail(const Definition& callee) const {
 }
 
 void Emitter::loopBack(const RuntimeNode& tail, Env& env) {
-    auto args = arguments(tail, *current, env);
+    auto prepared = arguments(tail, *current, env);
+    if (!prepared)
+        return;
+    auto& args = *prepared;
     if (args.size() != loopArgs.size())
         reject(tail->loc, "tail-call ABI mismatch");
     for (size_t i = 0; i < args.size(); ++i)

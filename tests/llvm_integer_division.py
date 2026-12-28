@@ -41,7 +41,7 @@ def source():
     return f"""-module(intdiv).
 -export([{','.join(names)}]).
 -export([multiply/2, square/2, distance/2, reduced/2, restore/2, negative/2, scale/1,
-         full_div/2, full_rem/2, small/2, literal_zero/1,
+         full_div/2, full_rem/2, full_after/2, small/2, literal_zero/1,
          shifted/1, mask/1, huge/1, constant/0, checked/2, signed/2, positive/2,
          skip/2, caught/2, cleanup/2, discard/2, zero/1, left_first/2, right_first/2]).
 {chr(10).join(bodies)}
@@ -64,6 +64,10 @@ scale(X) -> (X * {FACTOR}) div {FACTOR}.
 full_div(X,Y) -> (X * {LITERAL} * {HIGH}) div (Y * {LITERAL} * {HIGH - 9}).
 -spec full_rem(u128(), u128()) -> u128().
 full_rem(X,Y) -> (X * {LITERAL} * {HIGH}) rem Y.
+-spec full_after(u128(), byte()) -> integer().
+full_after(X,D) ->
+    try 1 div D of _ -> X * {LITERAL} * {HIGH}
+    catch error:badarith -> -1 after ok end.
 -spec small(u8(), i128()) -> integer().
 small(X,Y) -> X div (Y * {FACTOR}).
 -spec literal_zero(i128()) -> integer().
@@ -183,7 +187,8 @@ class Wide(c.Structure):
 
 
 def exercise(lib, report):
-    status = {**report["status"], **report["atoms"]}
+    # A cleanup may return the ordinary atom ok, distinct from ABI success.
+    status = report["status"] | {"overflow": report["atoms"]["overflow"]}
     entries = {}
     count = 0
     for info in report["entries"]:
@@ -246,6 +251,10 @@ def exercise(lib, report):
             check("skip", (x, y), 1)
             check("caught", (x, y), 42)
 
+    # The full unsigned product and the signed handler need distinct
+    # cleanup paths. A shared signed phi would require 2049 bits.
+    for x, d in product((0, 1, UMAX), (0, 1, 255)):
+        integer("full_after", (x, d), x * LITERAL * HIGH if d else -1)
     for x, y in pairs("u128", "u128"):
         if y:
             check("multiply", (x, y), x)

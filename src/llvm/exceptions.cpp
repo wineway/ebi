@@ -2,6 +2,7 @@
 #include "emitter.hpp"
 #include "runtime_visit.hpp"
 
+#include <algorithm>
 #include <limits>
 
 namespace ebi::aot {
@@ -15,6 +16,39 @@ bool carries(const Value& value, const Owner& held) {
         if (carries(field, held))
             return true;
     return false;
+}
+
+// Sharing cleanup is optional. In particular, joining an unsigned value
+// at the SSA limit with a signed result would need one more bit. Keep
+// separate exits so each result still gets its own checked conversion.
+bool canShareAfter(const AfterScope& scope, const std::vector<Owner>& owners, const Value& value) {
+    if (value.kind != Value::Int && value.kind != Value::Bool && value.kind != Value::Float)
+        return false;
+    if (!scope.join)
+        return true;
+    const auto& first = scope.join->results.front();
+    if (scope.join->owners != owners || first.kind != value.kind)
+        return false;
+    if (value.kind != Value::Int)
+        return first.data->getType() == value.data->getType();
+    return std::ranges::none_of(scope.join->results, [&](const Value& previous) {
+        if (value.negative == previous.negative)
+            return false;
+        const auto& positive = value.negative ? previous : value;
+        return positive.width() == Value::maxIntegerWidth;
+    });
+}
+
+// Follow only constants and complete select trees. In particular, a
+// failed wait registration cannot yield an arithmetic exception. Unknown
+// statuses, including calls to other modules, retain the full dispatch.
+bool possibleReason(V* value, Status code) {
+    if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(value))
+        return known->equalsInt(static_cast<uint32_t>(code));
+    if (auto* choice = llvm::dyn_cast<llvm::SelectInst>(value))
+        return possibleReason(choice->getTrueValue(), code) ||
+               possibleReason(choice->getFalseValue(), code);
+    return true;
 }
 
 std::optional<Status> builtinError(std::string_view reason) {
@@ -128,13 +162,90 @@ bool supportsPendingBuffer(const FunctionContract& contract, bool tagged) {
     return true;
 }
 
+// Bind only normal exits. The enclosing expression is outside the protected
+// region, including its own exceptional exit and any pending finalizers.
+void Emitter::bindScope(const RuntimeNode& node, const Env& env, OnSuccess next, bool discarded) {
+    const auto depth = afterScopes.size();
+    AfterScope scope;
+    scope.next = next;
+    scope.source = node;
+    scope.discarded = discarded;
+    scope.bindings = env;
+    afterScopes.push_back(std::move(scope));
+    Env local{env.names};
+    sequence({node}, local);
+    finishBinds(depth);
+}
+
+void Emitter::joinNormal(AfterScope& scope, const Value& result) {
+    if (scope.discarded)
+        discard(scope.source, result);
+    if (!scope.join)
+        scope.join.emplace(block(scope.cleanup ? "after.join" : "try.join"), owners);
+    auto& join = *scope.join;
+    if (join.owners != owners)
+        reject(scope.source->loc, "try paths have different outstanding resource cleanups");
+    if (!scope.discarded)
+        join.results.push_back(result);
+    join.exits.push_back(b.GetInsertBlock());
+    b.CreateBr(join.block);
+}
+
+// All normal predecessors in this segment are now known. Emit each
+// continuation once, from the innermost binding out. A resumed function
+// finishes its own joins before returning to its caller's emission.
+void Emitter::finishBinds(size_t depth) {
+    while (afterScopes.size() > depth) {
+        auto scope = std::move(afterScopes.back());
+        afterScopes.pop_back();
+        if (!scope.join)
+            continue;
+        auto& join = *scope.join;
+        if (join.exits.size() == 1) {
+            auto* predecessor = join.exits.front();
+            predecessor->getTerminator()->eraseFromParent();
+            b.SetInsertPoint(predecessor);
+            join.block->eraseFromParent();
+        } else
+            b.SetInsertPoint(join.block);
+        owners = std::move(join.owners);
+        Value value{Value::Aggregate}; // Unit for a discarded result.
+        if (!scope.discarded) {
+            value = join.results.size() == 1
+                        ? std::move(join.results.front())
+                        : mergeValues(join.results, join.exits, scope.source->type,
+                                      scope.source->loc, true);
+            if (!value.logical)
+                value.logical = scope.source->type;
+        }
+        if (scope.cleanup)
+            runAfter(scope, &value, nullptr);
+        else
+            scope.next(value, scope.bindings);
+    }
+}
+
+Normal Emitter::protectedValue(const RuntimeNode& node, Env& env, bool resultUsed) {
+    auto* segment = current->function;
+    Normal result;
+    bindScope(
+        node, env,
+        [&](const Value& value, Env&) {
+            if (current->function != segment)
+                reject(node->loc, "a suspended try requires a resumable continuation");
+            result = value;
+        },
+        !resultUsed);
+    return result;
+}
+
 void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
     const auto& parts = node->args;
     const auto& loc = node->loc;
     if (parts.size() < 2 || parts.size() > 3 || parts[0]->op != Op::Block ||
         parts[1]->op != Op::Catch || !parts[1]->args.empty() ||
         (parts.size() == 3 && (parts[2]->op != Op::Block || parts[2]->args.empty())))
-        reject(loc, "expected a terminal try with a protected block");
+        reject(loc, "expected a try with a protected block");
     const auto& handlers = parts[1]->clauses;
     const bool finalizer = parts.size() == 3;
     if (finalizer) {
@@ -144,8 +255,8 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
             if (!handlers.empty() || !node->clauses.empty() || parts[2]->args.size() != 1 ||
                 close->args.size() != 1 || close->args.front()->op != Op::Var || owners.empty())
                 reject(loc, "malformed arena finalizer");
-            auto it = env.find(close->args.front()->binding);
-            if (it == env.end() || it->second.kind != Value::Arena ||
+            auto it = env.names.find(close->args.front()->binding);
+            if (it == env.names.end() || it->second.kind != Value::Arena ||
                 owners.back().identity != it->second.data)
                 reject(loc, "arena owner differs from its finalizer");
             operations.push_back(
@@ -167,6 +278,7 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
                                                 {"operation", "try/after"},
                                                 {"path", "preserve pending result or exception"}});
         afterScopes.push_back({parts[2], env});
+        afterScopes.back().source = node;
     }
     if (!handlers.empty()) {
         AfterScope scope;
@@ -214,13 +326,19 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
     } else {
         // Only the scrutinee is protected. An exception in an of guard
         // or body runs this after and propagates to an outer handler.
-        auto value = blockValue(parts[0]->args, local);
+        bindBlock(parts[0]->args, local, [&](const Value& value, Env& bindings) {
+            if (handlers.empty())
+                return clauses(node->clauses, {value}, bindings, TryClause);
+            auto scope = std::move(afterScopes.back());
+            afterScopes.pop_back();
+            clauses(node->clauses, {value}, bindings, TryClause);
+            afterScopes.push_back(std::move(scope));
+        });
         if (!handlers.empty())
             afterScopes.pop_back();
-        clauses(node->clauses, {value}, local, TryClause);
     }
     if (finalizer)
-        afterScopes.pop_back();
+        finishBinds(afterScopes.size() - 1);
 }
 
 void Emitter::handleError(AfterScope& scope, V* error) {
@@ -265,13 +383,29 @@ void Emitter::handleError(AfterScope& scope, V* error) {
                 return;
             }
     } else {
-        auto* unhandled = block("catch.unhandled");
-        auto* dispatch = b.CreateSwitch(error, unhandled, scope.handlers.size());
-        for (const auto& [code, choices] : scope.handlers)
+        llvm::SwitchInst* dispatch{};
+        for (const auto& [code, choices] : scope.handlers) {
+            if (!possibleReason(error, code))
+                continue;
+            if (!dispatch)
+                dispatch = b.CreateSwitch(error, block("catch.unhandled"), scope.handlers.size());
             dispatch->addCase(b.getInt32(code), handler(code, choices));
-        b.SetInsertPoint(unhandled);
+        }
+        if (dispatch)
+            b.SetInsertPoint(dispatch->getDefaultDest());
     }
     stop(error);
+}
+
+void Emitter::runAfter(const AfterScope& scope, const Value* result, V* error) {
+    AfterScope pending;
+    if (result)
+        pending.result = *result;
+    pending.error = error;
+    afterScopes.push_back(std::move(pending));
+    auto locals = scope.bindings;
+    sequence(scope.cleanup->args, locals);
+    afterScopes.pop_back();
 }
 
 void Emitter::completeScope(const Value* result, V* error, const Loc& loc) {
@@ -284,7 +418,7 @@ void Emitter::completeScope(const Value* result, V* error, const Loc& loc) {
         // delivery if cleanup failed. An outer owner can have moved in the
         // meantime, so the original number of owners is not a boundary.
         const Value* keep = result;
-        if (!scope.cleanup)
+        if (!scope.cleanup && !scope.next)
             keep = !error && scope.result ? &*scope.result : nullptr;
         const auto depth = afterScopes.size();
         bool keepStack = false;
@@ -307,20 +441,24 @@ void Emitter::completeScope(const Value* result, V* error, const Loc& loc) {
             owners.erase(owners.begin() + (i - 1));
         }
     }
-    if (!scope.handlers.empty()) {
+    if (scope.next) {
+        if (error)
+            stop(error);
+        else
+            joinNormal(scope, *result);
+    } else if (!scope.handlers.empty()) {
         if (error)
             handleError(scope, error);
         else
             finish(*result, loc);
     } else if (scope.cleanup) {
-        AfterScope pending;
-        if (result)
-            pending.result = *result;
-        pending.error = error;
-        afterScopes.push_back(std::move(pending));
-        auto locals = scope.bindings;
-        sequence(scope.cleanup->args, locals);
-        afterScopes.pop_back();
+        // Compatible scalar exits can share the same finalizer, including
+        // its suspension site. Distinct owner states and pending errors
+        // keep independent cleanup paths.
+        if (result && canShareAfter(scope, owners, *result))
+            joinNormal(scope, *result);
+        else
+            runAfter(scope, result, error);
     } else if (error || scope.error) {
         // A later exception in an explicit after replaces the saved one.
         stop(error ? error : scope.error);

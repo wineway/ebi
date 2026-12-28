@@ -203,15 +203,16 @@ void Emitter::prepareCallback(const Values& inputs, bool tail, const Loc& loc) {
     owners.clear();
 }
 
-Value Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env,
-                            bool tail) {
+Normal Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env,
+                             bool tail) {
     const auto& fn = closure.source;
     const auto& loc = node->loc;
     if (base(fn->type)->args.size() != node->args.size())
         reject(loc, "local callback arity mismatch");
-    Values inputs;
-    for (size_t i = 1; i < node->args.size(); ++i)
-        inputs.push_back(expression(node->args[i], env));
+    auto evaluated = operands(llvm::ArrayRef(node->args).drop_front(), env);
+    if (!evaluated)
+        return {};
+    auto& inputs = *evaluated;
     prepareCallback(inputs, tail, loc);
     if (!applying.insert(fn.get()).second)
         reject(loc, "recursive local callback requires a callable ABI");
@@ -219,7 +220,7 @@ Value Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& node
     llvm::SaveAndRestore saved(callbackTail, tail);
     llvm::SaveAndRestore site(specializationSite, RuntimeNode{});
     auto incoming = owners;
-    auto local = closure.captures;
+    Env local{closure.captures};
     auto value = selectClauses(fn->clauses, inputs, local, {}, node->type, fn->loc);
     applying.erase(fn.get());
     if (owners != incoming)
@@ -241,8 +242,8 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         auto closure = std::make_shared<LocalClosure>();
         closure->source = node;
         for (auto binding : node->captures) {
-            auto found = env.find(binding);
-            if (found == env.end() || !independentArgument(found->second))
+            auto found = env.names.find(binding);
+            if (found == env.names.end() || !independentArgument(found->second))
                 reject(loc, "local callback requires an independent captured value");
             closure->captures.emplace(binding, found->second);
         }
@@ -272,7 +273,10 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     if (node->op == Op::Apply) {
         if (node->args.empty())
             reject(loc, "missing callback operand");
-        auto ref = expression(node->args.front(), env);
+        auto operand = expression(node->args.front(), env);
+        if (!operand)
+            return {};
+        auto& ref = *operand;
         if (ref.kind == Value::Callback && ref.closure)
             return applyClosure(*ref.closure, node, env, tailCall);
         if (ref.kind != Value::Callback || !ref.callback || ref.callback->external)
@@ -324,9 +328,10 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     llvm::SaveAndRestore tuple(tupleScope, tupleScope || tupleBodies.contains(key));
     // Evaluate every actual before matching even the first clause. This
     // includes an effectful callback producer when the input is a failure.
-    Values inputs;
-    for (const auto& arg : callSite->args)
-        inputs.push_back(expression(arg, env));
+    auto evaluated = operands(callSite->args, env);
+    if (!evaluated)
+        return {};
+    auto& inputs = *evaluated;
     if (tupleScope) {
         if (inputs.size() != fn.inputs.size())
             reject(loc, "inconsistent structural argument count");
@@ -363,18 +368,19 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     // use the same checked clauses, including repeated calls and changed errors.
     auto incoming = owners;
     const auto& outputType = tupleScope && contains(fn.output, K::Var) ? callSite->type : fn.output;
-    auto result = bind ? lowerBind(*bind, inputs, {}, false).value()
-                       : selection(fn, inputs, outputType);
+    auto result = bind ? lowerBind(*bind, inputs, {}, false) : selection(fn, inputs, outputType);
     expanding.erase(key);
     if (owners != incoming)
         reject(loc, "callback specialization changed the caller's cleanup obligations");
     // A callable argument can be substituted at the use site without
     // creating a new Core instance. Carry the checked instantiated result
     // across that boundary instead of a template's free type parameter.
-    if (contains(result.logical, K::Var) && callSite->type && !contains(callSite->type, K::Var))
-        result.logical = callSite->type;
+    if (!result)
+        return {};
+    if (contains(result->logical, K::Var) && callSite->type && !contains(callSite->type, K::Var))
+        result->logical = callSite->type;
     if (tupleScope)
-        return tupleArgument(std::move(result), outputType, loc);
+        return tupleArgument(std::move(*result), outputType, loc);
     return result;
 }
 } // namespace ebi::aot

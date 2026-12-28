@@ -32,7 +32,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
     if (pat->op == Op::Var) {
         if (pat->text == "_")
             return;
-        if (value.kind == Value::Variant && !env.contains(pat->binding)) {
+        if (value.kind == Value::Variant && !env.names.contains(pat->binding)) {
             // A catch-all may have been narrowed to a single failure arm.
             // Carry just that arm across a change of success payload type.
             auto narrowed = variantAlternative(pat->type);
@@ -49,7 +49,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
                     check(b.CreateICmpEQ(value.data, b.getInt32(i)));
                     auto field = value.fields.at(i);
                     field.logical = pat->type;
-                    env.emplace(pat->binding, std::move(field));
+                    env.names.emplace(pat->binding, std::move(field));
                     return;
                 }
             }
@@ -60,7 +60,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
                      pat->type->kind == K::Product && pat->type->args.size() == 2 &&
                      pat->type->args[0]->kind == K::Literal && pat->type->args[0]->name == "error";
         auto [it, fresh] =
-            env.emplace(pat->binding, error ? Value{Value::Result, value.data} : value);
+            env.names.emplace(pat->binding, error ? Value{Value::Result, value.data} : value);
         if (fresh && pat->type && !(specialized() && contains(pat->type, K::Var)))
             it->second.logical = pat->type;
         if (!fresh)
@@ -130,7 +130,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
     }
     if (pat->op == Op::Atom || pat->op == Op::Int || pat->op == Op::Float) {
         auto literal = expression(pat, env);
-        check(compare("=:=", literal, value, pat->loc));
+        check(compare("=:=", literal.value(), value, pat->loc));
         return;
     }
     reject(pat->loc, "unsupported pattern");
@@ -145,11 +145,14 @@ void Emitter::guards(const RuntimeClause& clause, Env& env, Block* failure) {
         auto* next = &conjunction == &clause.guards.back() ? failure : block("guard.next");
         for (const auto& test : conjunction) {
             auto result = expression(test, env);
-            if (result.kind != Value::Bool)
+            if (!result)
+                break;
+            if (result->kind != Value::Bool)
                 reject(test->loc, "expected a boolean guard");
-            branch(result.data, next);
+            branch(result->data, next);
         }
-        b.CreateBr(matched);
+        if (!b.GetInsertBlock()->getTerminator())
+            b.CreateBr(matched);
         if (next != failure)
             b.SetInsertPoint(next);
     }
@@ -276,8 +279,8 @@ const Definition& Emitter::target(const RuntimeNode& node, bool resumable) const
     return it->second;
 }
 
-std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& callee, Env& env,
-                                   V** resultSlot) {
+std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const Definition& callee,
+                                                  Env& env, V** resultSlot) {
     std::vector<V*> values;
     Values consumed;
     std::vector<V*> complete;
@@ -289,8 +292,11 @@ std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& ca
         auto type = scalarDomain(callee.source.inputs.at(i));
         bool list =
             x->op == Op::Cons || x->op == Op::Nil || (x->op == Op::BinaryOp && x->text == "++");
-        auto value =
+        auto operand =
             indexedVector(type) && list ? indexedLiteral(x, type, env) : expression(x, env);
+        if (!operand)
+            return {};
+        auto& value = *operand;
         if (value.data && (value.kind == Value::Aggregate || value.kind == Value::View))
             borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
         if (writableSlice(callee.source.inputs[i])) {
@@ -423,7 +429,10 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
         return {};
     }
     V* dest{};
-    auto args = arguments(node, callee, env, &dest);
+    auto prepared = arguments(node, callee, env, &dest);
+    if (!prepared)
+        return {};
+    auto& args = *prepared;
     if (terminal) {
         if (forwardTail(node, callee, args, dest))
             return {};
@@ -455,7 +464,7 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
     return callee.tagged ? Value::ok(status, result) : result;
 }
 
-Value Emitter::call(const RuntimeNode& node, Env& env) {
+Normal Emitter::call(const RuntimeNode& node, Env& env) {
     auto& name = node->text;
     const auto& loc = node->loc;
     if (node->yields())
@@ -472,7 +481,7 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
         // continuation, even when there are no pending owner cleanups.
         if (node->tail && callbackTail)
             tailEdges[current->function].push_back({callee.function, node->loc});
-        return directCall(node, callee, env).value();
+        return directCall(node, callee, env);
     }
     if (processes && spawnPrimitive(*node))
         return spawnProcess(node, env);
@@ -481,11 +490,14 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
     if (node->module == "ebi_num" && name == "checked") {
         if (node->args.size() != 2 || node->args.front()->op != Op::Atom)
             reject(loc, "requires a literal conversion format");
-        return cast(node, expression(node->args.at(1), env));
+        return expression(node->args.at(1), env).transform([&](const Value& value) {
+            return cast(node, value);
+        });
     }
-    Values args;
-    for (const auto& x : node->args)
-        args.push_back(expression(x, env));
+    auto evaluated = operands(node->args, env);
+    if (!evaluated)
+        return {};
+    auto& args = *evaluated;
     if (node->stack)
         return stackArray(node, args);
     if ((node->module == "ebi_array" && (name == "map" || name == "filter" ||
@@ -500,14 +512,15 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
         return memory(node, args);
     if (node->module.empty() || node->module == "erlang") {
         if (name == "byte_size" && args.size() == 1 && args[0].kind == Value::Bytes)
-            return {Value::Int, args[0].length};
+            return Value{Value::Int, args[0].length};
         if (name == "byte_size" && args.size() == 1 && args[0].kind == Value::ByteRoot)
             return byteRootSize(args[0]);
         if (name == "min" && args.size() == 2 && args[0].kind == Value::Int &&
             args[1].kind == Value::Int && !args[0].negative && !args[1].negative) {
             auto width = std::max(args[0].width(), args[1].width());
-            return {Value::Int, b.CreateSelect(compare("<", args[0], args[1], loc),
-                                               extend(args[0], width), extend(args[1], width))};
+            return Value{Value::Int,
+                         b.CreateSelect(compare("<", args[0], args[1], loc), extend(args[0], width),
+                                        extend(args[1], width))};
         }
         if (name == "element" && node->args.size() == 2 && node->args[0]->op == Op::Int &&
             (args[1].kind == Value::Aggregate ||
@@ -527,18 +540,18 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
                     if (arm == Value::Bool || (name == "is_atom" && arm == Value::Atom))
                         matched = b.CreateOr(matched, b.CreateICmpEQ(args[0].data, b.getInt32(i)));
                 }
-                return {Value::Bool, matched};
+                return Value{Value::Bool, matched};
             }
             if (name == "is_integer")
-                return {Value::Bool, b.getInt1(kind == Value::Int)};
+                return Value{Value::Bool, b.getInt1(kind == Value::Int)};
             if (name == "is_float")
-                return {Value::Bool, b.getInt1(kind == Value::Float)};
+                return Value{Value::Bool, b.getInt1(kind == Value::Float)};
             if (name == "is_boolean")
-                return {Value::Bool, b.getInt1(kind == Value::Bool)};
+                return Value{Value::Bool, b.getInt1(kind == Value::Bool)};
             if (name == "is_atom")
-                return {Value::Bool, b.getInt1(kind == Value::Atom || kind == Value::Bool)};
+                return Value{Value::Bool, b.getInt1(kind == Value::Atom || kind == Value::Bool)};
             if (name == "is_number")
-                return {Value::Bool, b.getInt1(kind == Value::Int || kind == Value::Float)};
+                return Value{Value::Bool, b.getInt1(kind == Value::Int || kind == Value::Float)};
             if (name == "tuple_size" && kind == Value::Aggregate)
                 return constant(std::to_string(args[0].fields.size()), loc);
             if (variantLayouts && name == "tuple_size" && kind == Value::Result)
@@ -552,25 +565,55 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
                                                b.getInt32(arm.fields.size()), arity);
                 }
                 require(b.CreateIsNotNull(arity), BadArgument);
-                return {Value::Int, arity};
+                return Value{Value::Int, arity};
             }
         }
     }
     reject(loc, "cannot lower " + node->module + ":" + name + "/" + std::to_string(args.size()));
 }
 
-Value Emitter::blockValue(const RuntimeNodes& body, Env& env) {
+std::optional<Values> Emitter::operands(llvm::ArrayRef<RuntimeNode> nodes, Env& env) {
+    Values values;
+    values.reserve(nodes.size());
+    for (const auto& node : nodes) {
+        auto value = expression(node, env);
+        if (!value)
+            return {};
+        values.push_back(std::move(*value));
+    }
+    return values;
+}
+
+bool Emitter::emitStatement(const RuntimeNode& node, Env& env) {
+    auto result = expression(node, env, false);
+    if (!result)
+        return false;
+    // A discarded try can have a different result on each normal exit.
+    if (node->op != Op::Try)
+        discard(node, *result);
+    return true;
+}
+
+Normal Emitter::blockValue(const RuntimeNodes& body, Env& env) {
     if (body.empty())
         reject(current->source.loc, "empty expression block");
     for (size_t i = 0; i + 1 < body.size(); ++i)
-        discard(body[i], expression(body[i], env, false));
+        if (!emitStatement(body[i], env))
+            return {};
     return expression(body.back(), env);
 }
 
-Value Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
+Normal Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
+    if (!env.evaluated.empty()) {
+        auto found = env.evaluated.extract(node.get());
+        if (found)
+            return std::move(found.mapped());
+    }
+    if (literalError(node))
+        return {};
     auto value = emitExpression(node, env, resultUsed);
-    if (!value.logical)
-        value.logical = node->type;
+    if (value && !value->logical)
+        value->logical = node->type;
     return value;
 }
 
@@ -589,7 +632,7 @@ void Emitter::reportOperation(const RuntimeNode& node, bool tail) {
     }
 }
 
-Value Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed) {
+Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed) {
     const auto& loc = node->loc;
     auto& args = node->args;
     reportOperation(node, node->tail);
@@ -597,8 +640,8 @@ Value Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed
     case Op::Binary:
         return bytes(node);
     case Op::Var: {
-        auto it = env.find(node->binding);
-        if (it == env.end())
+        auto it = env.names.find(node->binding);
+        if (it == env.names.end())
             reject(loc, "missing runtime binding for " + node->text);
         return it->second;
     }
@@ -606,19 +649,21 @@ Value Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed
         return constant(node->text, loc);
     case Op::Float: {
         auto* type = storage(node->type, loc);
-        return {Value::Float,
-                llvm::ConstantFP::get(type, std::strtod(node->text.c_str(), nullptr))};
+        return Value{Value::Float,
+                     llvm::ConstantFP::get(type, std::strtod(node->text.c_str(), nullptr))};
     }
     case Op::Atom:
         return atomValue(node->text);
     case Op::Match: {
         auto rhs = expression(args[1], env);
-        pattern(args[0], rhs, env, nullptr);
+        if (!rhs)
+            return {};
+        pattern(args[0], *rhs, env, nullptr);
         // The failure path has already exited. The value of "ok = write(...)"
         // is now the atom, including when it feeds a selection or return.
         // A discarded match checks the status without interning an unused
         // atom, which would otherwise renumber later ABI error tags.
-        if (resultUsed && rhs.kind == Value::Command && args[0]->op == Op::Atom &&
+        if (resultUsed && rhs->kind == Value::Command && args[0]->op == Op::Atom &&
             args[0]->text == "ok")
             return atomValue("ok");
         return rhs;
@@ -638,28 +683,36 @@ Value Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed
         bool declaredRecord = node->type && record(node->type);
         if (!node->stack && !declaredRecord && args.size() == 2 && args[0]->op == Op::Atom) {
             if (args[0]->text == "ok")
-                return Value::ok(b.getInt32(Success), expression(args[1], env));
+                return expression(args[1], env).transform([&](Value payload) {
+                    return Value::ok(b.getInt32(Success), std::move(payload));
+                });
             if (args[0]->text == "error") {
                 auto error = expression(args[1], env);
-                if (error.kind == Value::Atom)
-                    return {Value::Result, error.data};
+                if (!error)
+                    return {};
+                if (error->kind == Value::Atom)
+                    return Value{Value::Result, error->data};
                 if (!variantLayouts)
                     reject(loc, "error reasons must be atoms");
-                return {Value::Aggregate, nullptr, false, nullptr, node->type,
-                        {atomValue("error"), std::move(error)}};
+                return Value{Value::Aggregate, nullptr,    false,
+                             nullptr,          node->type, {atomValue("error"), std::move(*error)}};
             }
         }
         Value tuple{Value::Aggregate};
         if (declaredRecord)
             tuple.type = node->type;
-        for (const auto& arg : args)
-            tuple.fields.push_back(expression(arg, env));
+        auto fields = operands(args, env);
+        if (!fields)
+            return {};
+        tuple.fields = std::move(*fields);
         if (node->stack)
             return stackTuple(node, tuple.fields);
         return tuple;
     }
     case Op::Block:
         return blockValue(args, env);
+    case Op::Try:
+        return protectedValue(node, env, resultUsed);
     case Op::Case:
     case Op::If:
         return selection(node, env);
@@ -723,21 +776,37 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
     if (body.empty())
         reject(current->source.loc, "empty body");
     for (size_t i = 0; i < body.size(); ++i) {
-        const auto& statement = body[i];
-        const bool match = statement->op == Op::Match;
-        const auto& call = match ? statement->args.at(1) : statement;
+        const auto& term = body[i];
+        const bool last = i + 1 == body.size();
+        const bool match = term->op == Op::Match;
+        const auto& call = match ? term->args.at(1) : term;
         if (call->yields() || mayWait(call)) {
             RuntimeNodes rest(body.begin() + i + 1, body.end());
+            auto pattern = match ? term->args.at(0) : RuntimeNode{};
             if (call->yields())
-                return yield(call, match ? statement->args.at(0) : RuntimeNode{}, rest, env);
-            return invoke(call, match ? statement->args.at(0) : RuntimeNode{}, rest, env);
+                return yield(call, pattern, rest, env);
+            return bindOperands(call->args, env,
+                                [&](Env& local) { invoke(call, pattern, rest, local); });
         }
-        if (i + 1 < body.size())
-            discard(statement, expression(statement, env, false));
+        if (last)
+            return emitTail(term, env);
+        if (resumableTries.contains(term.get())) {
+            RuntimeNodes rest(body.begin() + i + 1, body.end());
+            return bindExpression(
+                term, env,
+                [&](const Value& value, Env& local) {
+                    if (term->op != Op::Try)
+                        discard(term, value);
+                    sequence(rest, local);
+                },
+                true);
+        }
+        if (!emitStatement(term, env))
+            return;
     }
-    const auto& tail = body.back();
-    if (literalError(tail))
-        return;
+}
+
+void Emitter::emitTail(const RuntimeNode& tail, Env& env) {
     if (tail->op == Op::Block)
         return sequence(tail->args, env);
     if (tail->op == Op::Receive)
@@ -749,29 +818,29 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
         // right side can use the enclosing result and exception paths.
         reportOperation(tail, false);
         const auto& left = tail->args.front();
-        if (literalError(left))
-            return;
-        auto lhs = expression(left, env);
-        if (lhs.kind != Value::Bool)
-            reject(left->loc, "expected a boolean condition");
-        auto* right = block("rhs");
-        auto* skip = block("short.return");
-        bool conjunction = tail->text == "andalso";
-        b.CreateCondBr(lhs.data, conjunction ? right : skip, conjunction ? skip : right);
-        auto incoming = owners;
-        b.SetInsertPoint(skip);
-        finish({Value::Bool, b.getInt1(!conjunction)}, tail->loc);
-        owners = std::move(incoming);
-        b.SetInsertPoint(right);
-        return sequence({tail->args.back()}, env);
+        return bindExpression(left, env, [&](const Value& lhs, Env& local) {
+            if (lhs.kind != Value::Bool)
+                reject(left->loc, "expected a boolean condition");
+            auto* right = block("rhs");
+            auto* skip = block("short.return");
+            bool conjunction = tail->text == "andalso";
+            b.CreateCondBr(lhs.data, conjunction ? right : skip, conjunction ? skip : right);
+            auto incoming = owners;
+            b.SetInsertPoint(skip);
+            finish({Value::Bool, b.getInt1(!conjunction)}, tail->loc);
+            owners = std::move(incoming);
+            b.SetInsertPoint(right);
+            sequence({tail->args.back()}, local);
+        });
     }
     if (tail->op == Op::Case) {
-        auto scrutinee = expression(tail->args.at(0), env);
-        if (auto bind = recognizeBind(tail, env)) {
-            lowerBind(*bind, {scrutinee}, env, true);
-            return;
-        }
-        return clauses(tail->clauses, {scrutinee}, env, CaseClause);
+        return bindExpression(tail->args.at(0), env, [&](const Value& subject, Env& local) {
+            if (auto bind = recognizeBind(tail, local)) {
+                lowerBind(*bind, {subject}, local, true);
+                return;
+            }
+            clauses(tail->clauses, {subject}, local, CaseClause);
+        });
     }
     if (tail->op == Op::If)
         return clauses(tail->clauses, {}, env, IfClause);
@@ -779,15 +848,16 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
                     !listLookups.contains({tail->target->module, tail->target->key}) &&
                     !inlineBodies.contains({tail->target->module, tail->target->key});
     if (tailCall || (tail->op == Op::Apply && tail->tail)) {
-        auto result =
-            tailCall ? directCall(tail, target(tail), env, true) : emitCallback(tail, env, true);
-        if (result) {
-            if (!result->logical)
-                result->logical = tail->type;
-            finish(*result, tail->loc);
-        }
-        return;
+        return bindOperands(tail->args, env, [&](Env& local) {
+            auto result = tailCall ? directCall(tail, target(tail), local, true)
+                                   : emitCallback(tail, local, true);
+            if (result) {
+                if (!result->logical)
+                    result->logical = tail->type;
+                finish(*result, tail->loc);
+            }
+        });
     }
-    finish(expression(tail, env), tail->loc);
+    bindExpression(tail, env, [&](const Value& result, Env&) { finish(result, tail->loc); });
 }
 } // namespace ebi::aot

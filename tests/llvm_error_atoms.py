@@ -80,13 +80,12 @@ def inspect(out, module, level, inline):
 
 
 def reject(host):
-    # These are well-typed source programs outside the literal, terminal subset.
+    # These are well-typed source programs outside the supported literal subset.
     for name, body in {
         "computed": "error(X)",
         "dynamic_atom": "erlang:error(case X of 0 -> foo; _ -> bar end)",
         "aliased": "Atom = map_second, erlang:error(Atom)",
         "structured": "erlang:error({bad,X})",
-        "nonterminal": "error(map_second), X",
         "thrown": "throw(map_second)",
         "exitcall": "exit(map_second)",
         "wildcard": "try X catch error:_ -> 7 end",

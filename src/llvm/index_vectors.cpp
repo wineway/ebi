@@ -32,7 +32,7 @@ std::optional<uint64_t> vectorExtent(const Ty& type, const Loc& loc) {
     return count->get_ui();
 }
 
-Value Emitter::indexedLiteral(const RuntimeNode& node, const Ty& type, Env& env) {
+Normal Emitter::indexedLiteral(const RuntimeNode& node, const Ty& type, Env& env) {
     // Flatten only proper constructors. Keep every head in evaluation order
     // even when a list has multiple explicitly concatenated parts.
     RuntimeNodes items, pending{node};
@@ -57,7 +57,7 @@ Value Emitter::indexedLiteral(const RuntimeNode& node, const Ty& type, Env& env)
         reject(node->loc, "vector literal length differs from the selected instance");
     auto* count = b.getInt64(items.size());
     if (items.empty())
-        return {Value::View, llvm::ConstantPointerNull::get(b.getPtrTy()), false, count, type};
+        return Value{Value::View, llvm::ConstantPointerNull::get(b.getPtrTy()), false, count, type};
 
     const auto& element = type->args.back();
     auto* cell = storage(element, node->loc);
@@ -68,7 +68,10 @@ Value Emitter::indexedLiteral(const RuntimeNode& node, const Ty& type, Env& env)
     used += items.size() * stride;
     auto* data = temporary(llvm::ArrayType::get(cell, items.size()));
     for (size_t i = 0; i < items.size(); ++i) {
-        auto* value = pack(expression(items[i], env), element, items[i]->loc);
+        auto item = expression(items[i], env);
+        if (!item)
+            return {};
+        auto* value = pack(*item, element, items[i]->loc);
         b.CreateStore(value, b.CreateGEP(cell, data, b.getInt64(i)));
     }
     Value view{Value::View, data, false, count, type};
@@ -129,7 +132,7 @@ bool Emitter::indexedFold(const Values& inputs) {
     b.SetInsertPoint(body);
     auto* index = b.CreateSub(remaining, b.getInt64(1));
     auto* cell = initial->getType();
-    Env heads;
+    std::map<unsigned, Value> heads;
     for (unsigned i = 0; i < 2; ++i) {
         auto* address = b.CreateGEP(cell, inputs[i].data, index);
         auto* value = b.CreateAlignedLoad(cell, address, llvm::Align(1));

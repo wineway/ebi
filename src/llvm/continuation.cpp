@@ -3,6 +3,22 @@
 #include <algorithm>
 
 namespace ebi::aot {
+namespace {
+// A named function and a closure over constants have no runtime state
+// to reload. A closure containing SSA values from the old function cannot
+// be used in a new segment without a separate capture layout.
+bool staticValue(const Value& value) {
+    for (auto* part : {value.data, value.length, value.offset, value.physical})
+        if (part && !llvm::isa<llvm::Constant>(part))
+            return false;
+    if (value.closure)
+        for (const auto& [_, capture] : value.closure->captures)
+            if (!staticValue(capture))
+                return false;
+    return std::ranges::all_of(value.fields, staticValue);
+}
+} // namespace
+
 void Emitter::Continuation::add(V* value) {
     if (!value || value == forwarded || llvm::isa<llvm::Constant>(value))
         return;
@@ -10,6 +26,11 @@ void Emitter::Continuation::add(V* value) {
         values.push_back(value);
         emitter.resident->reserve(value);
     }
+}
+
+size_t Emitter::Continuation::afterDepth() const {
+    // Compiler-only binds do not extend the source handler depth.
+    return std::ranges::count_if(scopes, [](const AfterScope& scope) { return !scope.next; });
 }
 
 V* Emitter::Continuation::get(V* value) const {
@@ -47,6 +68,10 @@ Emitter::Continuation::Continuation(Emitter& outer, const RuntimeNode& node, con
                 return owner.kind == Value::ByteRoot && owner.identity == value.data;
             }))
             reject(loc, "missing registration for a live byte heap root");
+        if (value.kind == Value::Callback && !staticValue(value))
+            reject(loc, "cannot preserve a dynamic callback capture across " + boundary);
+        if (value.kind == Value::DeferredSequence)
+            reject(loc, "cannot preserve a deferred sequence across " + boundary);
         if (value.kind == Value::BufferView)
             reject(loc, "cannot retain a buffer-backed slice across " + boundary);
         if (value.data && value.data != forwarded && value.data->getType()->isPointerTy() &&
@@ -64,18 +89,24 @@ Emitter::Continuation::Continuation(Emitter& outer, const RuntimeNode& node, con
             for (const auto& field : value.fields)
                 self(self, field);
     };
-    for (const auto& [id, value] : env) {
+    for (const auto& [id, value] : env.names) {
         if (!live->contains({LogicalRef::Binding, id}))
             continue;
         preserve(preserve, value);
-        bindings.emplace(id, value);
+        bindings.names.emplace(id, value);
         kept.push_back(id);
     }
     for (auto& scope : scopes) {
-        std::erase_if(scope.bindings, [&](const auto& binding) {
+        // Neither the previous segment's blocks nor their incoming values
+        // belong to this callback. Only lexical state survives a wait.
+        scope.join.reset();
+        scope.catchBlocks.clear();
+        std::erase_if(scope.bindings.names, [&](const auto& binding) {
             return !live->contains({LogicalRef::Binding, binding.first});
         });
-        for (const auto& [_, value] : scope.bindings)
+        for (const auto& [_, value] : scope.bindings.names)
+            preserve(preserve, value);
+        for (const auto& [_, value] : scope.bindings.evaluated)
             preserve(preserve, value);
         if (scope.result)
             preserve(preserve, *scope.result);
@@ -189,10 +220,12 @@ void Emitter::Continuation::resume(llvm::Function* fn, const std::function<void(
             for (auto& field : value.fields)
                 self(self, field);
     };
-    for (auto& [_, value] : bindings)
+    for (auto& [_, value] : bindings.names)
         restore(restore, value);
     for (auto& scope : scopes) {
-        for (auto& [_, value] : scope.bindings)
+        for (auto& [_, value] : scope.bindings.names)
+            restore(restore, value);
+        for (auto& [_, value] : scope.bindings.evaluated)
             restore(restore, value);
         if (scope.result)
             restore(restore, *scope.result);
@@ -200,6 +233,7 @@ void Emitter::Continuation::resume(llvm::Function* fn, const std::function<void(
     }
     emitter.afterScopes.swap(scopes);
     emit(bindings);
+    emitter.finishBinds(0);
     emitter.owners = std::move(priorOwners);
     emitter.afterScopes.swap(scopes);
     emitter.current = caller;

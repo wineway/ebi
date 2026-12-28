@@ -47,6 +47,7 @@ struct Emitter::Continuation {
     Continuation(Emitter& outer, const RuntimeNode& node, const Env& env);
     void add(V* value);
     V* get(V* value) const;
+    size_t afterDepth() const;
     V* schedule(llvm::StringRef name, llvm::ArrayRef<V*> inputs, llvm::ArrayRef<V*> callbacks);
     llvm::json::Object report(llvm::json::Object info);
     llvm::Function* callback(const RuntimeNode& node, llvm::StringRef suffix,

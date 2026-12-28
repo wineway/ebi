@@ -51,7 +51,7 @@ bool listLookupBody(const std::string& module, const RuntimeFunction& fn) {
            step(recurse->args[1], arg->binding, "-", "1");
 }
 
-Value Emitter::listLookup(const RuntimeNode& node, Env& env) {
+Normal Emitter::listLookup(const RuntimeNode& node, Env& env) {
     const auto& loc = node->loc;
     if (node->args.size() != 2 || inGuard)
         reject(loc, "invalid list lookup operands");
@@ -62,7 +62,10 @@ Value Emitter::listLookup(const RuntimeNode& node, Env& env) {
     while (cons(tail)) {
         if (tail->gc || tail->stack)
             reject(tail->loc, "list lookup cannot erase a placement requirement");
-        auto value = expression(tail->args[0], env);
+        auto item = expression(tail->args[0], env);
+        if (!item)
+            return {};
+        auto& value = *item;
         if (value.kind != Value::Int && value.kind != Value::Bool && value.kind != Value::Float &&
             value.kind != Value::Atom)
             reject(tail->loc, "list lookup requires scalar elements");
@@ -71,7 +74,10 @@ Value Emitter::listLookup(const RuntimeNode& node, Env& env) {
     }
     if (tail->op != Op::Nil || elements.empty())
         reject(loc, "list lookup requires an explicit nonempty list");
-    auto index = expression(node->args[1], env);
+    auto offset = expression(node->args[1], env);
+    if (!offset)
+        return {};
+    auto& index = *offset;
     if (index.kind != Value::Int)
         reject(loc, "list lookup requires an integer index");
 

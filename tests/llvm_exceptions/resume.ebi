@@ -1,0 +1,176 @@
+-module(resume).
+-export([bound/2, argument/2, operand/2, multiple/2, nested/2, discard/2,
+         chain/2, chosen/2, short/2, decision/2, protected/2, pending/2,
+         receive_value/2, resource/2, fail_first/2, fail_second/2, skip_all/2,
+         joined/2, tuple_value/2, adjacent/2, rethrow/2, recovered/2,
+         reference/2, closed/2, branch/2, alternatives/2]).
+
+-spec mark(byte()) -> byte().
+mark(X) -> self() ! l, X.
+
+-spec pair(byte(), byte()) -> integer().
+pair(X,Y) -> self() ! p, X * 256 + Y.
+
+-spec child(byte(), byte()) -> byte().
+child(X,D) -> self() ! b, erlang:yield(), X div D.
+
+-spec bound(byte(), byte()) -> integer().
+bound(X,D) ->
+    A = try self() ! b, erlang:yield(), X div D
+        catch error:badarith -> self() ! c, erlang:yield(), 99
+        after self() ! a, erlang:yield(), self() ! e end,
+    self() ! n,
+    A + X.
+
+%% Keep the evaluated left operand, including its effects, across the wait.
+-spec argument(byte(), byte()) -> integer().
+argument(X,D) ->
+    pair(mark(X), try erlang:yield(), D after self() ! a end).
+-spec operand(byte(), byte()) -> integer().
+operand(X,D) ->
+    mark(X) * 1000 + (try erlang:yield(), 10 div D catch error:badarith -> 7 end).
+-spec multiple(byte(), byte()) -> integer().
+multiple(X,D) ->
+    (try erlang:yield(), mark(X) after self() ! a end) * 10 +
+    (try erlang:yield(), mark(D) after self() ! e end).
+-spec nested(byte(), byte()) -> integer().
+nested(X,D) ->
+    N = try
+            mark(X) + (try erlang:yield(), 10 div D after self() ! a end)
+        catch error:badarith -> self() ! c, erlang:yield(), 13
+        after self() ! e end,
+    self() ! n, N * 2.
+
+-spec discard(byte(), byte()) -> integer().
+discard(X,D) ->
+    try erlang:yield(), X div D catch error:badarith -> self() ! c after self() ! a end,
+    self() ! n,
+    X + D.
+-spec chain(byte(), byte()) -> integer().
+chain(X,D) ->
+    mark(X) + (try child(X,D) catch error:badarith -> self() ! c, 7 after self() ! a end).
+-spec chosen(byte(), byte()) -> integer().
+chosen(X,D) ->
+    A = case D of
+            0 -> try erlang:yield(), mark(X) after self() ! a end;
+            _ -> X + 3
+        end,
+    self() ! n,
+    A + 1.
+-spec short(byte(), byte()) -> integer().
+short(X,D) ->
+    B = D == 0 orelse (try erlang:yield(), mark(X) > 0 after self() ! a end),
+    case B of true -> 1; false -> 2 end.
+-spec decision(byte(), byte()) -> integer().
+decision(X,D) ->
+    case (try erlang:yield(), X div D catch error:badarith -> 8 end) of
+        8 -> self() ! c, 4;
+        V -> V + 1
+    end.
+
+-spec protected(byte(), byte()) -> integer().
+protected(X,D) ->
+    R = try A = mark(X), erlang:yield(), X div D of
+            V -> self() ! o, A + V
+        catch error:badarith -> self() ! c, 15
+        after self() ! a end,
+    R + D.
+-spec pending(byte(), byte()) -> integer().
+pending(X,D) ->
+    Q = try erlang:yield(), error(badarg)
+        after self() ! a, erlang:yield(), _ = X div D end,
+    self() ! n,
+    X + Q.
+-spec receive_value(byte(), byte()) -> integer().
+receive_value(X,D) ->
+    mark(X) + (try receive go -> X div D end
+               catch error:badarith -> self() ! c, 7
+               after self() ! a end).
+
+%% A single byte of quota suffices only when each local owner is released
+%% before its handler, cleanup and continuation run.
+-spec resource(byte(), byte()) -> integer().
+resource(X,D) ->
+    Q = try {ok,_B} = ebi_mem:alloc(1), self() ! b, erlang:yield(), X div D
+        catch error:badarith -> {ok,_H} = ebi_mem:alloc(1), self() ! c, 19
+        after {ok,T} = ebi_mem:alloc(1), ok = ebi_mem:free(T), self() ! a end,
+    {ok,U} = ebi_mem:alloc(1), ok = ebi_mem:free(U),
+    self() ! n, Q + 1.
+
+-spec fail_first(byte(), byte()) -> integer().
+fail_first(X,D) ->
+    try pair(mark(X) div D, error(badarg))
+    catch error:badarith -> self() ! b, 1; error:badarg -> self() ! c, 2
+    after self() ! a end.
+-spec fail_second(byte(), byte()) -> integer().
+fail_second(X,D) ->
+    Q = try pair(mark(X), (try mark(D) after error(badarg) end))
+        catch error:badarg -> self() ! c, 8 after self() ! a end,
+    self() ! n, Q + 1.
+-spec skip_all(byte(), byte()) -> integer().
+skip_all(X,D) ->
+    N = try pair(error(badarg), mark(X)) catch error:badarg -> self() ! c, 7 end,
+    N + D.
+
+-spec joined(byte(), byte()) -> integer().
+joined(X,D) ->
+    N = case D of
+            0 -> V = (try erlang:yield(), X after self() ! a end), V;
+            _ -> V = 2, V
+        end,
+    N + V.
+-spec tuple_value(byte(), byte()) -> integer().
+tuple_value(X,D) ->
+    {Q,V} = try erlang:yield(), {X div D,X}
+            catch error:badarith -> {10,5} end,
+    Q + V.
+-spec adjacent(byte(), byte()) -> integer().
+adjacent(X,D) ->
+    P = try 10 div D catch error:badarith -> 3 after erlang:yield() end,
+    Q = try 10 div P catch error:badarith -> 3 after erlang:yield() end,
+    X + Q.
+-spec rethrow(byte(), byte()) -> integer().
+rethrow(X,D) ->
+    A = try mark(X) + (try child(X,D) catch error:badarith -> error(badarg)
+                       after self() ! a end)
+        catch error:badarg -> self() ! c, 8 end,
+    self() ! n, A + 1.
+-spec recovered(byte(), byte()) -> integer().
+recovered(X,D) ->
+    A = try child(X,D) of N -> self() ! o, N + 10
+        catch error:badarith -> self() ! c, 4
+        after self() ! a end,
+    A + X.
+
+%% These targets have no runtime capture to preserve.
+-spec reference(byte(), byte()) -> integer().
+reference(X,D) ->
+    F = fun pair/2,
+    F(mark(X), try erlang:yield(), D after self() ! a end).
+-spec closed(byte(), byte()) -> integer().
+closed(X,D) ->
+    N = 5,
+    F = fun(A) -> A + N end,
+    Q = try erlang:yield(), X div D catch error:badarith -> 1 end,
+    F(Q).
+
+%% Preserve the bindings of the selected branch until of has run.
+-spec branch(byte(), byte()) -> integer().
+branch(X,D) ->
+    R = try case D of
+                0 -> A = mark(X), erlang:yield(), X div D;
+                1 -> A = mark(X), child(X,D);
+                _ -> A = mark(X), X
+            end of
+            N -> self() ! o, N + A
+        catch error:badarith -> self() ! c, 7
+        after self() ! a end,
+    self() ! n, R + D.
+-spec alternatives(byte(), byte()) -> integer().
+alternatives(X,D) ->
+    R = try if D == 0 -> receive go -> mark(X) end;
+               true -> begin erlang:yield(), mark(D) end
+            end of
+            V -> self() ! o, V + 1
+        after self() ! a end,
+    R + X.

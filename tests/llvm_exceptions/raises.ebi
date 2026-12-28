@@ -1,0 +1,9 @@
+-module(raises).
+-export([fail/1, pair/2]).
+
+-spec fail(i32()) -> i32().
+fail(0) -> erlang:error(zero);
+fail(X) -> X.
+
+-spec pair(i32(), i32()) -> integer().
+pair(X,Y) -> X * 10 + Y.

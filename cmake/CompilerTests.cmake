@@ -21,6 +21,7 @@ foreach(suite backend drops heap_updates maybe_names update_contracts initializa
         generic_resources tuple_expansion specialize derive)
     ebi_test(${suite} "${suite}.py")
 endforeach()
+ebi_test(llvm_exception_values llvm_exception_values.py "${EBI_OBJDUMP}")
 set(publication_probe)
 if(EBI_ENABLE_RUNTIME)
     set(publication_probe "$<TARGET_FILE:test_llvm_probe>")
@@ -185,7 +186,7 @@ if(EBI_ENABLE_RUNTIME)
     ebi_test(llvm_stack_routes llvm_stack_routes.py "$<TARGET_FILE:ebi_processes>"
         "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}"
         "${PROJECT_BINARY_DIR}/aot-stack-routes" "${CMAKE_EXE_LINKER_FLAGS}")
-    foreach(case stack_arrays views receive self_send await yield cooperate reschedule after catch slots layers)
+    foreach(case stack_arrays views receive self_send await yield cooperate reschedule after catch exception_waits slots layers)
         set(driver ebi)
         if(case STREQUAL "views")
             set(driver test_llvm_probe)

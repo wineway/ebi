@@ -385,9 +385,15 @@ For a [tuple law request](09-proof-erasure.md#tuple-laws), bind the source funct
 
 `slice-put-v1 module:function/5 line:column` selects the `checked_sub_mut` location in the [exclusive slice write contract](09-proof-erasure.md#exclusive-slice-writes). Bind the operation to both source locations and the actual borrowed view. The contract can appear alone or among the selections of a checked interface. A final synchronous call lending a local buffer to the writer retains the owner until the result or exception returns. Its cleanup continuation prevents a tail jump. Reject recursive transfers that would accumulate such continuations. Repeat all checks on import. It carries `runtime=unbound`. Verify the native relative bounds, initialized ranges, fault paths and ownership separately, including extreme machine indices.
 
+### Exception lowering
+
+Represent [exception sequencing](01-syntax.md#exception-propagation) at compile time. Lower a successful bind to the next operation and a raise to the active exceptional exit. Join only normal results and keep their full intermediate representation. A handler or cleanup must finish before delivering a result to its consumer. Preserve ownership and pending values or exceptions across a wait under the existing process stack rules. Only success permits reading a callee result. Leave the caller's output untouched on an unhandled exception.
+
+Use ordinary control flow and SSA values within a synchronous segment. The abstraction itself requires no runtime wrapper, closure, heap allocation or dispatch through a monad interface. Keep the existing status ABI and the costs of the underlying operations, cleanup and suspension. Remove a check only when its outcome is established for that path. Purity alone supplies no such evidence.
+
 ### Literal error reasons
 
-For synchronous code, the LLVM target may raise a literal atom in a terminal `error(Atom)` or `erlang:error(Atom)` call. Match a supported `catch error:Atom` by the actual reason. Preserve protected cleanup and leave the result slot unread on failure. Keep the existing status values for recognized built-in exceptions. Allocate distinct negative signed 32-bit codes for additional error atoms across the complete source batch and publish their mapping in `error_atoms`. The same atom may also occur in a returned `{error,Atom}`. Such a value uses the ordinary positive result tag and must never be caught as an exception.
+The LLVM target supports literal `error(Atom)` and `erlang:error(Atom)` in both tail and value positions, including individual operands. Match a supported `catch error:Atom` by the actual reason. Preserve protected cleanup and leave the result slot unread on failure. Keep the existing status values for recognized built-in exceptions. Allocate distinct negative signed 32-bit codes for additional error atoms across the complete source batch and publish their mapping in `error_atoms`. The same atom may also occur in a returned `{error,Atom}`. Such a value uses the ordinary positive result tag and must never be caught as an exception.
 
 ### Native integer division
 

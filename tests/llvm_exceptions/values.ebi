@@ -1,0 +1,183 @@
+-module(values).
+-export([caught/1, guarded/1, increment/1, manual/1, lhs/1, rhs/1, remainder/1,
+         first/1, middle/1, negated/1, floating/1, compare/1, caught_float/1,
+         skip/2, strict/2, selected/1, no_value/1, both/2, tuple/2, arguments/2,
+         discard/2, outside/1, rethrow/1, fallthrough/1, cleanup/2, overriding/2,
+         pending/2, of_guard/2, of_body/2, of_miss/1, handler/2, handler_guard/2,
+         result/1, unmatched/1, nested/2, wide/2, normal_error/1, callback/1,
+         tagged/1, destructure/1, plain/1, callee/2, abort/1, missed/1]).
+
+%% Equivalent implementations give a machine code reference at O2 and O3.
+-spec caught(i32()) -> i32().
+caught(X) -> try 10 div X catch error:badarith -> 0 end.
+-spec guarded(i32()) -> i32().
+guarded(X) -> if X =:= 0 -> 0; true -> 10 div X end.
+-spec increment(i32()) -> integer().
+increment(X) ->
+    Q = try 10 div X catch error:badarith -> 0 end,
+    Q + 1.
+-spec manual(i32()) -> integer().
+manual(X) ->
+    Q = if X =:= 0 -> 0; true -> 10 div X end,
+    Q + 1.
+
+-spec lhs(i32()) -> integer().
+lhs(X) -> erlang:error(left) div X.
+-spec rhs(i32()) -> integer().
+rhs(X) -> X div erlang:error(right).
+-spec remainder(i32()) -> integer().
+remainder(X) -> X rem error(right).
+-spec first(i32()) -> integer().
+first(X) -> (10 div X) rem erlang:error(right).
+-spec middle(i32()) -> i32().
+middle(X) -> error(middle), X.
+-spec negated(i32()) -> integer().
+negated(_) -> -erlang:error(left).
+-spec floating(f32()) -> f32().
+floating(X) -> X / erlang:error(right).
+-spec compare(i32()) -> boolean().
+compare(X) -> (try raises:fail(X) catch error:zero -> X end) < 7.
+-spec caught_float(f32()) -> f32().
+caught_float(X) -> 1.0 + (try 4.0 / X catch error:badarith -> 0.0 end).
+
+-spec skip(boolean(), i32()) -> boolean().
+skip(B,X) ->
+    A = B andalso (try 10 div X > 0 catch error:badarith -> error(right) end),
+    not A.
+-spec strict(boolean(), i32()) -> boolean().
+strict(B,X) -> not (B and (X div error(right) > 0)).
+-spec selected(i32()) -> integer().
+selected(X) ->
+    N = case X of
+            0 -> 10 + error(left);
+            1 -> try error(right) catch error:right -> 3 end;
+            _ -> 20
+        end,
+    N + 1.
+-spec no_value(i32()) -> i32().
+no_value(X) ->
+    try 1 + (case X of 0 -> error(left); _ -> error(right) end)
+    catch error:left -> 10; error:right -> 20 end.
+
+-spec both(i32(), i32()) -> integer().
+both(X,Y) ->
+    (try 20 div X catch error:badarith -> 99 end) +
+    (try 20 rem Y catch error:badarith -> 8 end).
+-spec tuple(i32(), i32()) -> integer().
+tuple(X,Y) ->
+    {A,B} = {try 20 div X catch error:badarith -> 7 end,
+             try 20 rem Y catch error:badarith -> 8 end},
+    A * 10 + B.
+-spec arguments(i32(),i32()) -> integer().
+arguments(X,Y) ->
+    raises:pair(try raises:fail(X) catch error:zero -> 17 end,
+                try raises:fail(Y) catch error:zero -> 19 end).
+-spec discard(i32(), i32()) -> i32().
+discard(X,Y) ->
+    try 10 div X catch error:badarith -> unused after _ = 10 div Y end,
+    X.
+-spec outside(i32()) -> integer().
+outside(X) -> 10 div (try X catch error:badarith -> 1 end).
+-spec rethrow(i32()) -> i32().
+rethrow(X) ->
+    Q = try raises:fail(X) catch error:zero -> error(second) end,
+    Q.
+-spec fallthrough(i32()) -> i32().
+fallthrough(X) ->
+    Q = try raises:fail(X) catch error:zero when X > 0 -> 1 end,
+    Q.
+
+-spec cleanup(i32(), i32()) -> integer().
+cleanup(X,Y) ->
+    Q = try 10 div X after _ = 20 rem Y end,
+    Q + 1.
+-spec overriding(i32(), i32()) -> i32().
+overriding(X,Y) ->
+    Q = try raises:fail(X)
+        after if Y > 0 -> ok; true -> error(cleanup) end end,
+    Q.
+-spec pending(i32(), i32()) -> i32().
+pending(X,Y) ->
+    Q = try raises:fail(X)
+        catch error:zero -> 123
+        after _ = 10 div Y end,
+    Q.
+
+-spec of_guard(i32(), i32()) -> i32().
+of_guard(X,Y) ->
+    A = try raises:fail(X) of
+            N when 1 div Y > 0 -> N;
+            _ -> 3
+        catch error:badarith -> 4; error:zero -> 5 end,
+    A.
+-spec of_body(i32(),i32()) -> i32().
+of_body(X,Y) ->
+    A = try raises:fail(X) of _ -> raises:fail(Y)
+        catch error:zero -> 77 end,
+    A.
+-spec of_miss(i32()) -> i32().
+of_miss(X) ->
+    A = try X of 0 -> 1 catch error:{try_clause,_} -> 3 end,
+    A.
+-spec handler(i32(), i32()) -> i32().
+handler(X,Y) ->
+    A = try raises:fail(X)
+        catch error:zero -> raises:fail(Y); error:second -> 3 end,
+    A.
+-spec handler_guard(i32(), i32()) -> i32().
+handler_guard(X,Y) ->
+    A = try raises:fail(X)
+        catch error:zero when 10 div Y > 0 -> 3;
+              error:zero -> 4;
+              error:badarith -> 5 end,
+    A.
+
+-spec result(i32()) -> integer().
+result(X) ->
+    Q = try raises:fail(X) catch error:zero -> 10 end,
+    1 + Q.
+-spec unmatched(i32()) -> integer().
+unmatched(X) ->
+    1 + (try raises:fail(X) catch error:other -> 1 end).
+-spec nested(i32(), i32()) -> integer().
+nested(X,Y) ->
+    Q = try
+            (try raises:fail(X) catch error:zero -> error(second)
+             after _ = 10 div Y end) + 1
+        catch error:badarith -> 5; error:second -> 6 end,
+    Q * 2.
+-spec wide(i128(), i128()) -> integer().
+wide(X,Y) ->
+    Q = try X div Y catch error:badarith -> 1 end,
+    Q rem 97.
+-spec normal_error(i32()) -> i32().
+normal_error(X) ->
+    R = try raises:fail(X), {error,zero} catch error:zero -> {error,other} end,
+    case R of {error,zero} -> X; _ -> 6 end.
+-spec callback(i32()) -> i32().
+callback(X) ->
+    F = fun(Y) -> try raises:fail(Y) catch error:zero -> 91 end end,
+    F(X).
+
+-spec tagged(i32()) -> integer().
+tagged(X) ->
+    R = try {ok,10 div X} catch error:badarith -> {error,zero} end,
+    case R of {ok,V} -> V; {error,zero} -> 19 end.
+-spec destructure(i32()) -> integer().
+destructure(X) ->
+    {A,{B,C}} = try {10 div X,{X,2}} catch error:badarith -> {0,{2,3}} end,
+    A + B * C.
+
+-check({plain/1, [pure]}).
+-spec plain(i32()) -> i32().
+plain(X) -> 10 div X.
+-spec callee(i32(), i32()) -> integer().
+callee(X,Y) -> 2 * (try plain(X) catch error:badarith -> Y end).
+-spec abort(i32()) -> integer().
+abort(X) ->
+    Q = try raises:fail(X) after error(cleanup) end,
+    Q + error(other).
+-spec missed(i32()) -> integer().
+missed(X) ->
+    Q = try 1 = X, 10 div X catch error:{badmatch,_} -> 31 end,
+    Q + 1.

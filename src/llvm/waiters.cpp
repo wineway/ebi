@@ -72,6 +72,36 @@ void Emitter::findWaiters() {
             if (waiters.insert(caller).second)
                 queue.push_back(caller);
 
+    // Split a suspending try and its consumers. A block or selection
+    // inside a try can itself suspend before delivering its value and
+    // bindings to an of clause. Child processes and uninvoked closures
+    // have separate control flow.
+    auto mark = [&](auto&& self, const RuntimeNode& node, bool inTry) -> bool {
+        if (node->op == Op::Lambda || spawnPrimitive(*node))
+            return false;
+        inTry |= node->op == Op::Try;
+        bool canWait = node->op == Op::Receive || node->yields() || mayWait(node);
+        bool split = false;
+        auto children = [&](const RuntimeNodes& nodes) {
+            for (const auto& child : nodes) {
+                canWait |= self(self, child, inTry);
+                split |= resumableTries.contains(child.get());
+            }
+        };
+        children(node->args);
+        for (const auto& clause : node->clauses)
+            children(clause.body);
+        const bool region = node->op == Op::Try || node->op == Op::Block || node->op == Op::Case ||
+                            node->op == Op::If;
+        if (split || (inTry && canWait && region))
+            resumableTries.insert(node.get());
+        return canWait;
+    };
+    for (const auto& id : waiters)
+        for (const auto& clause : definitions.at(id).source.clauses)
+            for (const auto& term : clause.body)
+                mark(mark, term, false);
+
     // Removing transfers that must follow a successful yield must leave a
     // DAG. Otherwise some cycle can run forever on one worker's call stack.
     auto postorder = [&](bool sameTurn) {

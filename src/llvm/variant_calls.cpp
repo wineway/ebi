@@ -60,7 +60,7 @@ bool forwards(const RuntimeNode& pattern, const RuntimeNode& body, const Env& en
     if (pattern->op == Op::Atom)
         return body->op == Op::Atom && pattern->text == body->text;
     if (pattern->op == Op::Var)
-        return pattern->binding && !env.contains(pattern->binding) && body->op == Op::Var &&
+        return pattern->binding && !env.names.contains(pattern->binding) && body->op == Op::Var &&
                pattern->binding == body->binding;
     return pairPattern(pattern) && pairPattern(body) && pattern->args[1]->op == Op::Var &&
            pattern->args[0]->text == body->args[0]->text &&
@@ -356,10 +356,10 @@ std::optional<Value> Emitter::lowerBind(const BindVariant& plan, const Values& i
         auto local = outer;
         const auto& fields = status ? logical.fields : logical.fields.at(plan.success).fields;
         const auto& payload = fields.at(status ? 0 : 1);
-        if (!local.emplace(clause.patterns[0]->args[1]->binding, payload).second)
+        if (!local.names.emplace(clause.patterns[0]->args[1]->binding, payload).second)
             reject(loc, "a bind cannot replace a pre-bound payload");
         if (clause.patterns.size() == 2 &&
-            !local.emplace(clause.patterns[1]->binding, inputs.at(1)).second)
+            !local.names.emplace(clause.patterns[1]->binding, inputs.at(1)).second)
             reject(loc, "a bind cannot replace a pre-bound callback");
         if (!tail)
             return blockValue(clause.body, local);
@@ -384,18 +384,18 @@ std::optional<Value> Emitter::lowerBind(const BindVariant& plan, const Values& i
     b.CreateCondBr(matched, ok, forward);
     b.SetInsertPoint(ok);
     auto returned = success();
-    if (!tail && owners != incoming)
+    if (returned && owners != incoming)
         reject(loc, "a bind cannot change the cleanup set on only one edge");
     auto* from = b.GetInsertBlock();
-    auto* join = tail ? nullptr : block("bind.join");
+    auto* join = returned ? block("bind.join") : nullptr;
     if (join)
         b.CreateBr(join);
     owners = incoming;
     b.SetInsertPoint(forward);
     auto forwarded = failure();
     owners = std::move(incoming);
-    if (tail)
-        return {};
+    if (!returned)
+        return forwarded;
     auto* failed = b.GetInsertBlock();
     b.CreateBr(join);
     b.SetInsertPoint(join);

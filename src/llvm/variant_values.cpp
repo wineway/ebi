@@ -165,7 +165,7 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
 }
 
 Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exits,
-                           const Ty& expected, const Loc& loc) {
+                           const Ty& expected, const Loc& loc, bool localProduct) {
     if (values.empty() || values.size() != exits.size())
         reject(loc, "incomplete selection edges");
     const auto& first = values.front();
@@ -258,19 +258,40 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
             return logicalType(item) && equal(logicalType(first), logicalType(item));
         }))
         tuple = logicalType(first);
-    if (tupleScope && all(Value::Aggregate) && tuple && tuple->kind == K::Product &&
-        !tuple->layout && tuple->name.empty()) {
+    // A try can return distinct refinements of the same unboxed tuple.
+    // Use a common column type for each field while keeping the checked
+    // union as the logical type. Tagged alternatives keep their own layout.
+    if (localProduct && all(Value::Aggregate) && tuple && !variantShape(tuple) &&
+        tuple->kind == K::Union && !tuple->args.empty()) {
+        const auto arity = first.fields.size();
+        if (std::ranges::all_of(tuple->args, [&](const Ty& item) {
+                return item->kind == K::Product && !item->layout && item->name.empty() &&
+                       item->args.size() == arity;
+            })) {
+            Types fields;
+            for (size_t index = 0; index < arity; ++index) {
+                Types column;
+                for (const auto& product : tuple->args)
+                    column.push_back(product->args[index]);
+                fields.push_back(unionOf(std::move(column)));
+            }
+            tuple = ty(K::Product, {}, std::move(fields));
+        }
+    }
+    if ((tupleScope || (localProduct && !variantShape(expected))) && all(Value::Aggregate) &&
+        tuple && tuple->kind == K::Product && !tuple->layout && tuple->name.empty()) {
         for (const auto& item : values)
             if (item.data || item.fields.size() != tuple->args.size() ||
                 (item.type && (item.type->layout || record(item.type))))
                 reject(loc, "incompatible local tuple fields");
         Value joined{Value::Aggregate, nullptr, false, nullptr, tuple};
-        joined.logical = tuple;
+        joined.logical = expected ? expected : tuple;
         for (size_t field = 0; field < tuple->args.size(); ++field) {
             Values column;
             for (const auto& item : values)
                 column.push_back(item.fields[field]);
-            joined.fields.push_back(mergeValues(column, exits, tuple->args[field], loc));
+            joined.fields.push_back(
+                mergeValues(column, exits, tuple->args[field], loc, localProduct));
         }
         return joined;
     }
@@ -299,7 +320,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
             unsigned width{};
             for (const auto& value : column)
                 width = std::max(width, value.width() + (sign && !value.negative));
-            if (width > 2048)
+            if (width > Value::maxIntegerWidth)
                 reject(loc, "selection exceeds the prototype's SSA limit");
             format = b.getIntNTy(width);
         }

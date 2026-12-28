@@ -29,7 +29,10 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
     }
 
     V* slot{};
-    auto args = arguments(call, callee, env, &slot);
+    auto prepared = arguments(call, callee, env, &slot);
+    if (!prepared)
+        return;
+    auto& args = *prepared;
     auto* out = current->function->getArg(0);
     bool tail = call->tail && !match && rest.empty() && afterScopes.empty() && !current->tagged &&
                 callee.callerSlot() == current->callerSlot() &&

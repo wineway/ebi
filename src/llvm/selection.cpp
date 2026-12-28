@@ -1,23 +1,23 @@
 #include "emitter.hpp"
-#include "runtime_visit.hpp"
-
-#include <llvm/IR/CFG.h>
 
 #include <algorithm>
 
 namespace ebi::aot {
 
-Value Emitter::selection(const RuntimeNode& node, Env& env) {
+Normal Emitter::selection(const RuntimeNode& node, Env& env) {
     if (inGuard || node->clauses.empty())
         reject(node->loc, "invalid selection in a guard or empty selection");
     auto outer = env;
     Values inputs;
     std::optional<BindVariant> bind;
     if (node->op == Op::Case) {
-        inputs.push_back(expression(node->args.at(0), outer));
+        auto subject = expression(node->args.at(0), outer);
+        if (!subject)
+            return {};
+        inputs.push_back(std::move(*subject));
         bind = recognizeBind(node, outer);
     }
-    auto result = bind ? lowerBind(*bind, inputs, outer, false).value()
+    auto result = bind ? lowerBind(*bind, inputs, outer, false)
                        : selectClauses(node->clauses, inputs, outer, node->merges, node->type,
                                        node->loc, node->op == Op::If ? IfClause : CaseClause);
     if (node->text != "maybe")
@@ -25,16 +25,16 @@ Value Emitter::selection(const RuntimeNode& node, Env& env) {
     return result;
 }
 
-Value Emitter::selection(const RuntimeFunction& fn, const Values& inputs, const Ty& outputType) {
+Normal Emitter::selection(const RuntimeFunction& fn, const Values& inputs, const Ty& outputType) {
     Env fresh;
     return selectClauses(fn.clauses, inputs, fresh, {}, outputType, fn.loc);
 }
 
 // The scrutinee and all arguments have already been evaluated. Ordinary
 // case, conditional match and specialized callbacks share this continuation.
-Value Emitter::selectClauses(const RuntimeClauses& choices, const Values& inputs, Env& env,
-                             const std::vector<BindingMerge>& merges, const Ty& type,
-                             const Loc& loc, Status miss) {
+Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& inputs, Env& env,
+                              const std::vector<BindingMerge>& merges, const Ty& type,
+                              const Loc& loc, Status miss) {
     if (choices.empty())
         reject(loc, "empty function selection");
     std::vector<Block*> exits;
@@ -45,15 +45,9 @@ Value Emitter::selectClauses(const RuntimeClauses& choices, const Values& inputs
     std::vector<Owner> outgoing;
     dispatchClauses(choices, inputs, env, miss, [&](size_t arm, Env& local) {
         const auto& clause = choices[arm];
-        // A terminal exception runs the arm's preceding effects but does
-        // not contribute a payload or a binding to the normal join.
-        if (!clause.body.empty() && isLiteralError(clause.body.back())) {
-            for (size_t i = 0; i + 1 < clause.body.size(); ++i)
-                discard(clause.body[i], expression(clause.body[i], local, false));
-            literalError(clause.body.back());
-            return;
-        }
         auto result = blockValue(clause.body, local);
+        if (!result)
+            return;
 
         // Owner identities and conditional acquisition flags must dominate
         // the join. All normal arms may consume the same incoming owners.
@@ -65,33 +59,32 @@ Value Emitter::selectClauses(const RuntimeClauses& choices, const Values& inputs
         } else if (outgoing != owners)
             reject(clause.loc, "selection has different outstanding resource cleanups");
         exits.push_back(b.GetInsertBlock());
-        results.push_back(std::move(result));
+        results.push_back(std::move(*result));
         bindings.emplace_back(arm, std::move(local));
         b.CreateBr(join);
     });
-    b.SetInsertPoint(join);
-    // A filter predicate may raise in every clause. Its continuation has
-    // no predecessors, but the enclosing loop still needs a typed SSA
-    // operand. No result or ownership change can leave a raising arm.
-    if (results.empty() && merges.empty() && llvm::pred_empty(join) && type && booleanType(type)) {
+    if (results.empty()) {
+        join->eraseFromParent();
         owners = std::move(incoming);
-        return {Value::Bool, llvm::PoisonValue::get(b.getInt1Ty())};
+        return {};
     }
+    b.SetInsertPoint(join);
     owners = std::move(outgoing);
 
     if (results.size() == 1)
-        env.insert(bindings.front().second.begin(), bindings.front().second.end());
+        env.names.insert(bindings.front().second.names.begin(),
+                         bindings.front().second.names.end());
     for (const auto& joined : merges) {
         Values column;
         for (const auto& [arm, local] : bindings) {
             auto input = joined.inputs.find(arm);
             auto id = input == joined.inputs.end() ? joined.binding : input->second;
-            auto found = local.find(id);
-            if (found == local.end())
+            auto found = local.names.find(id);
+            if (found == local.names.end())
                 reject(loc, "missing binding on a selection path");
             column.push_back(found->second);
         }
-        env.insert_or_assign(joined.binding, mergeValues(column, exits, {}, loc));
+        env.names.insert_or_assign(joined.binding, mergeValues(column, exits, {}, loc));
     }
     return mergeValues(results, exits, type, loc);
 }
