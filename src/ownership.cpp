@@ -1,13 +1,15 @@
-#include "ebi/contracts.hpp"
-#include "ebi/heap.hpp"
 #include "ebi/arrays.hpp"
+#include "ebi/callbacks.hpp"
+#include "ebi/contracts.hpp"
 #include "ebi/generic_resources.hpp"
+#include "ebi/heap.hpp"
 #include "ebi/records.hpp"
 #include "guard_effects.hpp"
 #include "owner_origins.hpp"
 
 #include <algorithm>
 #include <ranges>
+#include <span>
 
 namespace ebi {
 namespace {
@@ -37,6 +39,11 @@ struct Resource {
     // A local result narrows permission without creating an independent
     // resource. Follow this link to the exact holder valid at the call.
     Id borrowedFrom{};
+    // For a closure field, permission describes the stored value and
+    // invocation describes the access needed on each call.
+    Permission invocation{};
+    Path sourcePath;
+    size_t parameter{};
 };
 struct State {
     std::map<std::string, Value> vars;
@@ -98,7 +105,8 @@ bool possiblePath(const Ty& t, const Path& path, size_t depth) {
         return std::ranges::any_of(t->args, [&](const Ty& alt) {
             return possiblePath(alt, path, depth);
         });
-    if (depth == path.size() || t->kind != K::Product) return containsHandle(t);
+    if (depth == path.size() || t->kind != K::Product)
+        return containsHandle(t) || contains(t, K::Fun);
     const auto& step = path[depth];
     if (step.arity != t->args.size()) return false;
     if (auto tag = tagOf(t); tag && step.tag && *tag != *step.tag) return false;
@@ -187,7 +195,8 @@ bool retained(const State& state, Id id) {
 Nodes statements(const Nodes& source) {
     Nodes result;
     for (auto& e : retainedStatements(source)) {
-        if (e->op == Op::Block) {
+        if (e->op == Op::Block && (e->args.empty() || !e->args.back()->recordField ||
+                                   e->args.back()->op != Op::Call || !e->args.back()->target)) {
             auto inner = statements(e->args);
             result.insert(result.end(), inner.begin(), inner.end());
         } else {
@@ -231,6 +240,38 @@ bool localAt(const Ty& t, const Path& path, size_t depth = 0) {
     return localAt(t->args[path[depth].field], path, depth + 1);
 }
 
+std::optional<Path> callablePath(const Ty& t, std::span<const unsigned> fields) {
+    if (!t)
+        return {};
+    if (modeType(t))
+        return callablePath(t->args[0], fields);
+    if (t->kind == K::Union) {
+        for (auto& arm : t->args)
+            if (auto path = callablePath(arm, fields))
+                return path;
+        return {};
+    }
+    if (fields.empty()) {
+        if (t->kind == K::Fun)
+            return Path{};
+        return {};
+    }
+    auto pos = fields.front();
+    if (t->kind != K::Product || pos >= t->args.size())
+        return {};
+    auto rest = callablePath(t->args[pos], fields.subspan(1));
+    if (rest)
+        rest->insert(rest->begin(), {pos, static_cast<unsigned>(t->args.size()), tagOf(t)});
+    return rest;
+}
+
+std::vector<unsigned> positions(const Path& path) {
+    std::vector<unsigned> fields;
+    for (auto& step : path)
+        fields.push_back(step.field);
+    return fields;
+}
+
 class Ownership {
     const Function& fn;
     FunctionContract& contract;
@@ -244,12 +285,29 @@ class Ownership {
     // intermediate record in an update. Bindings distinguish snapshots
     // even when the two tuples happen to contain identical owners.
     std::map<unsigned, Node> fieldSources;
+    // Receipts for the checked field continuation, keyed by its version
+    // statement. Its payload is bound only after the old owner left.
+    std::map<const Expr*, Ref> deliveredFields;
     struct Scope {
         std::vector<Anchor> anchors;
         const Nodes& body;
         size_t position{};
     };
     std::vector<Scope> scopes;
+    struct Environment {
+        const State& outer;
+        size_t firstLocal;
+        std::map<Id, Permission> required;
+        std::map<Id, std::set<std::pair<unsigned, Path>>> positions;
+    };
+    std::vector<Environment*> environments;
+
+    void requireCapture(Id id, Permission mode) {
+        if (environments.empty() || id >= environments.back()->firstLocal)
+            return;
+        auto& need = environments.back()->required[id];
+        need = std::max(need, mode);
+    }
 
     bool usedLater(const std::string& name) const {
         for (auto& scope : scopes) {
@@ -274,6 +332,8 @@ class Ownership {
 
     void event(Action action, Id id, const Node& e, const std::string& source = {}) {
         auto borrow = action == Action::Read || action == Action::Write;
+        if (borrow || action == Action::Move || action == Action::Return)
+            requireCapture(id, borrow ? (action == Action::Read ? read : write) : own);
         contract.events.push_back({action, resources.at(id).identity, e->valueId, e->loc, borrow ? ++loan : 0, source});
     }
 
@@ -342,8 +402,18 @@ class Ownership {
                 Id id = static_cast<Id>(resources.size());
                 auto identity = parent ? resources[parent].identity : id;
                 auto area = parent ? resources[parent].parentRegion : region;
-                resources.push_back({e->loc, region ? write : mode, source, region != 0 || arena || local,
-                                     arena, identity, area, {}, local, parent});
+                resources.push_back({e->loc,
+                                     region ? write : mode,
+                                     source,
+                                     region != 0 || arena || local,
+                                     arena,
+                                     identity,
+                                     area,
+                                     {},
+                                     local,
+                                     parent,
+                                     {},
+                                     path});
                 if (parent) localBorrows[holder(parent)].push_back(id);
                 event(Action::Acquire, id, e, source);
                 result.push_back({id, path});
@@ -365,7 +435,8 @@ class Ownership {
 
     void live(const Ref& ref, const State& state, const Node& at) const {
         auto owner = holder(ref.id);
-        if (auto it = state.moved.find(owner); it != state.moved.end()) {
+        auto previous = state.moved.contains(ref.id) ? ref.id : owner;
+        if (auto it = state.moved.find(previous); it != state.moved.end()) {
             auto message = "E_USE_AFTER_MOVE: resource was consumed at " + it->second.str();
             if (owner != ref.id) message += ", local borrow at " + resources[ref.id].loc.str();
             reject(at, owner, message);
@@ -477,9 +548,20 @@ class Ownership {
         for (auto& ref : value) {
             live(ref, state, site);
             auto& r = resources[ref.id];
-            if (repeated(seen, ref))
+            if (repeated(seen, ref) && (r.invocation == Permission::Value || r.permission != read))
                 reject(site, ref.id, "E_DUPLICATE_OWNER: the same resource occurs in multiple fields");
             seen.push_back(ref);
+            if (r.invocation != Permission::Value) {
+                if (!callablePath(resultType, positions(ref.path)))
+                    reject(site, ref.id, "E_RESOURCE_CAPTURE: cannot hide a closure environment");
+                if (r.permission != own || r.borrowedFrom)
+                    reject(site, ref.id, "E_RESOURCE_CAPTURE: captured borrow outlives its source");
+                event(Action::Return, ref.id, site, r.source);
+                if (environments.empty())
+                    contract.closureResults.insert(
+                        {ref.path, r.invocation, r.source, r.parameter, r.sourcePath});
+                continue;
+            }
             if (localAt(resultType, ref.path) && (r.local || (!r.region && r.permission != own))) {
                 if (r.parentRegion)
                     reject(site, ref.id, "E_REGION_ESCAPE: borrowed result outlives its Arena");
@@ -725,8 +807,184 @@ class Ownership {
                     first.field != field->slot) continue;
             }
             live(ref, state, e);
+            for (auto* environment : environments) {
+                if (ref.id >= environment->firstLocal)
+                    continue;
+                auto& names = environment->outer.vars;
+                auto outer = names.find(e->text);
+                if (outer != names.end() && has(outer->second, ref.id))
+                    environment->positions[ref.id].emplace(e->binding, ref.path);
+            }
         }
         return it->second;
+    }
+
+    void conflict(Id id, Permission mode, const Node& at, const State& state) const {
+        auto it = state.reserved.find(holder(id));
+        if (it != state.reserved.end() && (mode != read || it->second.first != read))
+            reject(at, id,
+                   "E_BORROW_CONFLICT: overlapping access, reserved at " + it->second.second.str());
+    }
+
+    Value closure(const Node& e, State& state) {
+        // Check every body in its own state. Only the inferred acquisition
+        // below takes place now. The body can still be skipped entirely.
+        Environment frame{state, resources.size()};
+        environments.push_back(&frame);
+        auto type = base(e->type);
+        for (auto& row : e->clauses) {
+            auto inner = state;
+            inner.reserved.clear();
+            std::vector<Anchor> anchors;
+            for (size_t i = 0; i < row.patterns.size(); ++i) {
+                auto& p = row.patterns[i];
+                walk(p, [&](const Node& x) {
+                    if (x->op == Op::Var)
+                        inner.vars.erase(x->text);
+                });
+                auto args =
+                    create(type->args.at(i), p, read, "lambda argument " + std::to_string(i + 1));
+                auto input = matching(args, p);
+                bind(p, input, inner);
+                for (auto& r : input)
+                    anchors.push_back({p, r});
+            }
+            for (auto& guard : row.guards) {
+                auto condition = inner;
+                for (auto& g : guard)
+                    eval(g, condition);
+            }
+            auto result = sequence(row.body, inner, std::move(anchors), nullptr, false, &row);
+            if (inner.reachable)
+                deliver(result, inner, row.body.back(), type->args.back());
+        }
+        environments.pop_back();
+        if (!frame.required.empty() && contract.callbacks &&
+            contract.callbacks->uncheckedLambdas.contains(e->valueId))
+            reject(e, frame.required.begin()->first,
+                   "E_RESOURCE_CAPTURE: resource captured by an unchecked callback");
+        const bool escapes =
+            contract.callbacks && contract.callbacks->escapingLambdas.contains(e->valueId);
+        Value result;
+        for (auto& [id, invocation] : frame.required) {
+            live({id}, state, e);
+            auto storage = escapes ? own : invocation;
+            auto capture = resources[id];
+            if (storage > capture.permission || (storage == own && capture.region))
+                reject(e, id,
+                       "E_RESOURCE_CAPTURE: a returned closure requires ownership of its capture");
+            conflict(id, storage, e, state);
+            auto& slots = frame.positions[id];
+            if (slots.empty())
+                reject(e, id, "E_RESOURCE_CAPTURE: cannot establish the captured binding");
+            for (auto& [binding, path] : slots)
+                contract.captures[e->valueId].push_back(
+                    {binding, path, storage, invocation, capture.identity});
+            event(storage == own     ? Action::Move
+                  : storage == write ? Action::Write
+                                     : Action::Read,
+                  id, e, "capture for " + std::string(permissionName(invocation)));
+            invalidate(id, storage, e->loc, state);
+            auto next = static_cast<Id>(resources.size());
+            if (storage == own) {
+                state.moved[id] = e->loc;
+            } else {
+                localBorrows[holder(id)].push_back(next);
+                capture.borrowedFrom = id;
+            }
+            capture.loc = e->loc;
+            capture.permission = storage;
+            capture.invocation = invocation;
+            resources.push_back(std::move(capture));
+            event(Action::Acquire, next, e, "closure " + std::string(permissionName(storage)));
+            result.push_back({next});
+        }
+        return result;
+    }
+
+    struct Reception {
+        std::vector<Ref> consuming;
+        std::vector<std::pair<Id, Permission>> borrowed;
+        Value result;
+    };
+
+    void receive(const Node& e, const Node& arg, const Ref& ref, State& state, Reception& action,
+                 const Function* target = nullptr, size_t index = 0, Ty formal = {}) {
+        auto r = resources[ref.id];
+        auto invocation = r.invocation;
+        unsigned calls = 1;
+        std::set<Path> results;
+        std::set<CallbackAccess> requirements;
+        if (formal) {
+            CallbackSlot slot{index, positions(ref.path)};
+            auto* summary = target && !target->external ? target->callbacks.get() : nullptr;
+            if (!contract.callbacks ||
+                (!summary && (!contract.callbacks->sites.contains(e->valueId) ||
+                              !contract.callbacks->sites.at(e->valueId).contains(slot))))
+                reject(arg, ref.id, "E_RESOURCE_CAPTURE: unverified receiver may retain a closure");
+            auto actual = contract.callbacks->use(e->valueId, slot, summary);
+            calls = actual.calls;
+            requirements = std::move(actual.access);
+            for (auto& path : actual.retained) {
+                auto dest = callablePath(e->type, path.fields);
+                if (!dest)
+                    reject(arg, ref.id, "E_RESOURCE_CAPTURE: result hides a captured resource");
+                results.insert(*dest);
+            }
+            if (calls && invocation == own && (calls > 1 || !results.empty()))
+                reject(arg, ref.id, "E_ONCE: callback may consume its capture more than once");
+            if (r.permission != read &&
+                (results.size() > 1 || requirements.contains(CallbackAccess::Copy)))
+                reject(arg, ref.id, "E_COPY: cannot duplicate an owning or exclusive closure");
+        }
+        // A write-only invocation can borrow even a closure which owns
+        // storage. Retention can transfer it without invoking it at all.
+        auto access = calls ? invocation : read;
+        if (requirements.contains(CallbackAccess::Exclusive))
+            access = std::max(access, write);
+        bool transfer = access == own ||
+                        (r.permission != read &&
+                         (!results.empty() || requirements.contains(CallbackAccess::Transfer)));
+        if ((access > read && requirements.contains(CallbackAccess::ReadOnly)) ||
+            (access == own && requirements.contains(CallbackAccess::Borrowed)))
+            reject(arg, ref.id,
+                   "E_PERMISSION: receiver cannot invoke this closure through a borrow");
+        auto fixed = use(formal, Permission::Value);
+        if (fixed != Permission::Value) {
+            if ((transfer && fixed != own) || access > fixed)
+                reject(arg, ref.id,
+                       "E_PERMISSION: receiver cannot use this closure through a borrow");
+            if (fixed == own && r.permission != read)
+                transfer = true;
+            if (fixed == write)
+                access = write;
+        }
+        auto reservation = transfer ? r.permission : access;
+        live(ref, state, arg);
+        conflict(ref.id, reservation, arg, state);
+        state.reserved.try_emplace(holder(ref.id), reservation, arg->loc);
+        event(transfer          ? Action::Move
+              : access == write ? Action::Write
+                                : Action::Read,
+              ref.id, arg,
+              formal ? target ? "callback to " + target->name() : "callback argument"
+                     : "invoke closure");
+        if (transfer)
+            action.consuming.push_back(ref);
+        else
+            action.borrowed.emplace_back(ref.id, access);
+        for (auto& path : results) {
+            auto fresh = ref.id;
+            if (transfer) {
+                fresh = static_cast<Id>(resources.size());
+                r.loc = e->loc;
+                resources.push_back(r);
+                if (r.borrowedFrom)
+                    localBorrows[holder(fresh)].push_back(fresh);
+                event(Action::Acquire, fresh, e, "returned closure");
+            }
+            action.result.push_back({fresh, path});
+        }
     }
 
     Value call(const Node& e, State& state, const Value& replacing = {}) {
@@ -743,18 +1001,47 @@ class Ownership {
             }
         }
         size_t offset = 0;
+        auto saved = state.reserved;
+        Reception action;
+        // An unnamed argument remains the caller's responsibility until
+        // entry. A loan ends on return, including a skipped callback.
+        auto argument = [&](const Node& arg, const Value& refs, const Ref& ref, size_t start,
+                            bool moves) {
+            if (ref.id < start || resources[ref.id].permission != own)
+                return;
+            auto earlier = existing(ref, refs, start, state);
+            if (retained(state, ref.id)) {
+                if (scopes.empty())
+                    reject(arg, ref.id, "E_RESOURCE_ESCAPE: owner binding outside a body");
+                scopes.back().anchors.push_back({arg, ref, false, true, {}, std::move(earlier)});
+                return;
+            }
+            contract.argumentCleanups[arg->valueId].push_back(
+                {resources[ref.id].identity, ref.path, {}, false, moves, {}, std::move(earlier)});
+            event(Action::Drop, ref.id, arg, moves ? "before-entry exception" : "argument");
+        };
+        const Function* receiver = e->target;
         if (e->op == Op::Apply) {
             auto& callable = e->args[0];
-            eval(callable, state);
+            auto start = resources.size();
+            auto captures = eval(callable, state);
+            for (auto& ref : captures) {
+                receive(e, callable, ref, state, action);
+                argument(callable, captures, ref, start, has(action.consuming, ref.id));
+            }
+            if (auto named = genericReference(fn, callable))
+                receiver = named->target;
             auto t = base(callable->type);
             if (t->kind == K::Fun && !t->args.empty())
                 sig = Signature{e->loc, Types(t->args.begin(), t->args.end() - 1), t->args.back()};
             offset = 1;
         }
         auto name = e->target ? e->target->name() : e->module + ":" + e->text;
-        auto saved = state.reserved;
-        std::vector<Ref> consuming;
-        std::vector<std::pair<Id, Permission>> borrowed;
+        auto& consuming = action.consuming;
+        auto& borrowed = action.borrowed;
+        const bool returnsClosure =
+            receiver && receiver->contract && !receiver->contract->closureResults.empty();
+        std::vector<Value> supplied(returnsClosure ? e->args.size() - offset : 0);
         Inputs inputs;
         OwnerFlow::Call transfer{e->target};
         const bool returnsResource = resourceType(e->type);
@@ -791,9 +1078,25 @@ class Ownership {
                     reject(arg, refs.front().id, "E_RESOURCE_ESCAPE: bind an owning result before projection");
                 return project(refs, field - 1);
             }
-            if (!sig || (e->target && e->target->external))
+            if (!sig || (e->target && e->target->external)) {
+                for (auto& ref : refs)
+                    if (resources[ref.id].invocation != Permission::Value)
+                        reject(arg, ref.id,
+                               "E_RESOURCE_CAPTURE: resource captured by an unchecked callback");
                 reject(arg, refs.front().id, "E_RESOURCE_ESCAPE: unchecked call or exception may retain a resource");
+            }
             const auto& formal = sig->inputs.at(i - offset);
+            if (returnsClosure)
+                supplied[i - offset] = refs;
+            for (auto& ref : refs) {
+                if (resources[ref.id].invocation == Permission::Value)
+                    continue;
+                receive(e, arg, ref, state, action, receiver, i - offset, formal);
+                argument(arg, refs, ref, start, has(consuming, ref.id));
+            }
+            std::erase_if(refs, [&](const Ref& ref) {
+                return resources[ref.id].invocation != Permission::Value;
+            });
             reserve(arg, refs, formal, state, name);
             if (returnsLocal) inputs.arguments[i - offset] = refs;
             if (regional && i == 0) {
@@ -810,20 +1113,12 @@ class Ownership {
                     if (trace && transfer.target && !direct)
                         transfer.arguments.push_back({i + 1 - offset, {resources[ref.id].identity, ref.path}});
                 } else borrowed.emplace_back(ref.id, mode);
-                if (ref.id < start || resources[ref.id].permission != own) continue;
-                if (retained(state, ref.id)) {
-                    if (scopes.empty())
-                        reject(arg, ref.id, "E_RESOURCE_ESCAPE: owner binding outside a body");
-                    scopes.back().anchors.push_back({arg, ref, false, true, {},
-                                                     existing(ref, refs, start, state)});
-                } else {
+                argument(arg, refs, ref, start, moves);
+                if (ref.id >= start && resources[ref.id].permission == own &&
+                    !retained(state, ref.id)) {
                     if (returnsLocal) inputs.temporary.insert(ref.id);
                     if (containsSlice(e->type))
                         reject(arg, ref.id, "E_SLICE_ESCAPE: a returned view may outlive an unnamed buffer argument");
-                    contract.argumentCleanups[arg->valueId].push_back(
-                        {resources[ref.id].identity, ref.path, {}, false, moves, {},
-                         existing(ref, refs, start, state)});
-                    event(Action::Drop, ref.id, arg, moves ? "before-entry exception" : "argument");
                 }
             }
         }
@@ -848,7 +1143,8 @@ class Ownership {
         }
         if (!parentRegion && regional)
             fail(e->loc, "E_REGION_ESCAPE: allocation needs one live Arena");
-        auto result = create(e->type, e, own, name, parentRegion, {}, false,
+        auto source = e->target && e->target->instanceOf ? e->target->instanceOf->name() : name;
+        auto result = create(e->type, e, own, source, parentRegion, {}, false,
                              returnsLocal ? &inputs : nullptr);
         for (auto& output : result) {
             auto& resource = resources[output.id];
@@ -866,6 +1162,38 @@ class Ownership {
             }
         }
         if (!transfer.results.empty()) flow.calls.push_back(std::move(transfer));
+        merge(result, action.result);
+        if (returnsClosure) {
+            for (auto& output : receiver->contract->closureResults) {
+                auto acquire = [&](Resource capture) {
+                    auto id = static_cast<Id>(resources.size());
+                    capture.loc = e->loc;
+                    capture.invocation = output.invocation;
+                    resources.push_back(std::move(capture));
+                    result.push_back({id, output.path});
+                    event(Action::Acquire, id, e, "closure from " + receiver->name());
+                };
+                if (output.parameter) {
+                    for (auto& ref : supplied.at(output.parameter - 1))
+                        if (ref.path == output.sourcePath)
+                            acquire(resources[ref.id]);
+                } else {
+                    auto id = static_cast<Id>(resources.size());
+                    acquire({e->loc,
+                             own,
+                             output.source,
+                             false,
+                             false,
+                             id,
+                             0,
+                             {},
+                             false,
+                             {},
+                             output.invocation,
+                             output.sourcePath});
+                }
+            }
+        }
         return result;
     }
 
@@ -927,9 +1255,9 @@ class Ownership {
     // positions. A use in an unrelated operand, borrow or ordinary block
     // cannot account for the updated field.
     bool receives(const Node& call, const Node& source, const RecordFieldAccess& field,
-                  const State& state, Id old, bool& alias) const {
-        if (call->op != Op::Call || !call->target || call->target->external ||
-            !call->target->sig || !isHandle(base(call->type)) || containsLocalValue(call->type))
+                  const State& state, Id old, bool& alias, bool wrapped = false) const {
+        if (call->op != Op::Call || !call->target || call->target->external || !call->target->sig ||
+            (!wrapped && !isHandle(base(call->type))) || containsLocalValue(call->type))
             return false;
         for (size_t i = 0; i < call->args.size(); ++i) {
             if (access(call->target->sig->inputs.at(i), {}) != own) continue;
@@ -942,6 +1270,40 @@ class Ownership {
             if (receives(arg, source, field, state, old, alias)) return true;
         }
         return false;
+    }
+
+    // The prefix saves the base and inherited projections before E. Check
+    // the old field here, while it is live. The version statement inside
+    // the continuation checks the delivered replacement and saved siblings.
+    void checkFieldBind(const Node& block, const State& state) {
+        if (block->args.size() < 2)
+            return;
+        auto& bind = block->args.back();
+        if (bind->op != Op::Call || !bind->recordField || bind->args.size() != 2 ||
+            !bind->args[1]->continuation)
+            return;
+        auto& field = *bind->recordField;
+        auto& row = bind->args[1]->clauses.front();
+        auto& version = row.body.front();
+        auto names = state.vars.find(version->versionOf);
+        if (names == state.vars.end() || names->second.empty())
+            return;
+        auto& base = block->args.front()->args[1];
+        Path path{{field.slot, field.arity, field.record}};
+        auto old = std::ranges::find(names->second, path, &Ref::path);
+        if (old == names->second.end())
+            return;
+        bool alias = false;
+        if (base->op != Op::Var || base->text != version->versionOf ||
+            !receives(bind->args[0], base, field, state, old->id, alias, true))
+            reject(bind, old->id,
+                   "E_RESOURCE_VERSION: #" + field.record + "." + field.field +
+                       " must transfer the previous field directly");
+        auto& tuple = version->args[1];
+        if (tuple->op != Op::Tuple || tuple->args.size() != field.arity ||
+            tuple->args[field.slot]->binding != row.patterns.front()->binding)
+            reject(version, old->id, "E_RESOURCE_VERSION: field must use the delivered payload");
+        deliveredFields.emplace(version.get(), *old);
     }
 
     Value recordVersion(const Node& e, const Value& previous, State& state) {
@@ -1027,7 +1389,9 @@ class Ownership {
             Value previous;
             if (!e->versionOf.empty() && state.vars.contains(e->versionOf)) {
                 previous = state.vars.at(e->versionOf);
-                for (auto& ref : previous) live(ref, state, e);
+                if (!deliveredFields.contains(e.get()))
+                    for (auto& ref : previous)
+                        live(ref, state, e);
             }
             auto& rhs = xs[1];
             auto error = "E_RESOURCE_VERSION: a direct call must consume the old owner and return an owner";
@@ -1035,6 +1399,19 @@ class Ownership {
             if (previous.empty()) {
                 refs = eval(rhs, state);
                 if (!e->versionOf.empty() && !refs.empty()) fail(e->loc, error);
+            } else if (auto it = deliveredFields.find(e.get()); it != deliveredFields.end()) {
+                auto& old = it->second;
+                if (!state.moved.contains(old.id))
+                    reject(e, old.id,
+                           "E_RESOURCE_VERSION: field step did not transfer the old owner");
+                refs = eval(rhs, state);
+                auto current = std::ranges::find(refs, old.path, &Ref::path);
+                if (current == refs.end() || current->id == old.id ||
+                    refs.size() != previous.size())
+                    reject(e, old.id, "E_RESOURCE_VERSION: missing delivered field");
+                for (auto& sibling : previous)
+                    if (sibling != old && !std::ranges::contains(refs, sibling))
+                        reject(e, sibling.id, "E_RESOURCE_VERSION: must preserve the other fields");
             } else if (rhs->op == Op::Block && rhs->recordField) {
                 refs = recordVersion(e, previous, state);
             } else {
@@ -1071,7 +1448,9 @@ class Ownership {
                         event(Action::Drop, ref.id, xs[i], "tuple construction exception");
                     }
                     ref.path.insert(ref.path.begin(), Projection{i, static_cast<unsigned>(xs.size()), tagOf(e)});
-                    if (repeated(fields, ref))
+                    if (repeated(fields, ref) &&
+                        (resources[ref.id].invocation == Permission::Value ||
+                         resources[ref.id].permission != read))
                         reject(e, ref.id, "E_DUPLICATE_OWNER: duplicate resource field");
                     fields.push_back(std::move(ref));
                 }
@@ -1081,6 +1460,7 @@ class Ownership {
         }
         case Op::Call: case Op::Apply: return call(e, state);
         case Op::Block: {
+            checkFieldBind(e, state);
             auto start = resources.size();
             ExitPlan plan;
             auto result = sequence(xs, state, {}, &plan);
@@ -1157,32 +1537,8 @@ class Ownership {
                 reject(e, value.front().id, "E_RESOURCE_ESCAPE: catch would hide the resource result");
             return join({{state, {}}, {success, {}}}, state, e);
         }
-        case Op::Lambda: {
-            // Closures need an explicit lifetime contract before they can
-            // retain an owner. Callback formals are distinct local bindings.
-            for (auto& c : e->clauses) {
-                auto inner = state;
-                auto t = base(e->type);
-                std::vector<Anchor> anchors;
-                for (size_t i = 0; i < c.patterns.size(); ++i) {
-                    auto& p = c.patterns[i];
-                    walk(p, [&](const Node& x) { if (x->op == Op::Var) inner.vars.erase(x->text); });
-                    auto args = create(t->args[i], p, read, "lambda argument " + std::to_string(i + 1));
-                    bind(p, args, inner);
-                    for (auto& r : args) anchors.push_back({p, r});
-                }
-                for (auto& x : c.body)
-                    walk(x, [&](const Node& y) {
-                        if (y->op == Op::Var && state.vars.contains(y->text) &&
-                            !state.vars.at(y->text).empty() && inner.vars[y->text] == state.vars.at(y->text))
-                            reject(y, state.vars.at(y->text).front().id,
-                                   "E_RESOURCE_CAPTURE: resource captured without a lifetime contract");
-                    });
-                auto result = sequence(c.body, inner, std::move(anchors), nullptr, false, &c);
-                deliver(result, inner, c.body.back(), t->args.back());
-            }
-            return {};
-        }
+        case Op::Lambda:
+            return closure(e, state);
         case Op::BinaryOp:
             if (e->text == "andalso" || e->text == "orelse") {
                 eval(xs[0], state);
@@ -1219,6 +1575,7 @@ public:
                 bind(p, input, state);
                 for (auto& ref : input) {
                     anchors.push_back({p, ref});
+                    resources[ref.id].parameter = i + 1;
                     const auto& r = resources[ref.id];
                     if (trackOwners && r.permission == own && !r.region)
                         flow.sources[r.identity].insert({i + 1, ref.path, {}});
@@ -1233,7 +1590,7 @@ public:
             deliver(result, state, c.body.back(), fn.sig->output);
             for (const auto& ref : result) {
                 const auto& r = resources[ref.id];
-                if (r.permission == own && !r.region)
+                if (r.permission == own && !r.region && r.invocation == Permission::Value)
                     flow.results.push_back({r.identity, ref.path});
             }
         }
@@ -1276,7 +1633,9 @@ std::optional<size_t> directInput(const Function& f) {
 void checkOwnership(const Function& f, OwnerFlow& flow, const LocalResults& locals) {
     bool relevant = containsHandle(f.sig->output) || std::ranges::any_of(f.sig->inputs, containsHandle);
     walk(f.clauses, [&](const Node& e) {
-        relevant |= e->module == "ebi_mem" || e->module == "ebi_heap" || containsHandle(e->type);
+        relevant |=
+            e->module == "ebi_mem" || e->module == "ebi_heap" || containsHandle(e->type) ||
+            (e->target && e->target->contract && !e->target->contract->closureResults.empty());
     });
     if (!relevant) return;
     auto input = directInput(f);

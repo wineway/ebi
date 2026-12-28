@@ -28,12 +28,41 @@ struct CallbackForward {
     bool single{};
     auto operator<=>(const CallbackForward&) const = default;
 };
+// Structural paths for the ownership checker. The printed paths above
+// are for interface comparison and never parsed back into permissions.
+struct CallbackSlot {
+    size_t parameter;
+    std::vector<unsigned> fields;
+    auto operator<=>(const CallbackSlot&) const = default;
+};
+struct CallbackResult {
+    CallbackSlot source;
+    std::vector<unsigned> fields;
+    bool captured{};
+    auto operator<=>(const CallbackResult&) const = default;
+};
+enum class CallbackAccess { Transfer, Exclusive, Copy, ReadOnly, Borrowed };
+std::string_view callbackAccessName(CallbackAccess access);
+struct CallbackUse {
+    unsigned calls{};
+    std::set<CallbackResult> retained;
+    std::set<CallbackAccess> access;
+};
 struct CallbackContract {
     std::vector<CallbackRequirement> requirements;
     std::vector<CallbackEvidence> evidence;
     std::set<size_t> returned, captured;
     std::map<size_t, unsigned> maximumCalls; // 2 denotes two or more
     std::map<CallbackForward, unsigned> forwards;
+    std::map<CallbackSlot, unsigned> calls;
+    std::map<CallbackSlot, std::set<CallbackAccess>> access;
+    std::set<CallbackResult> results;
+    // Instantiated uses of local closures, including indirect calls to a
+    // known receiver. Value IDs are local to the rechecked program.
+    std::map<unsigned, std::map<CallbackSlot, CallbackUse>> sites;
+    CallbackUse use(unsigned site, const CallbackSlot& slot,
+                    const CallbackContract* receiver) const;
+    std::set<unsigned> escapingLambdas, uncheckedLambdas;
     bool pure{};
 };
 

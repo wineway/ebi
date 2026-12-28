@@ -12,8 +12,7 @@
 namespace ebi::aot {
 namespace {
 bool functionValue(const Ty& type) {
-    return type && (type->kind == K::Fun ||
-                    (modeType(type) && type->name == "once" && type->args[0]->kind == K::Fun));
+    return type && base(type)->kind == K::Fun;
 }
 
 bool resourceBoundary(const Ty& type) {
@@ -39,7 +38,7 @@ bool independentArgument(const Value& value) {
     case Value::Bytes:
         return value.literalBytes;
     case Value::Callback:
-        return value.callback || value.closure;
+        return value.callback || (value.closure && !value.closure->resources);
     case Value::Aggregate:
     case Value::Result:
     case Value::Variant:
@@ -48,6 +47,15 @@ bool independentArgument(const Value& value) {
     default:
         return false;
     }
+}
+
+bool localCapture(const Value& value) {
+    if (independentArgument(value) || value.kind == Value::Cell || value.kind == Value::Buffer ||
+        value.closure)
+        return true;
+    return (value.kind == Value::Aggregate || value.kind == Value::Result ||
+            value.kind == Value::Variant) &&
+           std::ranges::all_of(value.fields, localCapture);
 }
 
 bool sameVariable(const RuntimeNode& pattern, const RuntimeNode& use) {
@@ -226,7 +234,8 @@ void Emitter::specializeHandoff(const Value& value, const RuntimeNode& site,
         }
         // A failure alternative can leave an inert payload column. It never
         // establishes a cleanup obligation or authorizes transfer of a loan.
-        if (moved.empty() && !llvm::isa<llvm::Constant>(value.data))
+        auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value.data);
+        if (moved.empty() && !(value.inactiveHandle && constant && constant->isZero()))
             reject(site->loc, "specialized handoff needs the current owner");
         std::erase_if(owners, matches);
         for (const auto& held : moved)
@@ -239,31 +248,46 @@ void Emitter::specializeHandoff(const Value& value, const RuntimeNode& site,
     }
 }
 
-Normal Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env,
-                             bool tail, bool terminal) {
+Normal Emitter::applyClosure(const Value& receiver, const RuntimeNode& node, Env& env, bool tail,
+                             bool terminal) {
+    const auto& closure = *receiver.closure;
     const auto& fn = closure.source;
     const auto& loc = node->loc;
-    if (base(fn->type)->args.size() != node->args.size())
+    auto type = base(fn->type);
+    if (type->args.size() != node->args.size())
         reject(loc, "local callback arity mismatch");
     auto evaluated = operands(llvm::ArrayRef(node->args).drop_front(), env);
     if (!evaluated)
         return {};
     auto& inputs = *evaluated;
+    auto first = acquisitions.size();
+    if (closure.consuming)
+        specializeHandoff(receiver, node->args.front(), "closure call", 1);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        auto& formal = type->args[i];
+        if (modeType(formal) && formal->name == "unique")
+            specializeHandoff(inputs[i], node->args[i + 1], "lambda", i + 1);
+    }
+    tail &= !closure.resources;
     prepareCallback(inputs, tail, loc);
     if (!applying.insert(fn.get()).second)
         reject(loc, "recursive local callback requires a callable ABI");
     ++specializedCalls;
     llvm::SaveAndRestore saved(callbackTail, tail);
+    llvm::SaveAndRestore activeFn(innerContract, closure.contract);
     llvm::SaveAndRestore site(specializationSite, RuntimeNode{});
+    llvm::SaveAndRestore path(expansionPath);
+    expansionPath.push_back(node->valueId);
     auto incoming = owners;
     Env local{closure.captures};
     Normal value;
     if (tail && terminal && owners.empty())
         clauses(fn->clauses, inputs, local, FunctionClause);
     else
-        value = selectClauses(fn->clauses, inputs, local, {}, node->type, fn->loc);
+        value = selectClauses(fn->clauses, inputs, local, {}, node->type, fn->loc, FunctionClause,
+                              first);
     applying.erase(fn.get());
-    if (owners != incoming)
+    if (!closure.resources && owners != incoming)
         reject(loc, "local callback changed the caller's cleanup obligations");
     return value;
 }
@@ -271,17 +295,20 @@ Normal Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& nod
 std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bool terminal) {
     const auto& loc = node->loc;
     if (node->op == Op::Lambda) {
-        if (!functionValue(node->type) || resourceBoundary(node->type) || node->stack || node->gc)
-            reject(loc, "local callback requires independent input and output values");
+        if (!functionValue(node->type) || node->stack || node->gc)
+            reject(loc, "local callback requires a checked function type");
+        bool resources = resourceBoundary(node->type);
         visitTerms(node->clauses, [&](const RuntimeNode& item) {
             if (item->op == Op::Receive || item->yields() || mayWait(item))
                 reject(item->loc, "cannot preserve a local callback across suspension");
-            if (item->stack || item->gc || resourceBoundary(item->type))
+            if (item->stack || item->gc)
                 reject(item->loc, "local callback requires a resource or placement contract");
+            resources |= resourceBoundary(item->type);
         });
         // A generated fun(X) -> next(X) end can share both the checked
         // callee and the same normalized switch as a named continuation.
-        if (node->text == "maybe" && node->captures.empty() && node->clauses.size() == 1) {
+        if (!resources && node->text == "maybe" && node->captures.empty() &&
+            node->clauses.size() == 1) {
             auto& row = node->clauses.front();
             auto& pat = row.patterns.front();
             auto& call = row.body.front();
@@ -297,15 +324,21 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         }
         auto closure = std::make_shared<LocalClosure>();
         closure->source = node;
+        closure->contract = activeContract();
+        closure->resources = resources;
         for (auto binding : node->captures) {
             auto found = env.names.find(binding);
-            if (found == env.names.end() || !independentArgument(found->second))
-                reject(loc, "local callback requires an independent captured value");
+            if (found == env.names.end() || !localCapture(found->second))
+                reject(loc, "local callback requires a checked captured value");
             closure->captures.emplace(binding, found->second);
         }
         Value ref{Value::Callback};
         ref.type = node->type;
+        captureFields(*closure);
         ref.closure = std::move(closure);
+        closureFields(ref);
+        if (!ref.fields.empty())
+            specializeHandoff(ref, node, "closure", 1);
         return ref;
     }
     if (node->op == Op::Ref) {
@@ -334,7 +367,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
             return {};
         auto& ref = *operand;
         if (ref.kind == Value::Callback && ref.closure)
-            return applyClosure(*ref.closure, node, env, tailCall, terminal);
+            return applyClosure(ref, node, env, tailCall, terminal);
         if (ref.kind != Value::Callback || !ref.callback || ref.callback->external)
             reject(loc, "requires a known, capture-free callback target");
         // This call descriptor is local to emission. The callee expression
@@ -411,8 +444,40 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     auto name = key.first + ":" + label(fn.sourceKey);
     for (size_t i = 0; i < inputs.size(); ++i) {
         const auto& formal = fn.inputs[i];
-        if (modeType(formal) && formal->name == "unique")
+        auto raw = base(formal);
+        if (raw->kind == K::Union && resourceType(raw) && variantShape(raw)) {
+            if (!statusUnion(raw))
+                inputs[i] = asVariant(inputs[i], raw, loc);
+            else if (inputs[i].kind == Value::Result && inputs[i].fields.empty())
+                inputs[i] = tupleArgument(std::move(inputs[i]), raw, loc);
+        }
+        if (modeType(formal) && formal->name == "unique") {
             specializeHandoff(inputs[i], callSite->args[i], name, i + 1);
+            continue;
+        }
+        // A callback may only be known at this call. Taking a consuming
+        // receiver transfers its environment even on a skipped branch.
+        auto receive = [&](this auto&& self, const Value& input, CallbackSlot slot) -> void {
+            if (input.closure && input.closure->resources) {
+                resources = true;
+                const auto* callbacks = contract->callbacks.get();
+                auto* caller = activeContract();
+                if (!callbacks || !caller || !caller->callbacks)
+                    reject(loc, "missing callback receiver contract");
+                auto use = caller->callbacks->use(callSite->valueId, slot, callbacks);
+                if (use.access.contains(CallbackAccess::Transfer) || !use.retained.empty() ||
+                    (use.calls && input.closure->consuming))
+                    specializeHandoff(input, callSite->args[i], name, i + 1);
+                return;
+            }
+            for (size_t j = 0; j < input.fields.size(); ++j) {
+                auto next = slot;
+                if (input.kind != Value::Variant)
+                    next.fields.push_back(input.kind == Value::Result ? 1 : j);
+                self(input.fields[j], std::move(next));
+            }
+        };
+        receive(inputs[i], {i});
     }
     prepareCallback(inputs, tailCall && !resources, loc);
     auto expansion = std::pair{key, node->valueId};
@@ -422,7 +487,8 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     llvm::SaveAndRestore tail(callbackTail, tailCall && !resources);
     llvm::SaveAndRestore activeFn(innerContract, contract.get());
     llvm::SaveAndRestore path(expansionPath);
-    if (specializeResource(fn)) expansionPath.push_back(callSite->valueId);
+    if (specializeResource(fn) || inlineCallbackBody(fn))
+        expansionPath.push_back(callSite->valueId);
     std::optional<BindVariant> bind;
     if (normalizeMonads && inputs.size() == 2 && inputs[1].kind == Value::Callback &&
         inputs[1].callback) {

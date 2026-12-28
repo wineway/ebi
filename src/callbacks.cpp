@@ -8,6 +8,22 @@
 #include <sstream>
 
 namespace ebi {
+std::string_view callbackAccessName(CallbackAccess access) {
+    switch (access) {
+    case CallbackAccess::Transfer:
+        return "transfer";
+    case CallbackAccess::Exclusive:
+        return "exclusive";
+    case CallbackAccess::Copy:
+        return "copy";
+    case CallbackAccess::ReadOnly:
+        return "read-only";
+    case CallbackAccess::Borrowed:
+        return "borrowed";
+    }
+    std::unreachable();
+}
+
 std::string_view callbackEffectName(CallbackEffect effect) {
     switch (effect) {
     case CallbackEffect::Pure:
@@ -87,6 +103,9 @@ struct Source {
     // Latent arguments can feed a function back to itself via term().
     // Retain the expansion sites when a future formal crosses a work item.
     std::vector<const Expr*> expansions;
+    // Keep the invocation identity across a return. The old holder,
+    // however, ceases to be usable for a non-copyable argument.
+    const Expr* holder{};
     auto operator<=>(const Source&) const = default;
 };
 using Value = std::set<Source>;
@@ -252,9 +271,45 @@ struct Parameter {
     std::vector<Field> field;
     bool single;
     std::optional<CallbackForward> route;
+    const Expr* lambda{};
+    const Expr* operand{};
+    std::optional<CallbackAccess> access;
+    const Expr* holder{};
     auto operator<=>(const Parameter&) const = default;
 };
 using Counts = std::map<Parameter, unsigned>;
+
+CallbackSlot callbackSlot(size_t index, const std::vector<Field>& path) {
+    CallbackSlot slot{index};
+    for (auto& field : path)
+        if (field.kind == Field::Tuple && !field.key.empty())
+            slot.fields.push_back(std::stoul(field.key));
+    return slot;
+}
+Parameter closureKey(const Source& s) {
+    return {s.owner, 0, {}, false, {}, s.origin, s.argument};
+}
+Parameter accessKey(const Source& s, CallbackAccess access) {
+    Parameter key = s.kind == Source::Lambda
+                        ? closureKey(s)
+                        : Parameter{s.owner, s.parameter, s.parameterPath, false};
+    key.access = access;
+    if (access == CallbackAccess::Transfer)
+        key.holder = s.holder;
+    return key;
+}
+CallbackResult retainedIn(const CallbackSlot& slot, const Source& s) {
+    CallbackResult route{slot};
+    for (auto& field : s.path) {
+        if (field.kind == Field::Capture) {
+            route.captured = true;
+            break;
+        }
+        if (field.kind == Field::Tuple && !field.key.empty())
+            route.fields.push_back(std::stoul(field.key));
+    }
+    return route;
+}
 bool once(Ty t) {
     while (modeType(t)) {
         if (t->name == "once")
@@ -589,7 +644,62 @@ class Analysis {
         return it;
     }
 
-    const Value& enqueue(Context call, const Expr* site, const Expr* supplied = nullptr) {
+    static bool callable(const Source& source) {
+        return source.kind == Source::Lambda ||
+               (source.kind == Source::Parameter && !source.onResult && source.symbolType &&
+                unmode(source.symbolType)->kind == K::Fun);
+    }
+
+    // F(G) need not use the worst case of an abstract F once its body is
+    // selected. Reuse the solved context, following G through aliases,
+    // nested wrappers and returned fields, independently of F's own count.
+    void resolvedUses(const Context& call, const Expr& site) {
+        using enum CallbackAccess;
+        const auto& formals =
+            call.lambda ? unmode(call.lambda->type)->args : call.function->sig->inputs;
+        const auto& counts = summaries[call];
+        for (size_t i = 0; i < call.arguments.size(); ++i) {
+            for (const auto& s : call.arguments[i]) {
+                if (!callable(s) || s.anyField ||
+                    std::ranges::any_of(s.path, [](auto& p) { return p.kind != Field::Tuple; }))
+                    continue;
+                auto slot = callbackSlot(i, s.path);
+                CallbackUse* use{};
+                if (s.kind == Source::Lambda) {
+                    use = &contracts[current->function].sites[site.valueId][slot];
+                    if (auto it = counts.find(closureKey(s)); it != counts.end())
+                        use->calls = std::max(use->calls, it->second);
+                }
+                auto record = [&](CallbackAccess access) {
+                    uses[accessKey(s, access)] = 1;
+                    if (use)
+                        use->access.insert(access);
+                };
+                for (auto access : {Transfer, Exclusive, Copy, ReadOnly, Borrowed})
+                    if (counts.contains(accessKey(s, access)))
+                        record(access);
+                for (auto type = formals.at(i); modeType(type); type = type->args[0]) {
+                    if (type->name == "unique")
+                        record(Transfer);
+                    if (type->name == "borrow_mut") {
+                        record(Exclusive);
+                        record(Borrowed);
+                    }
+                    if (type->name == "borrow")
+                        record(ReadOnly);
+                }
+                for (const auto& result : results[call]) {
+                    if (!callable(result) || accessKey(result, Copy) != accessKey(s, Copy))
+                        continue;
+                    record(Transfer);
+                    if (use)
+                        use->retained.insert(retainedIn(slot, result));
+                }
+            }
+        }
+    }
+
+    Value enqueue(Context call, const Expr* site, const Expr* supplied = nullptr) {
         call.observing = current->observing;
         if (call.observing)
             call.effect = Effect::Runtime;
@@ -598,8 +708,17 @@ class Analysis {
         // not contribute an execution edge to the enclosing expression.
         if (site) {
             graph.contexts[currentId].calls[site].targets.try_emplace(it->second, supplied);
-            if (!current->observing)
+            if (!current->observing) {
                 accumulate(uses, summaries[it->first], site);
+                resolvedUses(it->first, *site);
+                Value output;
+                for (auto s : results[it->first]) {
+                    if (callable(s))
+                        s.holder = site;
+                    output.insert(std::move(s));
+                }
+                return output;
+            }
         }
         return results[it->first];
     }
@@ -894,8 +1013,10 @@ class Analysis {
         // A saved callable may have zero current calls. Preserve which
         // returned field (or captured field) carries the future obligation.
         for (auto& s : value) {
-            if (s.kind != Source::Parameter || s.owner != current->function ||
-                !s.symbolType || unmode(s.symbolType)->kind != K::Fun)
+            if (s.kind == Source::Lambda)
+                contracts[s.owner].escapingLambdas.insert(s.origin->valueId);
+            if (s.kind != Source::Parameter || s.owner != current->function || s.onResult ||
+                !s.symbolType)
                 continue;
             // A fallback clause can carry alternatives already removed
             // by a preceding tuple pattern. Match the returned callable's
@@ -903,6 +1024,11 @@ class Analysis {
             auto output = unmode(current->function->sig->output);
             if (output->kind == K::Fun && !s.path.empty() && s.path.front().kind != Field::Capture)
                 continue;
+            contracts[s.owner].results.insert(
+                retainedIn(callbackSlot(s.parameter, s.parameterPath), s));
+            if (unmode(s.symbolType)->kind != K::Fun)
+                continue;
+            uses[accessKey(s, CallbackAccess::Transfer)] = 1;
             std::string path = "result";
             for (auto& field : s.path)
                 path = field.kind == Field::Capture ? path + ".capture" : effectPath(path, {field});
@@ -1002,6 +1128,8 @@ class Analysis {
         if (auto ref = checkedReference(value))
             checkedEscape(*ref, at);
         for (auto s : value) {
+            if (s.kind == Source::Lambda)
+                contracts[s.owner].uncheckedLambdas.insert(s.origin->valueId);
             if (s.kind == Source::Parameter && !s.onResult && once(s.parameterType))
                 fail(at.loc, "E_ONCE: unchecked code may invoke this callback more than once");
             if (std::ranges::any_of(s.path, [](auto& p) { return p.kind == Field::Capture; }))
@@ -1059,6 +1187,7 @@ class Analysis {
                 Parameter key{s.owner, s.parameter, s.parameterPath, once(s.parameterType)};
                 accumulate(choices[path], {{key, single ? 1u : 2u}});
             } else if (!capture && s.kind == Source::Lambda) {
+                accumulate(choices[path], {{closureKey(s), single ? 1u : 2u}});
                 // Invocation can enter a wrapper that calls its captures
                 // several times. Count the wrapper body, without adding a
                 // speculative current-effect edge for a latent argument.
@@ -1135,6 +1264,8 @@ class Analysis {
             return {returned};
         }
         bool ref = s.kind == Source::Ref;
+        if (!ref && !escapes && !current->observing)
+            accumulate(uses, {{closureKey(s), 1}}, &call);
         auto* f = ref ? s.origin->target : s.owner;
         auto arity = ref ? f->sig->inputs.size() : s.origin->clauses.front().patterns.size();
         if (arity != args.size()) {
@@ -1359,8 +1490,13 @@ class Analysis {
         switch (e.op) {
         case Op::Var: {
             auto it = env.find(e.text);
-            if (it != env.end())
+            if (it != env.end()) {
+                for (auto& source : it->second)
+                    if (callable(source) &&
+                        uses.contains(accessKey(source, CallbackAccess::Transfer)))
+                        uses[accessKey(source, CallbackAccess::Copy)] = 1;
                 return it->second;
+            }
             return carriesFunctions(e.type) ? unknown(e) : Value{};
         }
         case Op::Ref:
@@ -1574,8 +1710,17 @@ class Analysis {
             if (!current->lambda) {
                 auto& max = contracts[&f].maximumCalls;
                 for (auto& [key, n] : summary) {
-                    if (key.owner != &f)
+                    if (key.lambda || key.owner != &f)
                         continue;
+                    if (key.access) {
+                        contracts[&f].access[callbackSlot(key.index, key.field)].insert(
+                            *key.access);
+                        continue;
+                    }
+                    if (!key.route) {
+                        auto& slot = contracts[&f].calls[callbackSlot(key.index, key.field)];
+                        slot = std::max(slot, n);
+                    }
                     auto& count = key.route ? contracts[&f].forwards[*key.route] : max[key.index];
                     count = std::max(count, n);
                 }
@@ -1604,6 +1749,17 @@ public:
                                chain(unverifiedRef, "reference to " + ref->target->name()));
         for (auto f : program.order) {
             auto& contract = contracts[f];
+            for (const auto& [slot, access] : contract.access) {
+                using enum CallbackAccess;
+                for (auto t = f->sig->inputs.at(slot.parameter); modeType(t); t = t->args[0]) {
+                    if ((access.contains(Transfer) &&
+                         (t->name == "borrow" || t->name == "borrow_mut")) ||
+                        (access.contains(Exclusive) && t->name == "borrow"))
+                        fail(f->sig->loc,
+                             "E_PERMISSION: callback " + std::to_string(slot.parameter + 1) +
+                                 " requires more than its declared borrow in " + f->name());
+                }
+            }
             for (auto& r : contract.requirements)
                 if (f->exported && r.effect != Effect::Runtime)
                     fail(f->loc, "E_CALLBACK_EXPORT: " + f->name() + " requires a checked " +
@@ -1617,6 +1773,24 @@ public:
     }
 };
 } // namespace
+
+CallbackUse CallbackContract::use(unsigned site, const CallbackSlot& slot,
+                                  const CallbackContract* receiver) const {
+    if (auto it = sites.find(site); it != sites.end())
+        if (auto use = it->second.find(slot); use != it->second.end())
+            return use->second;
+    if (!receiver)
+        return {2};
+    CallbackUse result;
+    if (auto it = receiver->calls.find(slot); it != receiver->calls.end())
+        result.calls = it->second;
+    if (auto it = receiver->access.find(slot); it != receiver->access.end())
+        result.access = it->second;
+    for (const auto& route : receiver->results)
+        if (route.source == slot)
+            result.retained.insert(route);
+    return result;
+}
 
 EffectGraph checkCallbacks(Program& program) {
     return Analysis(program).run();

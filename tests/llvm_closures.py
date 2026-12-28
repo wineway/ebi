@@ -90,6 +90,18 @@ def run(work):
     if lawful:
         return
 
+    # This closure owns a fresh buffer on each invocation. The additional
+    # allocation and free must occur between the two existing events.
+    main.write_text(source.replace(
+        "G = fun(V) -> F(V) end,",
+        "G = fun(V) -> {ok,B} = heap:zalloc(1), ebi_mem:free(B), F(V) end,"))
+    build("-O3")
+    atoms = inspect(out, ("-O3",))
+    host.link(work / "probe", out / "closures.o", work / "host.o",
+              flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
+    result = host.run(work / "probe", *atoms, "nested-alloc")
+    check(result == "450 observations\n", result)
+    main.write_text(source)
     saved = inventory(out)
     # This switch also turns off the private layout for option_input/2.
     build("--no-variant-layout", reject="E_LLVM_UNSUPPORTED")
@@ -99,9 +111,6 @@ def run(work):
          "bind_option:pure(fun twice/2), option_input(Flag, I)", "type mismatch"),
         ("wrap_result(Flag, T), result_input(Flag, I)",
          "bind_result:pure(fun above/1), result_input(Flag, I)", "type mismatch"),
-        ("G = fun(V) -> F(V) end,",
-         "G = fun(V) -> {ok,B} = heap:zalloc(1), ebi_mem:free(B), F(V) end,",
-         "local callback requires a resource or placement contract"),
         ("4 -> bind_option:pure(above(0));", "4 -> bind_option:pure(below(0));",
          "cannot merge different local callback targets"),
     ]

@@ -119,7 +119,9 @@ bool discardableArgument(const Node& e) {
     }
 }
 Ty callable(const Ty& t) {
-    return t && t->kind==K::Name && t->module=="ebi" && t->name=="once" ? t->args[0] : t;
+    auto inner = t;
+    while (inner && modeType(inner)) inner = inner->args[0];
+    return inner && inner->kind == K::Fun ? inner : t;
 }
 void freeTypes(const Ty& t,std::set<std::string>& vars) {
     if (t->kind==K::Var) vars.insert(t->name);

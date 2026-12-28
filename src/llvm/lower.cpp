@@ -505,11 +505,11 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
         // owners. Every failure in a later operand or entry check unwinds
         // it, and arguments() commits the handoff immediately before entry.
         bool unsupportedOperand = std::ranges::any_of(c.argumentCleanups, [](const auto& entry) {
-            const auto& plans = entry.second;
-            if (plans.size() != 1) return true;
-            const auto& plan = plans.front();
-            return !plan.exceptionOnly || !plan.path.empty() || !plan.existing.empty() ||
-                   !plan.forwarded.empty() || !plan.binding.empty();
+            // A tagged or tuple argument can carry several owners.
+            // Each has an SSA handle and its own acquisition condition.
+            return std::ranges::any_of(entry.second, [](const Cleanup& plan) {
+                return !plan.existing.empty() || !plan.forwarded.empty() || !plan.binding.empty();
+            });
         });
         if (unsupportedOperand || !c.boundCleanups.empty() ||
             (!c.pendingCleanups.empty() &&

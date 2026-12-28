@@ -623,7 +623,22 @@ Normal Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
     }
     if (literalError(node))
         return {};
+    const auto first = acquisitions.size();
     auto value = emitExpression(node, env, resultUsed);
+    if (value && first != acquisitions.size() && activeContract() &&
+        (node->op == Op::Call || node->op == Op::Apply)) {
+        // Exception edges already unwind their live owners. On a normal
+        // return, also end a borrowed temporary's lifetime before the
+        // next operand runs. Named operands have separate scope plans.
+        const auto& plans = activeContract()->argumentCleanups;
+        for (const auto& arg : node->args) {
+            auto it = plans.find(arg->valueId);
+            if (it == plans.end() || std::ranges::all_of(it->second, &Cleanup::exceptionOnly))
+                continue;
+            releaseLocals(first, *value);
+            break;
+        }
+    }
     if (value && !value->logical)
         value->logical = node->type;
     return value;

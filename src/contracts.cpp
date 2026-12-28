@@ -9,6 +9,7 @@
 #include "permissions.hpp"
 
 #include <algorithm>
+#include <iomanip>
 #include <sstream>
 
 namespace ebi {
@@ -208,12 +209,59 @@ std::string normalizedContract(const Function& f) {
            ") -> " + contractType(canonical(contract.output.type, true));
 }
 
+// The interface and the diagnostic dump use the same stable paths. A
+// callback returned through a field can still own a non-copyable capture
+// even when the call itself required only shared access, or never ran it.
+std::string closureContract(const Function& f) {
+    const auto& c = *f.contract;
+    std::ostringstream out;
+    auto fields = [&](const std::vector<unsigned>& path) {
+        for (auto i : path) out << ".field(" << i + 1 << ")";
+    };
+    if (c.callbacks) {
+        for (const auto& [slot, modes] : c.callbacks->access) {
+            out << "  access arg" << slot.parameter + 1;
+            fields(slot.fields);
+            for (auto mode : modes) out << " " << callbackAccessName(mode);
+            out << '\n';
+        }
+        for (const auto& [slot, n] : c.callbacks->calls) {
+            out << "  receives arg" << slot.parameter + 1;
+            fields(slot.fields);
+            out << " invoke=" << (n > 1 ? "many" : n ? "one" : "zero") << '\n';
+        }
+        for (const auto& route : c.callbacks->results) {
+            out << "  retains arg" << route.source.parameter + 1;
+            fields(route.source.fields);
+            out << " in result";
+            fields(route.fields);
+            out << (route.captured ? ".capture" : "") << '\n';
+        }
+    }
+    for (auto& result : c.closureResults) {
+        out << "  environment result";
+        for (const auto& field : result.path) {
+            if (field.tag) out << ".tag(" << std::quoted(*field.tag) << ")";
+            out << ".field(" << field.field + 1 << ")";
+        }
+        out << " storage=unique invoke=" << permissionName(result.invocation)
+            << " from " << std::quoted(result.source);
+        for (const auto& field : result.sourcePath) {
+            if (field.tag) out << ".tag(" << std::quoted(*field.tag) << ")";
+            out << ".field(" << field.field + 1 << ")";
+        }
+        out << '\n';
+    }
+    return out.str();
+}
+
 std::string dumpContract(const Function& f) {
     if (!f.contract) return {};
     auto& contract = *f.contract;
     std::ostringstream out;
     out << "  " << normalizedContract(f) << '\n';
-    for (auto& relation : permissionRelations(f))
+    out << closureContract(f);
+    for (auto& relation : contract.permissions)
         out << "  permission " << relation << '\n';
     for (size_t i = 0; i < contract.inputs.size(); ++i) {
         auto& param = contract.inputs[i];
@@ -261,6 +309,7 @@ void checkContracts(Program& program) {
         for (auto& t : f->sig->inputs) c->inputs.push_back(parameter(t));
         c->output = parameter(f->sig->output, true);
         c->callbacks = f->callbacks;
+        c->permissions = permissionRelations(*f);
         c->validateResult = f->exported &&
             (std::ranges::any_of(f->clauses, [](const Clause& clause) {
                 return !clause.body.empty() && clause.body.back()->origin;

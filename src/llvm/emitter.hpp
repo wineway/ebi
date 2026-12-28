@@ -2,6 +2,7 @@
 
 #include "ebi/stack_plan.hpp"
 #include "lower.hpp"
+#include "resource_specialization.hpp"
 #include "sequence_plan.hpp"
 #include "variant_abi.hpp"
 #include "variant_audit.hpp"
@@ -16,7 +17,6 @@ using V = llvm::Value;
 using T = llvm::Type;
 using Block = llvm::BasicBlock;
 using KeyedFunction = std::pair<std::string, Key>;
-bool inlineCallbackBody(const RuntimeFunction& function);
 bool listLookupBody(const std::string& module, const RuntimeFunction& function);
 bool indexedVector(const Ty& type);
 std::optional<uint64_t> vectorExtent(const Ty& type, const Loc& loc);
@@ -73,6 +73,9 @@ struct Value {
     // A planned single-use stage holds its evaluated callback and input
     // until the matching reduction. It cannot be converted to a native view.
     const RuntimeExpr* deferred{};
+    // A handle column synthesized for a missing alternative has no
+    // acquisition. Only the tag check can make this column unreachable.
+    bool inactiveHandle{};
     static Value bufferView(V* handle, V* start, V* size, bool writable) {
         Value result{BufferView, handle, false, size, {}, {}, start};
         result.writableBytes = writable;
@@ -100,6 +103,11 @@ using OnSuccess = llvm::function_ref<void(const Value&, Env&)>;
 struct LocalClosure {
     RuntimeNode source;
     std::map<unsigned, Value> captures;
+    const FunctionContract* contract{};
+    bool resources{}, consuming{};
+    // Bindings and projections into the static environment. Only the
+    // owned handle values participate in transfer and cleanup.
+    std::vector<std::pair<unsigned, std::vector<size_t>>> owned;
 };
 
 struct Definition {
@@ -272,6 +280,7 @@ class Emitter {
     void propagate(V* status, bool tagged, bool runtimeOnly = false);
     void failBlock(Block* failure, V* status);
     void release(const Owner& owner);
+    void releaseLocals(size_t first, const Value& result);
     void unwind();
     void stop(V* status);
     void discard(const RuntimeNode& node, const Value& result);
@@ -409,7 +418,9 @@ class Emitter {
     Normal listLookup(const RuntimeNode& node, Env& env);
     std::optional<Value> emitCallback(const RuntimeNode& node, Env& env, bool terminal);
     Normal callback(const RuntimeNode& node, Env& env) { return emitCallback(node, env, false); }
-    Normal applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env, bool tail,
+    void closureFields(Value& value);
+    void captureFields(LocalClosure& closure);
+    Normal applyClosure(const Value& receiver, const RuntimeNode& node, Env& env, bool tail,
                         bool terminal);
     void prepareCallback(const Values& inputs, bool tail, const Loc& loc);
     // An empty result means the call has already transferred control.

@@ -20,7 +20,7 @@ foreach(suite backend drops heap_updates maybe_names update_contracts initializa
         numeric_division llvm_numeric_division llvm_integer_division llvm_guards pattern_coverage llvm_patterns
         arrays slice_loans slice_intervals mutable_slices
         mutable_slice_interfaces generics
-        generic_resources payload_permissions tuple_expansion specialize derive)
+        generic_resources payload_permissions closure_permissions tuple_expansion specialize derive)
     ebi_test(${suite} "${suite}.py")
 endforeach()
 ebi_test(llvm_exception_values llvm_exception_values.py "${EBI_OBJDUMP}")
@@ -36,6 +36,9 @@ if(EBI_ENABLE_RUNTIME)
         "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(llvm_record_paths llvm_record_paths.py "${CMAKE_CXX_COMPILER}"
         "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_captures llvm_captures.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "$<TARGET_FILE:test_llvm_probe>"
+        "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(llvm_monad_maybe llvm_monad_maybe.py "${CMAKE_CXX_COMPILER}"
         "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${EBI_OBJDUMP}"
         "${CMAKE_EXE_LINKER_FLAGS}")

@@ -152,6 +152,24 @@ void Emitter::unwind() {
         release(*it);
 }
 
+void Emitter::releaseLocals(size_t first, const Value& result) {
+    for (size_t i = owners.size(); i; --i) {
+        const auto& held = owners[i - 1];
+        if (held.origin <= first)
+            continue;
+        auto carries = [&](this auto&& self, const Value& value) -> bool {
+            if ((value.kind == Value::Cell || value.kind == Value::Buffer) &&
+                held.names(value.data))
+                return true;
+            return std::ranges::any_of(value.fields, self);
+        };
+        if (carries(result))
+            continue;
+        release(held);
+        owners.erase(owners.begin() + i - 1);
+    }
+}
+
 // Branch-local cleanup preserves the original failure and the successful
 // path's compile-time ownership map.
 void Emitter::stop(V* status) {
@@ -188,6 +206,11 @@ void Emitter::discard(const RuntimeNode& term, const Value& result) {
                 actual = &actual->fields.at(part.field);
             else
                 reject(term->loc, "unsupported immediate resource projection");
+        }
+        if (actual->kind == Value::Callback && actual->closure) {
+            for (auto& field : actual->fields)
+                dropping.insert(field.data);
+            continue;
         }
         if ((actual->kind != Value::Buffer && actual->kind != Value::Cell) ||
             std::ranges::none_of(owners, [&](const auto& o) { return o.names(actual->data); }))

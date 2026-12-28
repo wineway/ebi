@@ -1,0 +1,157 @@
+"""PM28. Check real captures independently of callable and argument permissions."""
+
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from frontend_cases import executable
+
+EBI = executable(sys.argv[1])
+TYPES = """-module(reader).
+-type cell() :: ebi_heap:cell(u32()).
+-type cb() :: fun(() -> u32()).
+"""
+HELPERS = """-spec make(unique(cell())) -> cb().
+make(C) -> fun() -> ebi_heap:load(C) end.
+-spec run(cb()) -> u32().
+run(F) -> F().
+-spec relay(cb()) -> u32().
+relay(F) -> run(F).
+-spec twice(cb()) -> u32().
+twice(F) -> F(), F().
+-spec either(boolean(), cb()) -> u32().
+either(true,F) -> F();
+either(false,F) -> F().
+-spec keep(cb()) -> {saved,cb()}.
+keep(F) -> {saved,F}.
+-spec defer(cb()) -> cb().
+defer(F) -> fun() -> F() end.
+-spec clone(cb()) -> {cb(),cb()}.
+clone(F) -> {F,F}.
+-spec called(cb()) -> cb().
+called(F) -> F(), F.
+-spec drop(cb()) -> ok.
+drop(F) -> keep(F), ok.
+-spec call(fun((cb()) -> u32()), cb()) -> u32().
+call(F,G) -> F(G).
+-spec rec(boolean(),cb()) -> u32().
+rec(false,F) -> F();
+rec(true,F) -> rec(false,F).
+-spec listen(borrow(cb())) -> u32().
+listen(F) -> F().
+-spec forward(cb()) -> u32().
+forward(F) -> listen(F).
+-spec use(unique(cell())) -> u32().
+use(C) ->
+"""
+READ = "F = fun() -> ebi_heap:load(C) end, "
+WRITE = "F = fun() -> ebi_heap:store(C,2), ebi_heap:load(C) end, "
+TAKE = "F = fun() -> ebi_heap:take(C) end, "
+MOVED = "E_USE_AFTER_MOVE"
+CONFLICT = "E_BORROW_CONFLICT"
+
+
+def check(text, code=None, *opts):
+    source = root / "reader.ebi"
+    source.write_text(TYPES + text + "\n")
+    p = subprocess.run([EBI, "check", source, "--dump-core", *opts], text=True, cwd=root,
+                       capture_output=True, timeout=30)
+    assert p.returncode == (code is not None), (text, code, p.stdout[-750:], p.stderr)
+    if code:
+        assert code in p.stderr and "reader.ebi:" in p.stderr, (text, code, p.stderr)
+    return p.stdout
+
+
+def permissions():
+    for fixed in ("cell()", "borrow(cell())", "borrow_mut(cell())", "unique(cell())"):
+        reader = f"-spec f({fixed}) -> cb().\nf(C) -> fun() -> ebi_heap:load(C) end."
+        writer = (f"-spec f({fixed}) -> fun((u32()) -> ok).\n"
+                  "f(C) -> fun(X) -> ebi_heap:store(C,X) end.")
+        if fixed.startswith("unique"):
+            assert 'storage=unique invoke=borrow from "argument 1"' in check(reader)
+            assert 'storage=unique invoke=borrow_mut from "argument 1"' in check(writer)
+        else:
+            check(reader, "E_RESOURCE_CAPTURE")
+            check(writer, "E_RESOURCE_CAPTURE" if "mut" in fixed else "E_PERMISSION")
+        check(f"-spec f({fixed}) -> u32().\nf(C) -> " + READ + "F().")
+        check(f"-spec f({fixed}) -> u32().\nf(C) -> " + TAKE + "F().",
+              None if "unique" in fixed else "E_PERMISSION")
+    check("""-spec combine(unique(cell()),cell()) -> cb().
+combine(A,B) -> fun() -> ebi_heap:load(A),ebi_heap:load(B) end.""", "E_RESOURCE_CAPTURE")
+    check("""-export([unsafe/1]).
+-spec unsafe(u32()) -> cb().
+unsafe(N) -> {ok,C} = heap:new(N), fun() -> ebi_heap:load(C) end.""", "E_RESOURCE_CAPTURE")
+    check("""-spec keep(cb()) -> {saved,cb()}.
+keep(F) -> {saved,F}.
+-spec pass(borrow(cb())) -> {saved,cb()}.
+pass(F) -> keep(F).""", "E_PERMISSION")
+    check("""-spec nested(unique(cell())) -> cb().
+nested(C) -> F = fun() -> ebi_heap:load(C) end, fun() -> F() end.""")
+    check("""-spec lost(unique(cell())) -> cb().
+lost(C) -> F = fun() -> ebi_heap:load(C) end,
+           G = fun() -> ebi_heap:load(C) end, F(), G.""", MOVED)
+
+
+def returned_fields():
+    library = """-export_ebi([wrap/1]).
+-type pair() :: {pair,cell(),cell()}.
+-spec make(unique(cell())) -> cb().
+make(C) -> fun() -> ebi_heap:load(C) end.
+-spec wrap(unique(pair())) -> {saved,cb()}.
+wrap({pair,A,B}) -> {saved,make(A)}.
+"""
+    ifc = root / "lib" / "reader.ebii"
+    check(library, None, "--emit-interface", "-o", ifc.parent)
+    assert b'environment result.tag("saved").field(2) storage=unique invoke=borrow' in ifc.read_bytes()
+    assert b'from "argument 1".tag("pair").field(2)' in ifc.read_bytes()
+    check(library.replace("make(A)", "make(B)"), "E_INTERFACE_CONTRACT", "--require-interface", ifc)
+    check(library.replace("A", "Left"), None, "--require-interface", ifc)
+
+
+def uses():
+    for prefix, body, error in (
+        (READ, "F(), ebi_heap:take(C)", None),
+        (READ, "ebi_heap:take(C), F()", MOVED),
+        (READ, "G = F, ebi_heap:store(C,2), G()", CONFLICT),
+        (READ, "G = fun() -> F() end, G(), G(), ebi_heap:take(C)", None),
+        (READ, "G = fun() -> F() end, ebi_heap:store(C,2), G()", CONFLICT),
+        (READ, "G = defer(F), ebi_heap:take(C), G()", MOVED),
+        (READ, "{A,B} = clone(F), A(), B(), ebi_heap:take(C)", None),
+        (READ, "listen(F), forward(F), ebi_heap:take(C)", None),
+        (WRITE, "ebi_heap:load(C), F()", CONFLICT),
+        (WRITE, "relay(F), F(), twice(F), ebi_heap:take(C)", None),
+        (WRITE, "{A,B} = clone(F), A(), B()", "E_COPY"),
+        (WRITE, "forward(F)", "E_PERMISSION"),
+        (TAKE, "relay(F), F()", MOVED),
+        (TAKE, "ebi_heap:load(C)", MOVED),
+        (TAKE, "twice(F)", "E_ONCE"),
+        (TAKE, "{saved,G} = keep(F), G()", None),
+        (TAKE, "{saved,G} = keep(F), F()", MOVED),
+        (TAKE, "G = fun() -> F() end, G(), F()", MOVED),
+        (TAKE, "G = fun() -> F() end, G(), G()", MOVED),
+        (TAKE, "G = defer(F), G(), G()", MOVED),
+        (TAKE, "G = called(F), G()", "E_ONCE"),
+        (TAKE, "either(false,F)", None),
+        (TAKE, "rec(true,F)", None),
+        (TAKE, "call(fun run/1,F)", None),
+        (TAKE, "call(fun twice/1,F)", "E_ONCE"),
+        (TAKE, "call(fun run/1,F), F()", MOVED),
+        (TAKE, "try F() catch _:_ -> F() end", MOVED),
+        (TAKE, "try F() after F() end", MOVED),
+        (TAKE, "listen(F)", "E_PERMISSION"),
+        ("F = make(C), ", "relay(F), F()", None),
+        ("F = make(C), ", "{saved,G} = keep(F), run(G), G()", None),
+        ("F = make(C), ", "{saved,G} = keep(F), run(G), F()", MOVED),
+        ("F = make(C), ", "{A,B} = clone(F), A(), B()", "E_COPY"),
+        ("F = make(C), ", "A = called(F), A()", None),
+        ("F = make(C), ", "drop(F), F()", MOVED),
+    ):
+        check(HELPERS + "    " + prefix + body + ".", error)
+
+
+with TemporaryDirectory(prefix="ebi-closure-") as tmp:
+    root = Path(tmp)
+    permissions()
+    returned_fields()
+    uses()

@@ -126,7 +126,9 @@ ordinary() ->
         ("opaque output", "hide(B), ok.\n-spec hide(unique(A)) -> term().\nhide(X) -> X.", "E_RESOURCE_ESCAPE"),
         ("indirect callback", "G = fun id/1, G(B), ok.", None),
         ("indirect old owner", "G = fun id/1, G(B), discard(B).", "E_USE_AFTER_MOVE"),
-        ("captured", "discard(fun() -> ebi_mem:freeze(B) end).", "E_RESOURCE_CAPTURE"),
+        ("discarded closure", "discard(fun() -> ebi_mem:freeze(B) end).", None),
+        ("discarded capture", "discard(fun() -> ebi_mem:freeze(B) end), discard(B).",
+         "E_USE_AFTER_MOVE"),
     ]:
         check(name, USE + use, code)
 

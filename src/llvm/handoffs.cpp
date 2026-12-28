@@ -64,8 +64,16 @@ V* Emitter::transfer(const Value& value, const Loc& loc, V* physical, std::strin
     if (!handle && value.kind != Value::Bytes)
         return physical;
     auto owns = [&](const Owner& held) { return held.names(value.data); };
-    if (std::ranges::none_of(owners, owns))
+    if (std::ranges::none_of(owners, owns)) {
+        // A statically absent variant arm contains an inert zero column.
+        // No source operation or ABI parameter can construct this handle.
+        // The tag check excludes this edge before any observation.
+        auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value.data);
+        if (handle && value.inactiveHandle && physical == value.data && constant &&
+            constant->isZero())
+            return physical;
         reject(loc, "cannot transfer a borrowed value or an untracked native allocation");
+    }
     if (handle) {
         if (physical != value.data || !physical->getType()->isIntegerTy(64))
             lost(loc, "handle or representation changed at handoff");

@@ -56,6 +56,24 @@ struct ParameterContract {
 
 struct UpdateRelation;
 
+// One field of a statically known closure environment. Storage is
+// acquired when the closure is built. Invocation has its own convention.
+struct ResourceCapture {
+    unsigned binding;
+    Path path;
+    Permission storage, invocation;
+    ResourceId resource;
+    bool operator==(const ResourceCapture&) const = default;
+};
+struct ClosureResult {
+    Path path;
+    Permission invocation;
+    std::string source;
+    size_t parameter{}; // one-based input, zero denotes a local producer
+    Path sourcePath;
+    auto operator<=>(const ClosureResult&) const = default;
+};
+
 struct FunctionContract {
     static constexpr unsigned version = 2;
     std::vector<ParameterContract> inputs;
@@ -70,6 +88,9 @@ struct FunctionContract {
     // A write may retain logical identity without being a direct transfer.
     std::shared_ptr<const UpdateRelation> update;
     std::shared_ptr<const CallbackContract> callbacks;
+    std::map<unsigned, std::vector<ResourceCapture>> captures;
+    std::set<ClosureResult> closureResults;
+    std::set<std::string> permissions;
     std::vector<ResourceEvent> events;
     // Before ownership is committed, an older interface must see only
     // complete initialized buffers. Call sites are local to this program.
@@ -93,4 +114,5 @@ struct OwnerFlow;
 void checkOwnership(const Function& f, OwnerFlow& flow, const LocalResults& locals);
 std::string normalizedContract(const Function& f);
 std::string dumpContract(const Function& f);
+std::string closureContract(const Function& f);
 } // namespace ebi

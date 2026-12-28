@@ -33,6 +33,12 @@ std::set<KeyedFunction> dependencies(const RuntimeFunction& fn,
 bool retained(const RuntimeFunction& fn) {
     if (fn.requested)
         return true;
+    // A fixed resource in one arm can give the generic template cleanup
+    // events. Only its concrete instances have a native data layout.
+    if (!fn.instance &&
+        (contains(fn.output, K::Var) ||
+         std::ranges::any_of(fn.inputs, [](const Ty& t) { return contains(t, K::Var); })))
+        return false;
     // The source checker has already discharged purity and totality. A
     // private callback can therefore specialize at its checked use sites,
     // even with --no-inline. Native checks still need the original symbol.

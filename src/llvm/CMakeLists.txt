@@ -8,7 +8,7 @@ add_library(ebi_llvm STATIC backend.cpp binding.cpp runtime_binding.cpp link_cod
     stack_contracts.cpp receive.cpp exceptions.cpp computation.cpp waiters.cpp wait_callbacks.cpp continuation.cpp resident.cpp invoke.cpp selection.cpp
     host_integer.cpp list_lookup.cpp index_vectors.cpp sequences.cpp sequence_plan.cpp cell_segments.cpp processes.cpp
     cpu_dispatch.cpp entry_contracts.cpp lto_batch.cpp lto_engine.cpp pgo_engine.cpp
-    variant_abi.cpp variant_audit.cpp callback_variants.cpp variant_values.cpp variant_calls.cpp variant_fusion.cpp)
+    variant_abi.cpp variant_audit.cpp callback_variants.cpp closure_fields.cpp variant_values.cpp variant_calls.cpp variant_fusion.cpp)
 if(EBI_ENABLE_RUNTIME)
     target_compile_definitions(ebi_llvm PRIVATE EBI_WITH_RUNTIME=1)
     if(EBI_ENABLE_GC)

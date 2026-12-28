@@ -147,19 +147,7 @@ Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& input
         // New owners belong to this arm until it hands them to its result.
         // The checked matcher has already excluded owners of other tags.
         // A producer's success flag still guards its destructor on failure.
-        for (size_t i = owners.size(); i; --i) {
-            const auto& held = owners[i - 1];
-            if (held.origin <= firstLocal) continue;
-            auto carries = [&](this auto&& self, const Value& value) -> bool {
-                if ((value.kind == Value::Cell || value.kind == Value::Buffer) &&
-                    held.names(value.data))
-                    return true;
-                return std::ranges::any_of(value.fields, self);
-            };
-            if (carries(*result)) continue;
-            release(held);
-            owners.erase(owners.begin() + i - 1);
-        }
+        releaseLocals(firstLocal, *result);
         paths.push_back(owners);
         exits.push_back(b.GetInsertBlock());
         results.push_back(std::move(*result));

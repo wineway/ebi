@@ -57,6 +57,7 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
             auto raw = base(field);
             Value v{heapCell(raw) ? Value::Cell : Value::Buffer, b.getInt64(0), false, nullptr, raw};
             v.writableBytes = true;
+            v.inactiveHandle = true;
             return v;
         }
         if (field->kind == K::Fun)
@@ -186,6 +187,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         if (item.kind == Value::Cell || item.kind == Value::Buffer) {
             auto v = item;
             v.data = b.getInt64(0);
+            v.inactiveHandle = true;
             return v;
         }
         if (item.kind == Value::Callback)
@@ -232,8 +234,8 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
             }))
             return *target;
 
-        auto closure = std::make_shared<LocalClosure>();
-        closure->source = target->closure->source;
+        auto closure = std::make_shared<LocalClosure>(*target->closure);
+        closure->captures.clear();
         for (const auto& [binding, field] : target->closure->captures) {
             Values column;
             for (const auto& item : values)
@@ -243,6 +245,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         }
         auto result = *target;
         result.closure = std::move(closure);
+        closureFields(result);
         return result;
     }
     if (all(Value::Cell) || all(Value::Buffer)) {
@@ -253,6 +256,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
                 reject(loc, "different resource types on selection edges");
             same &= value.data == first.data;
             joined.writableBytes &= value.writableBytes;
+            joined.inactiveHandle &= value.inactiveHandle;
         }
         if (!same) {
             auto* phi = b.CreatePHI(b.getInt64Ty(), values.size(), "selection.handle");
@@ -262,8 +266,12 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         }
         return joined;
     }
+    // A single success does not imply an atom failure convention. A
+    // consumer can still match the declared error payload on another arm.
+    const bool ownedSum =
+        expected && expected->kind == K::Union && resourceType(expected) && !statusUnion(expected);
     if (values.size() == 1 && (variantLayouts || specialized()))
-        return first;
+        return ownedSum ? asVariant(first, expected, loc) : first;
 
     if (tupleScope && all(Value::Bytes)) {
         auto* data = b.CreatePHI(b.getPtrTy(), values.size(), "tuple.bytes");
@@ -384,7 +392,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
 
     // The status and payload are separate SSA components. A failed bind
     // never brings a success payload of the old type into the new join.
-    if ((variantLayouts || specialized() || contextual) && all(Value::Result)) {
+    if (!ownedSum && (variantLayouts || specialized() || contextual) && all(Value::Result)) {
         Values statuses;
         const Value* exemplar{};
         for (const auto& value : values) {

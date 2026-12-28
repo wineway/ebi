@@ -145,7 +145,8 @@ def negative():
         ("E_USE_AFTER_MOVE", allocator + "A = C, ebi_heap:take(C), ebi_heap:load(A), ok."),
         ("E_USE_AFTER_MOVE", allocator + "ebi_heap:free(C), ebi_heap:free(C)."),
         ("E_USE_AFTER_MOVE", allocator + "maybe ok ?= ebi_heap:free(C), ok end, ebi_heap:free(C)."),
-        ("E_RESOURCE_CAPTURE", allocator + "F = fun() -> ebi_heap:load(C) end, F(), ok."),
+        ("E_USE_AFTER_MOVE", allocator + "F = fun() -> ebi_heap:load(C) end, "
+                             "ebi_heap:take(C), F(), ok."),
         ("E_RESOURCE_SEND", counter + "self() ! {msg,C}, ok."),
         ("E_RESOURCE_ESCAPE", f"-spec f({owned}) -> term().\nf(C) -> {{hidden,C}}."),
         ("E_EXPORT_RESOURCE", "-export([f/1]).\n" + counter + "ebi_heap:free(C)."),
@@ -242,6 +243,12 @@ def positive():
              "bindings.ebi", "cells.ebi", "conditionals.ebi",
              "move_set.ebi", "renewset.ebi", "readback.ebi", "update_paths.ebi", "maybe_forms.ebi",
              "maybe_order.ebi"]
+    (root / "reader.ebi").write_text("""-module(reader).
+-spec f(u8()) -> {u8(), u8()}.
+f(N) -> {ok,C} = ebi_heap:alloc(N), F = fun() -> ebi_heap:load(C) end,
+        X = F(), Y = ebi_heap:take(C), {X, Y}.
+""")
+    files.append("reader.ebi")
     for src in CASES.glob("*.ebi"):
         shutil.copy(src, root)
     for opts in ([], ["--no-normalization-cache"]):

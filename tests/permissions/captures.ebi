@@ -1,0 +1,175 @@
+-module(captures).
+-export([reader/1, writer/1, mixed/2, keep_take/1, borrowed/1, unused/1,
+         conditional/2, ignored/1, deferred/1, unwind/1, nested/1, temporary/1,
+         before_entry/1, make_late/1, chain/1, delayed_run/1, fields/1]).
+-type cell() :: ebi_heap:cell(u32()).
+-type cb() :: fun(() -> u32()).
+
+-spec run(cb()) -> u32().
+run(F) -> F().
+-spec relay(cb()) -> u32().
+relay(F) -> run(F).
+-spec keep(cb()) -> {saved,cb()}.
+keep(F) -> {saved,F}.
+-spec defer(cb()) -> cb().
+defer(F) -> fun() -> F() end.
+-spec optional(boolean(), cb()) -> u32().
+optional(true, F) -> F();
+optional(false, _) -> 0.
+-spec discard(cb()) -> ok.
+discard(_) -> ok.
+-spec later(cb(), u32()) -> u32().
+later(F, _) -> F().
+
+-spec make_reader(unique(cell())) -> cb().
+make_reader(C) -> fun() -> ebi_heap:load(C) end.
+-spec make_writer(unique(cell())) -> fun((u32()) -> ok).
+make_writer(C) -> fun(V) -> ebi_heap:store(C,V) end.
+
+-spec reader(u32()) -> u32().
+reader(N) ->
+    {ok,C} = heap:new(N),
+    F = make_reader(C),
+    A = relay(F),
+    {saved,G} = keep(F),
+    A = G(),
+    A.
+
+-spec writer(u32()) -> u32().
+writer(N) ->
+    {ok,C} = heap:new(N),
+    F = make_writer(C),
+    ok = F(1),
+    ok = F(N),
+    N.
+
+-spec borrowed(u32()) -> u32().
+borrowed(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> ebi_heap:load(C) end,
+    N = relay(F),
+    N = F(),
+    ebi_heap:take(C).
+
+-spec mixed(boolean(), u32()) -> u32().
+mixed(Flag,N) ->
+    {ok,A} = heap:new(N),
+    {ok,B} = heap:new(N),
+    {ok,C} = heap:new(N),
+    F = fun() ->
+        V = ebi_heap:load(A),
+        ok = ebi_heap:store(B,V),
+        ebi_heap:take(C)
+    end,
+    X = optional(Flag,F),
+    N = ebi_heap:take(B),
+    N = ebi_heap:take(A),
+    X.
+
+-spec keep_take(u32()) -> u32().
+keep_take(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> ebi_heap:take(C) end,
+    {saved,G} = keep(F),
+    relay(G).
+
+-spec conditional(boolean(), u32()) -> u32().
+conditional(Flag,N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> case Flag of true -> ebi_heap:take(C); false -> ebi_heap:load(C) end end,
+    run(F).
+
+-spec unused(u32()) -> u32().
+unused(N) ->
+    {ok,C} = heap:new(N),
+    _F = make_reader(C),
+    N.
+
+-spec ignored(u32()) -> u32().
+ignored(N) ->
+    {ok,C} = heap:new(N),
+    discard(fun() -> ebi_heap:take(C) end),
+    {ok,D} = heap:new(N),
+    ebi_heap:take(D).
+
+-spec deferred(u32()) -> u32().
+deferred(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> ebi_heap:take(C) end,
+    G = defer(F),
+    G().
+
+-spec unwind(u32()) -> u32().
+unwind(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> 1 div N, ebi_heap:take(C) end,
+    run(F).
+
+-spec nested(u32()) -> u32().
+nested(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> ebi_heap:load(C) end,
+    G = fun() -> F() end,
+    G(), G(),
+    ebi_heap:take(C).
+
+-spec temporary(u32()) -> u32().
+temporary(N) ->
+    {ok,C} = heap:new(N),
+    N = relay(make_reader(C)),
+    {ok,D} = heap:new(N),
+    N = (make_reader(D))(),
+    {ok,E} = heap:new(N),
+    ebi_heap:take(E).
+
+-spec before_entry(u32()) -> u32().
+before_entry(N) ->
+    {ok,C} = heap:new(N),
+    later(fun() -> ebi_heap:take(C) end, 1 div N).
+
+-spec make_late(u32()) -> u32().
+make_late(N) ->
+    {ok,C} = heap:new(N),
+    F = make_reader(C),
+    1 div N,
+    F().
+
+-spec keep_drop(cb()) -> ok.
+keep_drop(F) -> keep(F), ok.
+-spec bridge(cb()) -> u32().
+bridge(F) -> {saved,G} = keep(F), G().
+-spec route(fun((cb()) -> u32()),cb()) -> u32().
+route(H,F) -> H(F).
+-spec chain(u32()) -> u32().
+chain(N) ->
+    {ok,C} = heap:new(N),
+    F = make_reader(C),
+    keep_drop(F),
+    {ok,D} = heap:new(N),
+    N = bridge(make_reader(D)),
+    {ok,T} = heap:new(N),
+    route(fun run/1,fun() -> ebi_heap:take(T) end).
+-spec delayed(unique(cell())) -> cb().
+delayed(C) ->
+    F = fun() -> ebi_heap:load(C) end,
+    fun() -> F() end.
+-spec delayed_run(u32()) -> u32().
+delayed_run(N) ->
+    {ok,C} = heap:new(N),
+    F = delayed(C),
+    F(), F().
+-record(r, {a :: cell(), b :: cell(), c :: cell()}).
+-spec fields(u32()) -> u32().
+fields(N) ->
+    {ok,A} = heap:new(N),
+    {ok,B} = heap:new(N),
+    {ok,C} = heap:new(N),
+    R = #r{a=A,b=B,c=C},
+    F = fun() ->
+        X = ebi_heap:load(R#r.a),
+        ok = ebi_heap:store(R#r.b,X),
+        ebi_heap:take(R#r.c)
+    end,
+    N = run(F),
+    N = ebi_heap:take(B),
+    ebi_heap:take(A).

@@ -35,23 +35,123 @@ struct Site {
     std::map<const llvm::BasicBlock*, const llvm::CallBase*> blocks;
 };
 
-void collect(std::map<SitePath, Site>& sites, const RuntimeClauses& clauses, const std::string& name,
-             unsigned wordBits, const Expansions& expanded, const SitePath& path = {},
-             bool inAfter = false, std::vector<SitePath> releases = {}) {
-    auto at = [&](unsigned id) {
+// Reconstruct which checked body executes at each Apply. A Lambda only
+// captures its lexical environment here. Counting its operations at the
+// definition would miss repeated calls and invent work when it is skipped.
+struct Callable {
+    const RuntimeExpr* body{};
+    std::map<unsigned, Callable> fields;
+
+    bool empty() const { return !body && fields.empty(); }
+    void merge(const Callable& other) {
+        if (other.body)
+            body = other.body;
+        for (auto& [i, field] : other.fields)
+            fields[i].merge(field);
+    }
+    Callable get(unsigned i) const {
+        auto it = fields.find(i);
+        return it == fields.end() ? Callable{} : it->second;
+    }
+};
+
+using Scope = std::map<unsigned, Callable>;
+struct Trace {
+    std::map<SitePath, Site>& sites;
+    std::string name;
+    unsigned wordBits;
+    const Expansions& expanded;
+    SitePath path;
+    std::set<std::pair<unsigned, unsigned>> expanding;
+    std::vector<SitePath> releases;
+
+    SitePath at(unsigned id) const {
         auto key = path;
         key.push_back(id);
         return key;
-    };
-    auto visit = [&](auto&& self, const RuntimeNode& e, bool finalizer) -> void {
-        if (e->op == Op::Call && e->target && !e->target->external) {
-            auto callee = expanded.find({e->target->module, e->target->key});
-            if (callee != expanded.end()) {
-                if (std::ranges::contains(path, e->valueId))
-                    fail(e->loc, "E_CELL_ARTIFACT: recursive resource expansion");
-                collect(sites, callee->second->clauses, name, wordBits, expanded, at(e->valueId),
-                        finalizer, releases);
+    }
+
+    void bind(const RuntimeNode& pat, const Callable& arg, Scope& env) {
+        if (arg.empty())
+            return;
+        if (pat->op == Op::Var && pat->binding) {
+            if (!pat->type || contains(pat->type, K::Fun) || contains(pat->type, K::Var) ||
+                pat->type->kind == K::Any)
+                env[pat->binding].merge(arg);
+        } else if (pat->op == Op::Match) {
+            for (auto& item : pat->args)
+                bind(item, arg, env);
+        } else if (pat->op == Op::Tuple) {
+            for (unsigned i = 0; i < pat->args.size(); ++i)
+                bind(pat->args[i], arg.get(i), env);
+        }
+    }
+
+    Callable rows(const RuntimeClauses& clauses, const std::vector<Callable>& inputs,
+                  const Scope& outer, bool finalizer, const RuntimeExpr* join = nullptr,
+                  Scope* published = nullptr) {
+        Callable result;
+        for (size_t n = 0; n < clauses.size(); ++n) {
+            auto& row = clauses[n];
+            auto env = outer;
+            for (size_t i = 0; i < std::min(inputs.size(), row.patterns.size()); ++i)
+                bind(row.patterns[i], inputs[i], env);
+            Callable last;
+            for (auto& e : row.body)
+                last = evaluate(e, env, finalizer);
+            result.merge(last);
+            if (join && published) {
+                for (auto& item : join->merges)
+                    if (auto it = item.inputs.find(n); it != item.inputs.end())
+                        (*published)[item.binding].merge(env[it->second]);
             }
+        }
+        return result;
+    }
+
+    Callable invoke(const RuntimeNode& e, const Callable& receiver, std::vector<Callable> operands,
+                    bool finalizer) {
+        const RuntimeClauses* clauses{};
+        Scope env;
+        auto* ref = e->op == Op::Apply ? receiver.body : e.get();
+        if (!ref)
+            return {};
+        if (ref->op == Op::Lambda) {
+            clauses = &ref->clauses;
+            env = receiver.fields;
+        } else if (ref->target && !ref->target->external) {
+            auto callee = expanded.find({ref->target->module, ref->target->key});
+            if (callee == expanded.end())
+                return {};
+            clauses = &callee->second->clauses;
+        } else
+            return {};
+        // Nested binds can invoke different continuations at the same
+        // static Apply in bind/2. A cycle also requires the same target.
+        auto frame = std::pair{e->valueId, ref->valueId};
+        if (!expanding.insert(frame).second)
+            fail(e->loc, "E_CELL_ARTIFACT: recursive resource expansion");
+        path.push_back(e->valueId);
+        auto result = rows(*clauses, operands, env, finalizer);
+        path.pop_back();
+        expanding.erase(frame);
+        return result;
+    }
+
+    Callable evaluate(const RuntimeNode& e, Scope& env, bool finalizer) {
+        if (e->op == Op::Var)
+            return env.contains(e->binding) ? env.at(e->binding) : Callable{};
+        if (e->op == Op::Ref || e->op == Op::Lambda) {
+            Callable result{e.get()};
+            for (auto id : e->captures)
+                if (env.contains(id))
+                    result.fields.emplace(id, env.at(id));
+            return result;
+        }
+        if (e->op == Op::Match) {
+            auto value = evaluate(e->args[1], env, finalizer);
+            bind(e->args[0], value, env);
+            return value;
         }
         if (e->op == Op::Call && !e->target && e->module == "ebi_heap") {
             auto t = heapPayload(e->type, e->args.front()->type, e->text == "alloc");
@@ -75,20 +175,43 @@ void collect(std::map<SitePath, Site>& sites, const RuntimeClauses& clauses, con
                 first->text == "free" && first->args.front()->op == Op::Var)
                 release = first->valueId;
         }
+        std::vector<Callable> args;
         for (size_t i = 0; i < e->args.size(); ++i) {
             if (release && i < 2)
                 releases.push_back(at(release));
-            self(self, e->args[i], finalizer || (e->op == Op::Try && i == 2));
+            args.push_back(evaluate(e->args[i], env, finalizer || (e->op == Op::Try && i == 2)));
             if (release && i < 2)
                 releases.pop_back();
         }
-        if (!e->clauses.empty())
-            collect(sites, e->clauses, name, wordBits, expanded, path, finalizer, releases);
-    };
-    for (auto& clause : clauses)
-        for (auto& e : clause.body)
-            visit(visit, e, inAfter);
-}
+        if (e->op == Op::Call && e->target)
+            return invoke(e, {}, std::move(args), finalizer);
+        if (e->op == Op::Apply) {
+            auto receiver = std::move(args.front());
+            args.erase(args.begin());
+            return invoke(e, receiver, std::move(args), finalizer);
+        }
+        if (e->op == Op::Tuple) {
+            Callable result;
+            for (unsigned i = 0; i < args.size(); ++i)
+                if (!args[i].empty())
+                    result.fields.emplace(i, std::move(args[i]));
+            return result;
+        }
+        if (e->op == Op::Call && !e->target && e->text == "element" && args.size() == 2 &&
+            e->args[0]->type && e->args[0]->type->kind == K::Integer) {
+            auto index = lower(e->args[0]->type);
+            if (index && *index > 0 && index->fits_uint_p())
+                return args[1].get(index->get_ui() - 1);
+        }
+        if (e->op == Op::Block && !args.empty())
+            return std::move(args.back());
+        if (!e->clauses.empty()) {
+            auto outer = env;
+            return rows(e->clauses, args, outer, finalizer, e.get(), &env);
+        }
+        return {};
+    }
+};
 
 // A finalizer is emitted on the normal continuation and on unwind edges.
 // The copies for a single syntactic operation must be mutually exclusive.
@@ -208,13 +331,14 @@ bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool opti
     Expansions expanded;
     for (auto& module : program.modules)
         for (auto& fn : module.functions)
-            if (specializeResource(fn))
+            if (specializeResource(fn) || (!fn.exported && !fn.requested && inlineCallbackBody(fn)))
                 expanded.emplace(std::pair{module.name, fn.key}, &fn);
     std::map<SitePath, Site> sites;
     for (auto& module : program.modules)
         for (auto& fn : module.functions)
-            if (!specializeResource(fn))
-                collect(sites, fn.clauses, symbol(module.name, fn.key), program.wordBits, expanded);
+            if (!expanded.contains({module.name, fn.key}))
+                Trace{sites, symbol(module.name, fn.key), program.wordBits, expanded}.rows(
+                    fn.clauses, {}, {}, false);
     std::set<Format> formats;
     for (auto& [_, site] : sites)
         formats.insert(site.format);
