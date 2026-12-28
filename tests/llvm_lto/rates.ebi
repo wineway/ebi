@@ -1,0 +1,8 @@
+-module(rates).
+-export([base/1, square/1]).
+
+-spec base(u16()) -> u32().
+base(Units) -> Units * 3 + 7.
+
+-spec square(f32()) -> f32().
+square(Amount) -> Amount * Amount.

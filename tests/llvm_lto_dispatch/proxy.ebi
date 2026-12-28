@@ -1,0 +1,7 @@
+-module(proxy).
+-export([sum/1]).
+
+%% The checked import brings in a private copy of a verified foreign loop.
+%% The public dispatch query for this loop belongs to wide alone.
+-spec sum(slice(u32())) -> {ok, u64()} | {error, overflow}.
+sum(Values) -> wide:fold(Values, 0, 0).

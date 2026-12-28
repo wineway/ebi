@@ -1,0 +1,21 @@
+-module(wide).
+-export([charge/1]).
+-export_ebi([fold/3]).
+
+-spec charge(slice(u32())) -> {ok, u64()} | {error, overflow}.
+charge(Values) ->
+    case fold(Values, 0, 0) of
+        {ok, Total} -> {ok, peer:cost(Total)};
+        {error, overflow} -> {error, overflow}
+    end.
+
+-spec fold(slice(u32()), non_neg_integer(), u64()) -> {ok, u64()} | {error, overflow}.
+fold(Values, I, Acc) ->
+    case ebi_slice:at(Values, I) of
+        {error, bounds} -> {ok, Acc};
+        {ok, X} ->
+            case ebi_num:checked(u64, Acc + X) of
+                {ok, Sum} -> fold(Values, I + 1, Sum);
+                {error, overflow} -> {error, overflow}
+            end
+    end.

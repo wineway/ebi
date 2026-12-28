@@ -1,0 +1,8 @@
+-module(shop).
+-export([total/1, square/1]).
+
+-spec total(u16()) -> u64().
+total(Units) -> rates:base(Units) + 5.
+
+-spec square(f32()) -> f32().
+square(Amount) -> rates:square(Amount).

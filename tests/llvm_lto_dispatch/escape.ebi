@@ -1,0 +1,5 @@
+-module(escape).
+-export([charge/1]).
+
+-spec charge(slice(u32())) -> {ok, u64()} | {error, overflow}.
+charge(Values) -> wide:charge(Values).

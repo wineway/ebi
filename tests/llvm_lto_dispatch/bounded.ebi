@@ -1,0 +1,21 @@
+-module(bounded).
+-export([charge/1]).
+
+%% At 258 bytes the original checked loop can either succeed or reject.
+-spec charge(slice(u8())) -> {ok, u64()} | {error, overflow}.
+charge(Values) ->
+    case count(Values, 0, 0) of
+        {ok, Total} -> {ok, peer:cost(Total)};
+        {error, overflow} -> {error, overflow}
+    end.
+
+-spec count(slice(u8()), non_neg_integer(), u16()) -> {ok, u16()} | {error, overflow}.
+count(Values, I, Acc) ->
+    case ebi_slice:at(Values, I) of
+        {error, bounds} -> {ok, Acc};
+        {ok, X} ->
+            case ebi_num:checked(u16, X + Acc) of
+                {ok, Sum} -> count(Values, I + 1, Sum);
+                {error, overflow} -> {error, overflow}
+            end
+    end.

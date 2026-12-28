@@ -1,0 +1,8 @@
+-module(peer).
+-export([cost/1, round_step/3]).
+
+-spec cost(u64()) -> u64().
+cost(Total) -> Total div 3 + 11.
+
+-spec round_step(f32(), f32(), f32()) -> f32().
+round_step(A, B, C) -> A * B + C.

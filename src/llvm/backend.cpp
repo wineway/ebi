@@ -2,6 +2,7 @@
 #include "ebi/contracts.hpp"
 #include "entry_contracts.hpp"
 #include "lower.hpp"
+#include "lto_batch.hpp"
 #include "stack_contracts.hpp"
 #include "stack_variants.hpp"
 #ifdef EBI_NATIVE_BINDINGS
@@ -45,6 +46,7 @@ struct Plan final : TargetPlan {
     bool ir{}, assembly{}, layout{}, allocation{}, optimization{}, versionLoops{true}, stack{}, cells{};
     bool standalone{};
     bool fixedEntries{};
+    std::string lto;
     std::optional<uint64_t> noGcBudget;
     std::string cpu{"x86-64"};
     std::string features;
@@ -120,8 +122,9 @@ void writeIr(const llvm::Module& module, const fs::path& path) {
 
 // Only these companions can be retired by a later build of the same
 // module. Never interpret a path read from an old report as a filename.
-constexpr const char* companions[] = {".before.ll",       ".ll",       ".s",  ".layout.json",
-                                      ".allocation.json", ".opt.json", ".so", ".run", ".link.json"};
+constexpr const char* companions[] = {".before.ll",       ".ll",       ".s",      ".layout.json",
+                                      ".allocation.json", ".opt.json", ".so",     ".run",
+                                      ".link.json",       ".lto.bc",   ".lto.obj"};
 
 std::string fileDigest(const fs::path& file) {
     return digest(readFile(file));
@@ -180,8 +183,8 @@ void requireWholeBatches(const RuntimeProgram& program, const fs::path& dir) {
             auto* inventory = root->getObject("companion_sha256");
             const bool owns = inventory && inventory->getString(".link.json") &&
                               (inventory->getString(".so") || inventory->getString(".run"));
-            if (touched &&
-                (root->get("linked_batch") || (root->get("link_inputs_sha256") && !owns)))
+            if (touched && (root->get("linked_batch") || root->get("lto") ||
+                            (root->get("link_inputs_sha256") && !owns)))
                 throw Error("E_OUTPUT_COLLISION: cannot identify linked batch in " + file);
             continue;
         }
@@ -389,6 +392,23 @@ public:
                  "E_LLVM_UNSUPPORTED: native resources require EBI_ENABLE_RUNTIME=ON");
 #endif
         auto link = options.nativeOptions.find("--link-runtime");
+        if (auto request = options.nativeOptions.find("--lto");
+            request != options.nativeOptions.end()) {
+            plan->lto = request->second;
+            plan->lowering.separateUnits = true;
+            const auto cpu = options.nativeOptions.find("--cpu");
+            if ((plan->lto != "thin" && plan->lto != "full") || probe ||
+                program.modules.size() < 2 || needsContext(program) ||
+                link != options.nativeOptions.end() ||
+                (cpu != options.nativeOptions.end() && cpu->second != "dispatch") ||
+                options.nativeOptions.contains("--host-integer") ||
+                options.nativeOptions.contains("--no-gc-budget"))
+                throw Error("E_LLVM_OPTION: --lto thin or full requires a group of ordinary "
+                            "baseline modules without a runtime or external adapters");
+            if (options.linkInputs.empty())
+                throw Error("E_LINK_INPUTS: missing LTO input snapshot");
+            plan->linkInputs = digest(options.linkInputs);
+        }
         plan->standalone = options.nativeOptions.contains("--standalone");
         if (plan->standalone) {
             if (!target.capabilities.contains("standalone-v1") ||
@@ -433,7 +453,7 @@ public:
                 plan->host = hostInteger(value);
             } else if (flag == "--cpu" && value == "dispatch")
                 plan->lowering.dispatch = CpuLimit::Avx512;
-            else if (flag == "--cpu-limit")
+            else if (flag == "--cpu-limit" || flag == "--lto")
                 continue; // Validated separately, independent of option order.
             else if (flag == "--no-gc-budget") {
                 uint64_t budget{};
@@ -485,7 +505,9 @@ public:
             (plan->level < 2 || !plan->versionLoops || needsContext(program)))
             throw Error("E_LLVM_OPTION: --cpu dispatch requires -O2 or -O3, loop versioning "
                         "and a context-free object build");
-        const bool fixedHost = !needsContext(program) &&
+        if (!plan->lto.empty() && plan->level < 2)
+            throw Error("E_LLVM_OPTION: --lto requires -O2 or -O3");
+        const bool fixedHost = plan->lto.empty() && !needsContext(program) &&
                                !options.nativeOptions.contains("--cpu") &&
                                link == options.nativeOptions.end();
         bool needsBudget = false;
@@ -496,6 +518,9 @@ public:
                 for (const auto& [requirement, locations] : function.requirements) {
                     if (requirement == "pure" || requirement == "total")
                         continue;
+                    if (!plan->lto.empty())
+                        throw Error("E_LLVM_OPTION: LTO mode cannot verify " +
+                                    requirement);
                     if (entry && fixedEntryProperty(requirement)) {
                         if (requirement == "no_gc") {
                             needsBudget = true;
@@ -535,6 +560,11 @@ public:
             };
             add(".o");
             add(".abi.json");
+            if (!plan->lto.empty()) {
+                add(".lto.bc");
+                if (plan->lto == "thin" || module.name == program.entry)
+                    add(".lto.obj");
+            }
             if (link != options.nativeOptions.end() && module.name == program.entry) {
                 add(plan->standalone ? ".run" : ".so");
                 add(".link.json");
@@ -602,11 +632,35 @@ public:
         auto machine = makeMachine(plan);
         std::vector<llvm::json::Object> reports;
         const bool split = !plan.runtime.empty() && program.modules.size() > 1;
+        llvm::json::Object lto, group;
+        if (!plan.lto.empty()) {
+            TranslationUnits units;
+            for (const auto& source : program.modules)
+                units.emplace(source.name, plan.prepared.at(source.name).ir.get());
+            lto = emitLto(program, units, staging, plan.lto == "thin", plan.level);
+            lto["link_inputs_sha256"] = plan.linkInputs;
+        }
+        if (!plan.lto.empty() && program.modules.size() > 1) {
+            llvm::json::Array members;
+            for (const auto& source : program.modules)
+                members.push_back(source.name);
+            group["entry"] = program.entry;
+            group["modules"] = std::move(members);
+            auto evidence = llvm::json::Object(lto);
+            group["link_sha256"] =
+                digest(llvm::formatv("{0}", llvm::json::Value(std::move(evidence))).str());
+        }
         for (const auto& source : program.modules) {
             const auto& prepared = plan.prepared.at(source.name);
             auto working = llvm::CloneModule(*prepared.ir);
             auto& module = *working;
             auto report = prepared.report;
+            if (!plan.lto.empty())
+                report["lto"] = llvm::json::Object(lto);
+            if (!group.empty()) {
+                report["linked_batch"] = llvm::json::Object(group);
+                report["link_inputs_sha256"] = plan.linkInputs;
+            }
             if (split) {
                 // Every translation unit has private copies of its dependencies.
                 // Keep their machine bodies distinct even when names coincide.
@@ -699,6 +753,8 @@ public:
                     extra[key] = report[key];
                 if (!report.getArray("cells")->empty()) extra["cells"] = report["cells"];
                 if (!report.getArray("updates")->empty()) extra["updates"] = report["updates"];
+                if (report.get("lto"))
+                    extra["lto"] = report["lto"];
                 if (report.get("cpu_dispatch"))
                     extra["cpu_dispatch"] = report["cpu_dispatch"];
                 if (report.get("entry_contracts"))
@@ -818,14 +874,15 @@ public:
         // input. This covers descriptors, strings, code, symbol visibility and
         // relocation addends. Never take the submitted reports as evidence.
         bool batch = stage == ArtifactStage::Compile;
-        const bool verifyHost = plan.host || plan.lowering.dispatch || plan.fixedEntries;
+        const bool verifyHost = plan.host || plan.lowering.dispatch || plan.fixedEntries || !plan.lto.empty();
         if (!verifyHost && !plan.standalone && !plan.cells &&
             !(batch && !updateReport(program).empty()))
             return;
         TempDir reference;
         emit(program, targetPlan, reference.path());
         for (const auto& path : plan.artifacts) {
-            bool object = path.extension() == ".o";
+            bool object =
+                path.extension() == ".o" || path.extension() == ".obj" || path.extension() == ".bc";
             if (!object && !batch)
                 continue;
             auto file = staging / path;
@@ -859,7 +916,8 @@ public:
                 fs::path file = module.name + suffix;
                 // An executable is also a possible user-supplied program.
                 // Establish ownership before either replacement or removal.
-                if ((file.extension() == ".run" ||
+                if ((file.extension() == ".run" || file.extension() == ".bc" ||
+                     file.extension() == ".obj" ||
                      std::ranges::find(plan.artifacts, file) == plan.artifacts.end()) &&
                     fs::exists(fs::symlink_status(dir / file)))
                     old.push_back(suffix);
@@ -868,6 +926,8 @@ public:
                 continue;
             if (!fs::is_regular_file(status)) {
                 if (!fs::exists(status) &&
+                    !fs::exists(fs::symlink_status(dir / (module.name + ".lto.bc"))) &&
+                    !fs::exists(fs::symlink_status(dir / (module.name + ".lto.obj"))) &&
                     !fs::exists(fs::symlink_status(dir / (module.name + ".o"))) &&
                     !fs::exists(fs::symlink_status(dir / (module.name + ".run"))) &&
                     !fs::exists(fs::symlink_status(dir / (module.name + ".link.json"))))

@@ -40,10 +40,14 @@ bool isBatchDirectory(const fs::path& requested, const fs::path& out) {
     return fs::canonical(requested, ec) == out && !ec && fs::is_directory(fs::symlink_status(out));
 }
 
+bool linkedInputs(const Options& options) {
+    return options.nativeOptions.contains("--link-runtime") ||
+           options.nativeOptions.contains("--lto");
+}
+
 void validateReplayMode(const Options& options) {
-    if (options.verifyOnly &&
-        (options.action != "build" || !options.nativeOptions.contains("--link-runtime")))
-        throw Error("--verify-only requires build with --link-runtime");
+    if (options.verifyOnly && (options.action != "build" || !linkedInputs(options)))
+        throw Error("--verify-only requires build with --link-runtime or --lto");
 }
 
 // Serialize publishers without leaving a lock file in the user's output.
@@ -98,7 +102,7 @@ void checkDestination(const fs::path& path) {
 bool targetFile(const fs::path& relative) {
     auto name = relative.filename().string();
     for (auto suffix : {".o", ".ll", ".s", ".abi.json", ".allocation.json", ".layout.json",
-                        ".opt.json", ".so", ".run", ".link.json"})
+                        ".opt.json", ".so", ".run", ".link.json", ".lto.bc", ".lto.obj"})
         if (name.ends_with(suffix))
             return true;
     return false;
@@ -189,7 +193,8 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
             // An interface-only check cannot refresh an already built module.
             // Keep the object and its checked library in the same generation.
             for (const auto& module : program.modules)
-                for (auto suffix : {".o", ".abi.json", ".so", ".run", ".link.json"})
+                for (auto suffix :
+                     {".o", ".abi.json", ".so", ".run", ".link.json", ".lto.bc", ".lto.obj"})
                     if (fs::exists(fs::symlink_status(out / (module.name + suffix))))
                         throw Error("E_OUTPUT_COLLISION: use build --emit-interface to update " +
                                     module.name + " alongside native artifacts");
@@ -220,8 +225,8 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
     if (options.verifyOnly) {
         if (!lock.current(out) || !isBatchDirectory(options.output, out))
             throw Error("E_LINK_ARTIFACT: published batch changed during verification");
-        // The target re-emits and verifies the full batch, then loads only its
-        // sealed reference. All requested companions have already matched.
+        // The target re-emits and verifies the full batch. Only runtime
+        // images need a load check, using the private reconstruction.
         options.target->backend->verifyArtifact(program, *plan, nativeDir, ArtifactStage::Compile);
         return;
     }
@@ -300,7 +305,7 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
 } // namespace
 
 std::string Verified::linkInputs(const Options& options) const {
-    if (!options.nativeOptions.contains("--link-runtime"))
+    if (!linkedInputs(options))
         return {};
 
     // Frame every item, including arbitrary source bytes. Use only the files
@@ -461,7 +466,7 @@ void validateOptions(Options& opts) {
         if (!temp.empty() && *temp.begin() != "..")
             throw Error("E_LINK_ARTIFACT: temporary directory must be outside the batch");
     }
-    if (opts.nativeOptions.contains("--link-runtime")) {
+    if (linkedInputs(opts)) {
         // The reports include source locations. Resolve only directories so
         // local includes beside a symlinked input retain their lookup rules.
         // Never collapse ".." across a symlink or a missing component.

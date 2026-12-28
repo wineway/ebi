@@ -1,0 +1,7 @@
+-module(audit).
+-export([estimate/1]).
+
+%% This translation unit must import shop:total/1 only. Its ordinary private
+%% copy of shop:total/1 also contains the call to rates:base/1.
+-spec estimate(u16()) -> u64().
+estimate(Units) -> shop:total(Units) div 2.

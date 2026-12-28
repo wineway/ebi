@@ -36,6 +36,8 @@ endif()
 
 set(aot_tools "${EBI_BENCH_CLANG}" "$<TARGET_FILE:test_llvm_probe>" "${EBI_OBJDUMP}")
 ebi_test(llvm_aot llvm_aot.py ${aot_tools})
+ebi_test(llvm_lto llvm_lto.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}" "${EBI_LLVM_DIS}")
+ebi_test(llvm_lto_dispatch llvm_lto_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}" "${EBI_LLVM_DIS}")
 ebi_test(llvm_cpu_dispatch llvm_cpu_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
     "${PROJECT_BINARY_DIR}/aot-cpu-dispatch")
 ebi_test(llvm_cpu_features llvm_cpu_features.py "${EBI_BENCH_CLANG}")
