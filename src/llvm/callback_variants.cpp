@@ -270,14 +270,14 @@ Normal Emitter::applyClosure(const Value& receiver, const RuntimeNode& node, Env
     }
     tail &= !closure.resources;
     prepareCallback(inputs, tail, loc);
-    if (!applying.insert(fn.get()).second)
+    if (!specialization.applying.insert(fn.get()).second)
         reject(loc, "recursive local callback requires a callable ABI");
     ++specializedCalls;
-    llvm::SaveAndRestore saved(callbackTail, tail);
-    llvm::SaveAndRestore activeFn(innerContract, closure.contract);
-    llvm::SaveAndRestore site(specializationSite, RuntimeNode{});
-    llvm::SaveAndRestore path(expansionPath);
-    expansionPath.push_back(node->valueId);
+    llvm::SaveAndRestore saved(specialization.callbackTail, tail);
+    llvm::SaveAndRestore activeFn(specialization.contract, closure.contract);
+    llvm::SaveAndRestore site(specialization.site, RuntimeNode{});
+    llvm::SaveAndRestore path(specialization.path);
+    specialization.path.push_back(node->valueId);
     auto incoming = owners;
     Env local{closure.captures};
     Normal value;
@@ -286,7 +286,7 @@ Normal Emitter::applyClosure(const Value& receiver, const RuntimeNode& node, Env
     else
         value = selectClauses(fn->clauses, inputs, local, {}, node->type, fn->loc, FunctionClause,
                               first);
-    applying.erase(fn.get());
+    specialization.applying.erase(fn.get());
     if (!closure.resources && owners != incoming)
         reject(loc, "local callback changed the caller's cleanup obligations");
     return value;
@@ -355,7 +355,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         return ref;
     }
 
-    const bool tailCall = callbackTail && node->tail;
+    const bool tailCall = specialization.callbackTail && node->tail;
     if (tailCall && !afterScopes.empty())
         reject(loc, "a tail callback cannot bypass pending cleanup");
     RuntimeNode callSite = node;
@@ -414,14 +414,15 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     if (mayParkHere(fn))
         reject(loc, "cannot specialize a callback that may wait");
 
-    llvm::SaveAndRestore tuple(tupleScope, tupleScope || tupleBodies.contains(key));
+    llvm::SaveAndRestore tuple(specialization.tupleScope,
+                               specialization.tupleScope || tupleBodies.contains(key));
     // Evaluate every actual before matching even the first clause. This
     // includes an effectful callback producer when the input is a failure.
     auto evaluated = operands(callSite->args, env);
     if (!evaluated)
         return {};
     auto& inputs = *evaluated;
-    if (tupleScope) {
+    if (specialization.tupleScope) {
         if (inputs.size() != fn.inputs.size())
             reject(loc, "inconsistent structural argument count");
         for (size_t i = 0; i < inputs.size(); ++i) {
@@ -481,15 +482,15 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     }
     prepareCallback(inputs, tailCall && !resources, loc);
     auto expansion = std::pair{key, node->valueId};
-    if (!expanding.insert(expansion).second)
+    if (!specialization.expanding.insert(expansion).second)
         reject(loc, "recursive callback specialization requires a callable ABI");
     ++specializedCalls;
-    llvm::SaveAndRestore tail(callbackTail, tailCall && !resources);
-    llvm::SaveAndRestore activeFn(innerContract, contract.get());
-    llvm::SaveAndRestore path(expansionPath);
+    llvm::SaveAndRestore tail(specialization.callbackTail, tailCall && !resources);
+    llvm::SaveAndRestore activeFn(specialization.contract, contract.get());
+    llvm::SaveAndRestore path(specialization.path);
     if (specializeResource(fn) || inlineCallbackBody(fn) ||
         specializeOperation(fn, variantLayouts && normalizeMonads))
-        expansionPath.push_back(callSite->valueId);
+        specialization.path.push_back(callSite->valueId);
     std::optional<BindVariant> bind;
     if (normalizeMonads && inputs.size() == 2 && inputs[1].kind == Value::Callback &&
         inputs[1].callback) {
@@ -502,21 +503,23 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
 
     // Carry the client site through simple forwarding wrappers only. A bind
     // inside the callback itself has a separate source location.
-    llvm::SaveAndRestore savedSite(specializationSite);
+    llvm::SaveAndRestore savedSite(specialization.site);
     if (!forwardsArguments(fn))
-        specializationSite.reset();
-    else if (!specializationSite)
-        specializationSite = callSite;
+        specialization.site.reset();
+    else if (!specialization.site)
+        specialization.site = callSite;
 
     // Each invocation has fresh lexical bindings. Custom implementations
     // use the same checked clauses, including repeated calls and changed errors.
     auto incoming = owners;
-    const auto& outputType = tupleScope && contains(fn.output, K::Var) ? callSite->type : fn.output;
+    const auto& outputType =
+        specialization.tupleScope && contains(fn.output, K::Var) ? callSite->type : fn.output;
     Env fresh;
     // Preserve the actual return edge through every static forwarding
     // layer. Otherwise a final call in the callback gets an unnecessary
     // result slot, load, tag test and store back to the caller's slot.
-    bool finishHere = terminal && tailCall && !resources && !tupleScope && owners.empty();
+    bool finishHere =
+        terminal && tailCall && !resources && !specialization.tupleScope && owners.empty();
     Normal result;
     if (bind)
         result = lowerBind(*bind, inputs, {}, finishHere);
@@ -525,7 +528,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     else
         result = selectClauses(fn.clauses, inputs, fresh, {}, outputType, fn.loc, FunctionClause,
                                first);
-    expanding.erase(expansion);
+    specialization.expanding.erase(expansion);
     if (!resources && owners != incoming)
         reject(loc, "callback specialization changed the caller's cleanup obligations");
     // A callable argument can be substituted at the use site without
@@ -537,7 +540,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         specializeHandoff(*result, callSite, name, 0, first);
     if (contains(result->logical, K::Var) && callSite->type && !contains(callSite->type, K::Var))
         result->logical = callSite->type;
-    if (tupleScope)
+    if (specialization.tupleScope)
         return tupleArgument(std::move(*result), outputType, loc);
     return result;
 }

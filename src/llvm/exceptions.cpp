@@ -2,6 +2,8 @@
 #include "emitter.hpp"
 #include "runtime_visit.hpp"
 
+#include <llvm/Support/SaveAndRestore.h>
+
 #include <algorithm>
 #include <limits>
 
@@ -167,6 +169,7 @@ bool supportsPendingHandle(const FunctionContract& contract, bool tagged) {
 void Emitter::bindScope(const RuntimeNode& node, const Env& env, OnSuccess next, bool discarded) {
     const auto depth = afterScopes.size();
     AfterScope scope;
+    scope.context = specialization;
     scope.next = next;
     scope.source = node;
     scope.discarded = discarded;
@@ -200,6 +203,7 @@ void Emitter::finishBinds(size_t depth) {
         afterScopes.pop_back();
         if (!scope.join)
             continue;
+        llvm::SaveAndRestore activeExpansion(specialization, scope.context);
         auto& join = *scope.join;
         if (join.exits.size() == 1) {
             auto* predecessor = join.exits.front();
@@ -279,9 +283,11 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
                                                 {"path", "preserve pending result or exception"}});
         afterScopes.push_back({parts[2], env});
         afterScopes.back().source = node;
+        afterScopes.back().context = specialization;
     }
     if (!handlers.empty()) {
         AfterScope scope;
+        scope.context = specialization;
         scope.bindings = env;
         scope.protectedDepth = owners.size();
         llvm::json::Array reasons;
@@ -399,6 +405,7 @@ void Emitter::handleError(AfterScope& scope, V* error) {
 
 void Emitter::runAfter(const AfterScope& scope, const Value* result, V* error) {
     AfterScope pending;
+    pending.context = specialization;
     if (result)
         pending.result = *result;
     pending.error = error;
@@ -411,6 +418,7 @@ void Emitter::runAfter(const AfterScope& scope, const Value* result, V* error) {
 void Emitter::completeScope(const Value* result, V* error, const Loc& loc) {
     auto scope = std::move(afterScopes.back());
     afterScopes.pop_back();
+    llvm::SaveAndRestore activeExpansion(specialization, scope.context);
     auto incoming = owners;
     if (scope.handlers.empty()) {
         // The body relinquishes its locals before entering after. On the

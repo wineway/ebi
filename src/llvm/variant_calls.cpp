@@ -318,7 +318,7 @@ Emitter::bindPlan(const RuntimeNode& site, const RuntimeClauses& choices, const 
     }
     if (!continuation || !equal(continuation->body.front()->type, outputType))
         return {};
-    const auto& source = form == "hkt" && specializationSite ? specializationSite : site;
+    const auto& source = form == "hkt" && specialization.site ? specialization.site : site;
     auto callbackName = next.module + ":" + label(next.key);
     llvm::json::Array sequence{
         llvm::json::Object{{"op", "SwitchVariant"}, {"success", tag}},

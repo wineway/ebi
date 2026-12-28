@@ -64,14 +64,14 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
             return {Value::Callback, nullptr, false, nullptr, field};
         // A preceding literal pattern can split one integer domain into
         // disjoint intervals. They still share one local integer column.
-        if (simpleInt(field) || (tupleScope && field->kind == K::Union &&
+        if (simpleInt(field) || (specialization.tupleScope && field->kind == K::Union &&
                                  std::ranges::all_of(field->args, simpleInt)))
             return {Value::Int, b.getInt1(false)};
         if (field->kind == K::Float)
             return {Value::Float, llvm::Constant::getNullValue(storage(field, loc))};
         if (booleanType(field))
             return {Value::Bool, b.getFalse()};
-        if (tupleScope && field->kind == K::Binary) {
+        if (specialization.tupleScope && field->kind == K::Binary) {
             Value bytes{Value::Bytes, llvm::Constant::getNullValue(b.getPtrTy()), false,
                         b.getInt64(0), field};
             bytes.literalBytes = true;
@@ -96,7 +96,7 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
         for (unsigned i = 0; i < arms.size(); ++i) {
             if (!sameHead(arms[i], candidate))
                 continue;
-            if (source && !(tupleScope && contains(source, K::Var)) &&
+            if (source && !(specialization.tupleScope && contains(source, K::Var)) &&
                 !subtype(source, armType(type, i)))
                 continue;
             if (found)
@@ -192,7 +192,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         }
         if (item.kind == Value::Callback)
             return {Value::Callback, nullptr, false, nullptr, item.type};
-        if (tupleScope && item.kind == Value::Bytes && item.literalBytes) {
+        if (specialization.tupleScope && item.kind == Value::Bytes && item.literalBytes) {
             Value bytes = item;
             bytes.data = llvm::Constant::getNullValue(b.getPtrTy());
             bytes.length = b.getInt64(0);
@@ -273,7 +273,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
     if (values.size() == 1 && (variantLayouts || specialized()))
         return ownedSum ? asVariant(first, expected, loc) : first;
 
-    if (tupleScope && all(Value::Bytes)) {
+    if (specialization.tupleScope && all(Value::Bytes)) {
         auto* data = b.CreatePHI(b.getPtrTy(), values.size(), "tuple.bytes");
         auto* length = b.CreatePHI(b.getInt64Ty(), values.size(), "tuple.length");
         for (size_t i = 0; i < values.size(); ++i) {
@@ -303,7 +303,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
     // Local, unboxed tuples keep a separate SSA column for every field.
     // Recurse at the original boundaries, including the zero-field tuple.
     auto tuple = expected;
-    if (tupleScope && !tuple && logicalType(first) &&
+    if (specialization.tupleScope && !tuple && logicalType(first) &&
         std::ranges::all_of(values, [&](const Value& item) {
             return logicalType(item) && equal(logicalType(first), logicalType(item));
         }))
@@ -331,7 +331,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
             tuple = ty(K::Product, {}, std::move(fields));
         }
     }
-    if ((tupleScope || localTuple) && all(Value::Aggregate) && tuple &&
+    if ((specialization.tupleScope || localTuple) && all(Value::Aggregate) && tuple &&
         tuple->kind == K::Product && !tuple->layout && tuple->name.empty()) {
         for (const auto& item : values)
             if (item.data || item.fields.size() != tuple->args.size() ||
@@ -408,7 +408,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         for (const auto& value : values)
             payloads.push_back(value.fields.empty() ? blank(blank, *exemplar) : value.fields.front());
         Ty payloadType;
-        if ((tupleScope || contextual) && expected && statusUnion(expected))
+        if ((specialization.tupleScope || contextual) && expected && statusUnion(expected))
             for (const auto& alt : expected->args)
                 if (alt->kind == K::Product && alt->args[0]->name == "ok")
                     payloadType = alt->args[1];
@@ -478,7 +478,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         result.logical = expected;
         return result;
     }
-    if (!variantLayouts && !tupleScope) {
+    if (!variantLayouts && !specialization.tupleScope) {
         if (first.kind == Value::Aggregate)
             reject(loc, "selection requires a declared native record");
         return scalar(values);

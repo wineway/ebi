@@ -67,6 +67,47 @@ def modes():
     check("permissions", CLIENT, "result_pkg/bind_result.ebii")
 
 
+def fields():
+    retry = (TESTS / "permissions/retry_field.ebi").read_text()
+    impl = root / "bind_result.ebi"
+    impl.write_text(RESULT)
+    step = "R := R#r{t <- attempt(R#r.t,true)},"
+    assert step in retry
+    for new, error in (
+        (step + " _ = ebi_heap:load(C),", "E_USE_AFTER_MOVE"),
+        (step + " _ = ebi_heap:take(D),", "E_USE_AFTER_MOVE"),
+        (step + " R := R#r{other = R#r.t},", "E_RESOURCE_VERSION"),
+        (step.replace("R#r.t", "C"), "E_RESOURCE_VERSION"),
+        (step.replace("R#r.t", "R#r.other"), "E_RESOURCE_VERSION"),
+        (step.replace("R#r.t", "D"), "E_RESOURCE_VERSION"),
+        (step.replace("attempt(R#r.t,true)", "bind_result:pure(R#r.t)"), None),
+    ):
+        check("retry_field", retry.replace(step, new, 1), error=error)
+    check("retry_field", retry, "--require-interface", "result_pkg/bind_result.ebii")
+    impl.unlink()
+    (root / "monad.ebi").unlink()
+    check("retry_field", retry, "result_pkg/bind_result.ebii")
+    (root / "monad.ebi").write_text(MONAD)
+
+    # Calling a continuation twice requires both a reusable environment and
+    # a valid argument on each call. Exercise each constraint independently.
+    impl.write_text(RESULT.replace("-> F(X).", "-> F(X), F(X)."))
+    check("retry_field", retry, error="E_USE_AFTER_MOVE")
+    captured = """-module(reader).
+-type cell() :: ebi_heap:cell(u32()).
+-record(r, {t :: u32(), other :: cell()}).
+-spec test(unique(#r{})) -> bind_result:result(u32()).
+test(R) ->
+    maybe
+        _ <- bind_result:pure(R#r.t),
+        bind_result:pure(ebi_heap:take(R#r.other))
+    end.
+"""
+    check("reader", captured, error="E_ONCE")
+    check("reader", captured.replace("ebi_heap:take", "ebi_heap:load"))
+    impl.write_text(RESULT)
+
+
 def forwarding():
     check("forward", FORWARD, "--emit-interface", "-o", "lib")
     archive = root / "lib/forward.ebii"
@@ -94,4 +135,5 @@ def forwarding():
 with TemporaryDirectory(prefix="ebi-payload-") as folder:
     root = Path(folder)
     modes()
+    fields()
     forwarding()

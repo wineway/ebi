@@ -491,7 +491,7 @@ Normal Emitter::call(const RuntimeNode& node, Env& env) {
         const auto& callee = target(node);
         // An expanded callback that returns a value here still has a
         // continuation, even when there are no pending owner cleanups.
-        if (node->tail && callbackTail)
+        if (node->tail && specialization.callbackTail)
             tailEdges[current->function].push_back({callee.function, node->loc});
         return directCall(node, callee, env);
     }

@@ -227,7 +227,7 @@ void Emitter::discard(const RuntimeNode& term, const Value& result) {
 }
 
 Value Emitter::bytes(const RuntimeNode& node) {
-    if (!contextual && (!tupleScope || node->gc))
+    if (!contextual && (!specialization.tupleScope || node->gc))
         reject(node->loc, "binary data requires the resource ABI");
     std::string data;
     for (auto& field : node->args) {

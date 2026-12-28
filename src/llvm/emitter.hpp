@@ -150,6 +150,20 @@ struct NormalJoin {
     Values results;
 };
 
+// Exception paths can be emitted deep inside a specialized callback.
+// Its caller's handler or after clause still belongs to the expansion
+// that established it, including its lexical transfer contract.
+struct ExpansionContext {
+    bool tupleScope{}, callbackTail{true};
+    const FunctionContract* contract{};
+    RuntimeNode site;
+    std::vector<unsigned> path;
+    // Nested continuations may share a concrete bind/2. Re-entering the
+    // same checked site with the same target closes a static cycle.
+    std::set<std::pair<KeyedFunction, unsigned>> expanding;
+    std::set<const RuntimeExpr*> applying;
+};
+
 // While the body runs, cleanup and its lexical bindings are active. While
 // cleanup runs, a value or exception is pending instead. Neither state may
 // refer to the native frame of an earlier invocation after a receive.
@@ -169,6 +183,7 @@ struct AfterScope {
     RuntimeNode source;
     bool discarded{};
     std::optional<NormalJoin> join;
+    ExpansionContext context;
 };
 
 struct Reduction {
@@ -222,21 +237,15 @@ class Emitter {
     std::map<KeyedFunction, Definition> definitions;
     std::map<KeyedFunction, const RuntimeFunction*> inlineBodies;
     std::set<KeyedFunction> tupleBodies;
-    bool tupleScope{};
-    // Nested continuation steps may use the same concrete bind/2. Only
-    // re-entry through the same checked call site closes a static cycle.
-    std::set<std::pair<KeyedFunction, unsigned>> expanding;
-    std::set<const RuntimeExpr*> applying;
-    bool specialized() const { return !expanding.empty() || !applying.empty(); }
-    const FunctionContract* innerContract{};
-    std::vector<unsigned> expansionPath;
+    ExpansionContext specialization;
+    bool specialized() const {
+        return !specialization.expanding.empty() || !specialization.applying.empty();
+    }
     const FunctionContract* activeContract() const {
-        return innerContract ? innerContract : current->source.contract.get();
+        return specialization.contract ? specialization.contract : current->source.contract.get();
     }
     void specializeHandoff(const Value& value, const RuntimeNode& site, const std::string& target,
                            unsigned argument, size_t first = 0, const std::string& path = {});
-    bool callbackTail{true};
-    RuntimeNode specializationSite;
     unsigned retainedInstances{}, specializedCalls{}, variantPacks{}, variantUnpacks{};
     llvm::json::Array binds;
     struct TailEdge {

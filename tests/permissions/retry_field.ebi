@@ -1,0 +1,116 @@
+-module(retry_field).
+-export([direct/2, explicit/2, statement/2, field/2, chain/2, same/2, both/2, guarded/2]).
+-type cell() :: ebi_heap:cell(u32()).
+-type answer() :: bind_result:result(u32()).
+-record(r, {t :: cell(), other :: cell()}).
+
+-spec attempt(unique(cell()),boolean()) -> bind_result:result(cell()).
+attempt(T,CanRetry) ->
+    N = ebi_heap:load(T),
+    case N of
+        42 -> {ok,T};
+        5 -> 1 div (N - 5), {ok,T};
+        _ ->
+            case CanRetry of
+                true ->
+                    Next = case N of 0 -> 42; _ -> 2 end,
+                    ok = ebi_heap:store(T,Next),
+                    attempt(T,false);
+                false -> {error,exhausted}
+            end
+    end.
+
+-spec save(unique(#r{})) -> answer().
+save(#r{t=T,other=Other}) ->
+    Saved = ebi_heap:take(Other),
+    1 div Saved,
+    case Saved of
+        1 -> {error,save_failed};
+        _ -> {ok,ebi_heap:take(T)}
+    end.
+
+-spec via(M(A), fun((A) -> M(B))) -> M(B) when M :: monad().
+via(Input,K) -> M:bind(Input,K).
+
+-spec direct(u32(), u32()) -> answer().
+direct(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    case attempt(C,true) of
+        {ok,X} -> save(#r{t=X,other=D});
+        {error,E} -> {error,E}
+    end.
+
+-spec explicit(u32(), u32()) -> answer().
+explicit(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    #r{t=T,other=Other} = R,
+    bind_result:bind(attempt(T,true),fun(X) -> save(#r{t=X,other=Other}) end).
+
+-spec statement(u32(), u32()) -> answer().
+statement(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    #r{t=T,other=Other} = R,
+    maybe
+        X <- attempt(T,true),
+        save(#r{t=X,other=Other})
+    end.
+
+-spec field(u32(), u32()) -> answer().
+field(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    maybe
+        R := R#r{t <- attempt(R#r.t,true)},
+        save(R)
+    end.
+
+-spec chain(u32(), u32()) -> answer().
+chain(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    #r{t=T,other=Other} = R,
+    via(attempt(T,true),fun(X) -> save(#r{t=X,other=Other}) end).
+
+-spec same(u32(), u32()) -> answer().
+same(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    maybe
+        R := R#r{t <- attempt(R#r.t,true)},
+        R := R#r{t <- attempt(R#r.t,false)},
+        save(R)
+    end.
+
+-spec both(u32(), u32()) -> answer().
+both(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    maybe
+        R := R#r{t <- attempt(R#r.t,true)},
+        R := R#r{other <- attempt(R#r.other,true)},
+        save(R)
+    end.
+
+-spec guarded(u32(), u32()) -> answer().
+guarded(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    try
+        maybe
+            R := R#r{t <- attempt(R#r.t,true)},
+            save(R)
+        end
+    after
+        {ok,B} = heap:new(N),
+        _ = ebi_heap:take(B)
+    end.
