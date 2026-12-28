@@ -144,6 +144,9 @@ class Emitter {
     bool probe, versionLoops, contextual, processes;
     bool variantLayouts, normalizeMonads, allowInline, fuseSequences;
     const HostInteger* host;
+    std::optional<CpuLimit> cpuLimit;
+    bool separateUnits;
+    llvm::SmallVector<llvm::Argument*> reductionLengths;
     std::set<KeyedFunction> listLookups;
     llvm::json::Array hostCalls;
     llvm::json::Array processCalls;
@@ -333,9 +336,10 @@ public:
             const HostInteger* integerSource = nullptr)
         : program(input), owner(module), output(result), context(result.getContext()), b(context),
           probe(testEntries), versionLoops(allowVersioning), contextual(needsContext(input)),
-          processes(needsProcesses(input)),
-          variantLayouts(options.layout), normalizeMonads(options.normalize),
-          allowInline(options.allowInline), fuseSequences(options.sequenceFusion), host(integerSource) {}
+          processes(needsProcesses(input)), variantLayouts(options.layout),
+          normalizeMonads(options.normalize), allowInline(options.allowInline),
+          fuseSequences(options.sequenceFusion), host(integerSource), cpuLimit(options.dispatch),
+          separateUnits(options.separateUnits) {}
     llvm::json::Object generate();
 };
 } // namespace ebi::aot

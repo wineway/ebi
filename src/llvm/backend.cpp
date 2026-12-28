@@ -49,8 +49,9 @@ struct Plan final : TargetPlan {
 };
 
 std::unique_ptr<llvm::TargetMachine> makeMachine(const Plan& plan) {
-    static const bool initialized =
-        !llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter();
+    static const bool initialized = !llvm::InitializeNativeTarget() &&
+                                    !llvm::InitializeNativeTargetAsmPrinter() &&
+                                    !llvm::InitializeNativeTargetAsmParser();
     if (!initialized)
         throw Error("E_LLVM_TARGET: could not initialize the native target");
     std::string reason;
@@ -265,7 +266,8 @@ FrameSizes inspectFrames(const fs::path& path) {
 }
 
 void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, const fs::path& path,
-                  bool probe, bool contextual, const HostInteger* host) {
+                  bool probe, bool contextual, const HostInteger* host,
+                  const llvm::json::Object* dispatch) {
     auto file = llvm::object::ObjectFile::createObjectFile(path.string());
     if (!file)
         fail(source.loc, "E_LLVM_ARTIFACT: " + llvm::toString(file.takeError()));
@@ -277,6 +279,8 @@ void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, co
         auditStackContracts(program, *object);
 
     std::set<std::string> expected, hidden;
+    if (dispatch)
+        expected.insert(dispatch->getString("selector")->str());
     for (const auto& function : source.functions)
         if (function.exported)
             expected.insert(symbol(source.name, function.key));
@@ -414,7 +418,10 @@ public:
                 if (probe || needsContext(program) || link != options.nativeOptions.end())
                     throw Error("E_LLVM_OPTION: --host-integer requires a context-free object build");
                 plan->host = hostInteger(value);
-            }
+            } else if (flag == "--cpu" && value == "dispatch")
+                plan->lowering.dispatch = CpuLimit::Avx512;
+            else if (flag == "--cpu-limit")
+                continue; // Validated separately, independent of option order.
             else if (flag == "--cpu" && value == "native") {
                 auto host = llvm::Triple(llvm::sys::getDefaultTargetTriple());
                 if (host.getArch() != llvm::Triple::x86_64 || !host.isOSLinux())
@@ -443,6 +450,21 @@ public:
                 throw Error("E_LLVM_OPTION: llvm/" + target.name + " cannot honor " + flag +
                             (value.empty() ? "" : " " + value));
         }
+        if (auto cap = options.nativeOptions.find("--cpu-limit");
+            cap != options.nativeOptions.end()) {
+            if (!plan->lowering.dispatch)
+                throw Error("E_LLVM_OPTION: --cpu-limit requires --cpu dispatch");
+            if (cap->second == "baseline")
+                plan->lowering.dispatch = CpuLimit::Baseline;
+            else if (cap->second == "avx2")
+                plan->lowering.dispatch = CpuLimit::Avx2;
+            else if (cap->second != "avx512")
+                throw Error("E_LLVM_OPTION: unknown --cpu-limit " + cap->second);
+        }
+        if (plan->lowering.dispatch &&
+            (plan->level < 2 || !plan->versionLoops || needsContext(program)))
+            throw Error("E_LLVM_OPTION: --cpu dispatch requires -O2 or -O3, loop versioning "
+                        "and a context-free object build");
         for (const auto& module : program.modules) {
             for (const auto& function : module.functions) {
                 for (const auto& [requirement, locations] : function.requirements) {
@@ -494,7 +516,7 @@ public:
         }
         // Reject unsupported runtime shapes before staging any artifacts.
         auto machine = makeMachine(*plan);
-        bool usedHost{};
+        bool usedHost{}, dispatched{};
         for (const auto& source : program.modules) {
             auto context = std::make_unique<llvm::LLVMContext>();
             auto ir = std::make_unique<llvm::Module>(source.name, *context);
@@ -503,6 +525,7 @@ public:
             auto report =
                 translate(program, source, *ir, probe, plan->versionLoops && plan->level >= 2,
                           plan->lowering, plan->host ? &*plan->host : nullptr);
+            dispatched |= report.getObject("cpu_dispatch") != nullptr;
             if (plan->host)
                 if (auto* adapter = ir->getFunction(plan->host->symbol))
                     usedHost |= adapter->isDeclaration() && !adapter->use_empty();
@@ -516,6 +539,9 @@ public:
         }
         if (plan->host && !usedHost)
             throw Error("E_LLVM_OPTION: --host-integer must select a used external call");
+        if (plan->lowering.dispatch && !dispatched)
+            throw Error("E_LLVM_OPTION: --cpu dispatch needs a verified unsigned reduction "
+                        "with a safe length bound of at least 64");
         if (link != options.nativeOptions.end()) {
             if (!plan->standalone && !plan->cells && updateReport(program).empty())
                 throw Error("E_LINK_UNSUPPORTED: --link-runtime requires cell operations or "
@@ -624,6 +650,8 @@ public:
                     extra[key] = report[key];
                 if (!report.getArray("cells")->empty()) extra["cells"] = report["cells"];
                 if (!report.getArray("updates")->empty()) extra["updates"] = report["updates"];
+                if (report.get("cpu_dispatch"))
+                    extra["cpu_dispatch"] = report["cpu_dispatch"];
                 extra["backend"] = "llvm";
                 extra["source"] = source.loc.str();
                 if (report.get("mailbox_abi")) {
@@ -733,12 +761,15 @@ public:
         const auto& plan = dynamic_cast<const Plan&>(targetPlan);
         for (const auto& module : program.modules)
             verifyObject(program, module, staging / (module.name + ".o"), probe,
-                         needsContext(program), plan.host ? &*plan.host : nullptr);
+                         needsContext(program), plan.host ? &*plan.host : nullptr,
+                         plan.prepared.at(module.name).report.getObject("cpu_dispatch"));
         // Reproduce the entire object from the immutable pre-optimization
         // input. This covers descriptors, strings, code, symbol visibility and
         // relocation addends. Never take the submitted reports as evidence.
         bool batch = stage == ArtifactStage::Compile;
-        if (!plan.standalone && !plan.cells && !plan.host && !(batch && !updateReport(program).empty()))
+        const bool verifyHost = plan.host || plan.lowering.dispatch;
+        if (!verifyHost && !plan.standalone && !plan.cells &&
+            !(batch && !updateReport(program).empty()))
             return;
         TempDir reference;
         emit(program, targetPlan, reference.path());
@@ -752,7 +783,7 @@ public:
                 (path.extension() == ".run" && status.permissions() != fs::perms(0755)) ||
                 readFile(file) != readFile(reference.path() / path)) {
                 std::string code = !plan.runtime.empty() ? "E_LINK_ARTIFACT: "
-                                   : plan.host           ? "E_LLVM_ARTIFACT: "
+                                   : verifyHost          ? "E_LLVM_ARTIFACT: "
                                    : plan.cells          ? "E_CELL_ARTIFACT: "
                                                          : "E_UPDATE_ARTIFACT: ";
                 throw Error(code + "missing or inconsistent checked artifact " + path.string());

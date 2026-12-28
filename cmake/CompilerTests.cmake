@@ -36,6 +36,14 @@ endif()
 
 set(aot_tools "${EBI_BENCH_CLANG}" "$<TARGET_FILE:test_llvm_probe>" "${EBI_OBJDUMP}")
 ebi_test(llvm_aot llvm_aot.py ${aot_tools})
+ebi_test(llvm_cpu_dispatch llvm_cpu_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
+    "${PROJECT_BINARY_DIR}/aot-cpu-dispatch")
+ebi_test(llvm_cpu_features llvm_cpu_features.py "${EBI_BENCH_CLANG}")
+add_test(NAME cpu_measurement COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/benchmarks/native/dispatch.py" --smoke
+    --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"
+    --output "${PROJECT_BINARY_DIR}/cpu-measurement")
+set_tests_properties(cpu_measurement PROPERTIES TIMEOUT 180 ENVIRONMENT "${compiler_env}")
 ebi_test(array_abi array_abi.py "${CMAKE_CXX_COMPILER}")
 ebi_test(llvm_host_integer llvm_host_integer.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:test_llvm_probe>")
 ebi_test(variant_local variant_local.py "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}")

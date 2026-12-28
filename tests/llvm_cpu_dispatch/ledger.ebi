@@ -1,0 +1,39 @@
+-module(ledger).
+-export([total/1, from/3, small/1, round_step/3]).
+
+%% Same induction as bench_sum with reordered arguments and operands.
+-spec total(slice(u32())) -> {ok, u64()} | {error, overflow}.
+total(Words) -> walk(0, Words, 0).
+
+-spec from(slice(u32()), u64(), u64()) -> {ok, u64()} | {error, overflow}.
+from(Words, Start, Seed) -> walk(Seed, Words, Start).
+
+-spec walk(u64(), slice(u32()), non_neg_integer()) -> {ok, u64()} | {error, overflow}.
+walk(Balance, Words, Cursor) ->
+    case ebi_slice:at(Words, Cursor) of
+        {ok, Word} ->
+            case ebi_num:checked(u64, Word + Balance) of
+                {ok, Next} -> walk(Next, Words, Cursor + 1);
+                {error, overflow} -> {error, overflow}
+            end;
+        {error, bounds} -> {ok, Balance}
+    end.
+
+%% A second kernel in the same module has an attainable guard at 257.
+-spec small(slice(u8())) -> {ok, u16()} | {error, overflow}.
+small(Bytes) -> count(Bytes, 0, 0).
+
+-spec count(slice(u8()), non_neg_integer(), u16()) -> {ok, u16()} | {error, overflow}.
+count(Bytes, I, Sum) ->
+    case ebi_slice:at(Bytes, I) of
+        {error, bounds} -> {ok, Sum};
+        {ok, X} ->
+            case ebi_num:checked(u16, Sum + X) of
+                {ok, Total} -> count(Bytes, I + 1, Total);
+                {error, overflow} -> {error, overflow}
+            end
+    end.
+
+%% Keep the two rounding steps even when the selected CPU supports FMA.
+-spec round_step(f32(), f32(), f32()) -> f32().
+round_step(A, B, C) -> A * B + C.

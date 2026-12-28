@@ -21,6 +21,8 @@ void help() {
   --llvm-target NAME    Select an LLVM target (default linux-x86_64)
   -O0|-O1|-O2|-O3       LLVM optimization level (default -O2)
   --cpu native          Use the local CPU for a matching LLVM target
+  --cpu dispatch        Select verified integer reductions at run time (-O2, -O3)
+  --cpu-limit LEVEL     Cap dispatch at baseline, avx2 or avx512 (default avx512)
   --host-integer M:F/0  Bind a synchronous external integer source for this build
   --emit-llvm           Save IR before and after optimization
   --link-runtime FILE   Link with this build's native runtime. By default this
@@ -109,8 +111,8 @@ Options parseArgs(int argc, char** argv) {
                  s == "--opt-report" || s == "--layout-report" ||
                  s == "--allocation-report" || s == "-O0" || s == "-O1" || s == "-O2" || s == "-O3")
             opts.nativeOptions.emplace(s, "");
-        else if (s == "--cpu" || s == "--lto" || s == "--profile-use" || s == "--link-runtime" ||
-                 s == "--host-integer") {
+        else if (s == "--cpu" || s == "--cpu-limit" || s == "--lto" || s == "--profile-use" ||
+                 s == "--link-runtime" || s == "--host-integer") {
             if (!opts.nativeOptions.emplace(s, value()).second)
                 throw Error("duplicate option " + s);
         } else if (s == "--entry")

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu_dispatch.hpp"
 #include "ebi/driver.hpp"
 
 #include <llvm/IR/Module.h>
@@ -44,6 +45,8 @@ struct LoweringOptions {
     bool normalize{true};
     bool allowInline{true};
     bool sequenceFusion{true};
+    std::optional<CpuLimit> dispatch;
+    bool separateUnits{};
 };
 llvm::json::Object translate(const RuntimeProgram& program, const RuntimeModule& owner,
                              llvm::Module& output, bool probe, bool versionLoops,

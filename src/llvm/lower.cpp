@@ -676,9 +676,17 @@ void Emitter::define(Definition& definition) {
     llvm::json::Object version{{"symbol", func->getName().str()},
                                {"applied", versionLoops && bool(proof)}};
     if (proof && versionLoops) {
+        // Keep candidacy on the checked IR path, independent of JSON reports.
         const auto& array = inputs.at(proof->view);
-        auto* initial = b.CreateAnd(b.CreateIsNull(inputs.at(proof->index).data),
-                                    b.CreateIsNull(inputs.at(proof->accumulator).data));
+        // A link-time import drops its private copy. Only the defining
+        // translation unit owns that kernel and its feature query.
+        if (cpuLimit && proof->lengthBound >= minimumDispatchLength &&
+            (!separateUnits || func->getName() == symbol(owner.name, fn.key)))
+            if (auto* length = llvm::dyn_cast_or_null<llvm::Argument>(array.length))
+                reductionLengths.push_back(length);
+        auto* atStart = b.CreateIsNull(inputs.at(proof->index).data);
+        auto* zeroSum = b.CreateIsNull(inputs.at(proof->accumulator).data);
+        auto* initial = b.CreateAnd(atStart, zeroSum);
         auto* bounded = b.CreateICmpULE(array.length, b.getInt64(proof->lengthBound));
         auto* fallback = block("checked.loop");
         branch(b.CreateAnd(initial, bounded), fallback);
@@ -778,7 +786,7 @@ llvm::json::Object Emitter::generate() {
     llvm::json::Object errors;
     for (const auto& [atom, status] : errorAtoms)
         errors[atom] = static_cast<int32_t>(status);
-    return llvm::json::Object{
+    llvm::json::Object report{
         {"schema", 1},
         {"module", owner.name},
         {"entries", std::move(reports)},
@@ -828,6 +836,9 @@ llvm::json::Object Emitter::generate() {
              ? "live caller storage and exclusive V1 context, valid checked handles, nonaliasing "
                "result, nearest-even, gradual underflow"
              : "live caller storage, nonaliasing result, nearest-even, gradual underflow"}};
+    if (!reductionLengths.empty())
+        report["cpu_dispatch"] = dispatchReductions(output, reductionLengths, *cpuLimit);
+    return report;
 }
 
 llvm::json::Object translate(const RuntimeProgram& program, const RuntimeModule& owner,
