@@ -21,10 +21,9 @@ bool exclusiveBytes(const Ty& input) {
            (value->module == "ebi_mem" || value->module == "ebi");
 }
 
-// Two disjoint, exhaustive status rows can use one test. The failure
-// row must simply forward the error, so a known success can omit it
-// without losing an operation from the checked resource trace.
-std::optional<size_t> forwardingStatus(const RuntimeClauses& rows, const Env& outer) {
+// Two disjoint, exhaustive status rows can use one test. This proves
+// nothing about the work performed on either arm of a custom bind.
+std::optional<size_t> exhaustiveStatus(const RuntimeClauses& rows, const Env& outer) {
     if (rows.size() != 2)
         return {};
     std::optional<size_t> ok, error;
@@ -42,19 +41,48 @@ std::optional<size_t> forwardingStatus(const RuntimeClauses& rows, const Env& ou
                                                         !seen.insert(p->binding).second)))
                 return {};
         }
-        if (pat->args[0]->text == "ok") {
+        if (pat->args[0]->text == "ok")
             ok = i;
-        } else if (pat->args[0]->text == "error" && row.body.size() == 1) {
-            const auto& body = row.body.front();
-            if (body->op != Op::Tuple || body->stack || body->gc || body->args.size() != 2 ||
-                body->args[0]->op != Op::Atom || body->args[0]->text != "error" ||
-                body->args[1]->op != Op::Var || !pat->args[1]->binding ||
-                pat->args[1]->binding != body->args[1]->binding)
-                return {};
+        else if (pat->args[0]->text == "error")
             error = i;
-        }
     }
     return error ? ok : std::nullopt;
+}
+
+// Only drop an entire failure row on statically known success if it
+// simply forwards the error, preserving the audited resource trace.
+bool forwardsError(const RuntimeClause& row) {
+    if (row.body.size() != 1)
+        return false;
+    const auto& body = row.body.front();
+    const auto& reason = row.patterns.front()->args[1];
+    return body->op == Op::Tuple && !body->stack && !body->gc && body->args.size() == 2 &&
+           body->args[0]->op == Op::Atom && body->args[0]->text == "error" &&
+           body->args[1]->op == Op::Var && reason->binding &&
+           reason->binding == body->args[1]->binding;
+}
+
+// Both exhaustive arms start with the same discarded direct call. Its
+// literal arguments use no pattern bindings, and the result has no owner.
+// Share its execution after evaluating the scrutinee and callback producer.
+bool commonStatusCall(const RuntimeClauses& rows) {
+    if (rows[0].body.size() < 2 || rows[1].body.size() < 2)
+        return false;
+    const auto& x = rows[0].body.front();
+    const auto& y = rows[1].body.front();
+    if (x->op != Op::Call || y->op != Op::Call || !x->target || !y->target || x->target->external ||
+        y->target->external || x->target->module != y->target->module ||
+        x->target->key != y->target->key || x->args.size() != y->args.size() || x->stack ||
+        y->stack || x->gc || y->gc || x->type->kind != K::Literal || !equal(x->type, y->type))
+        return false;
+    for (size_t i = 0; i < x->args.size(); ++i) {
+        const auto& a = x->args[i];
+        const auto& b = y->args[i];
+        if ((a->op != Op::Atom && a->op != Op::Int) || a->op != b->op || a->text != b->text ||
+            a->stack || b->stack || a->gc || b->gc || !equal(a->type, b->type))
+            return false;
+    }
+    return true;
 }
 
 // A finite selection can return a different literal status on each
@@ -269,11 +297,14 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
     if (tuple)
         column = &column->fields.front();
 
+    Normal common;
     auto row = [&](size_t index, bool keyed, Block* failure) {
         const auto& clause = choices[index];
         if (clause.patterns.size() != inputs.size())
             reject(clause.loc, "inconsistent clause arity");
         auto local = outer;
+        if (common)
+            local.evaluated.emplace(clause.body.front().get(), *common);
         bool soleClause = specialized() && choices.size() == 1;
         if (keyed && !tuple && column->kind == Value::Result) {
             const auto& pat = clause.patterns.front();
@@ -332,9 +363,20 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
                 return;
             }
         }
-        if (auto ok = forwardingStatus(choices, outer)) {
+        if (auto ok = exhaustiveStatus(choices, outer)) {
+            if (owners.empty() && afterScopes.empty() && !inGuard && outer.evaluated.empty() &&
+                commonStatusCall(choices)) {
+                const auto& call = choices.front().body.front();
+                if (!mayWait(call) &&
+                    definitions.contains({call->target->module, call->target->key})) {
+                    auto env = outer;
+                    common = expression(call, env, false);
+                    if (!common)
+                        return;
+                }
+            }
             auto* success = b.CreateIsNull(column->data);
-            if (success == b.getTrue()) {
+            if (success == b.getTrue() && forwardsError(choices[1 - *ok])) {
                 row(*ok, true, nullptr);
                 return;
             }

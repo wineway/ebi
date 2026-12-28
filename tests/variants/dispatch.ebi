@@ -1,0 +1,62 @@
+-module(dispatch).
+-export([direct/2, explicit/2, statement/2, field/2, distinct/2, guarded/2]).
+-record(r, {t :: i32(), d :: i32()}).
+
+-spec source(i32()) -> outcome:result(i32()).
+source(I) ->
+    marks:event(1),
+    case I of 0 -> {error,missing}; _ -> {ok,I} end.
+
+-spec next(i32()) -> outcome:result(i32()).
+next(I) ->
+    marks:event(4),
+    _ = 1 div (I - 1),
+    {ok,I}.
+
+-spec make(i32()) -> fun((i32()) -> outcome:result(i32())).
+make(D) -> marks:event(2), _ = 1 div D, fun next/1.
+
+-spec direct(i32(),i32()) -> outcome:result(i32()).
+direct(I,D) ->
+    R = source(I),
+    marks:event(2), _ = 1 div D,
+    marks:event(5),
+    case R of
+        {error,_} -> {error,translated};
+        {ok,X} -> next(X), next(X)
+    end.
+
+-spec explicit(i32(),i32()) -> outcome:result(i32()).
+explicit(I,D) -> outcome:bind(source(I),make(D)).
+
+-spec statement(i32(),i32()) -> outcome:result(i32()).
+statement(I,D) ->
+    maybe
+        X <- begin R = source(I), marks:event(2), _ = 1 div D, R end,
+        next(X)
+    end.
+
+-spec field(i32(),i32()) -> outcome:result(i32()).
+field(I,D) ->
+    R = #r{t=I,d=D},
+    maybe
+        R := R#r{t <- begin
+            Input = source(R#r.t), marks:event(2), _ = 1 div R#r.d, Input
+        end},
+        next(R#r.t)
+    end.
+
+-spec distinct(i32(),i32()) -> outcome:result(i32()).
+distinct(I,D) ->
+    case source(I) of
+        {ok,_} -> marks:event(5), {ok,D};
+        {error,_} -> marks:event(6), {error,translated}
+    end.
+
+%% A negative success payload misses the guard without executing the mark.
+-spec guarded(i32(),i32()) -> outcome:result(i32()).
+guarded(I,D) ->
+    case source(I) of
+        {ok,X} when X > 0 -> marks:event(5), {ok,D};
+        {error,_} -> marks:event(5), {error,translated}
+    end.

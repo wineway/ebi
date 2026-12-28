@@ -177,6 +177,28 @@ def journal(host, root, tools):
         compare(tools, out, "ledger", pairs)
 
 
+def dispatch(host, root, tools):
+    # Both status arms mark the same event before the custom operation
+    # translates an error or runs the continuation twice. The control
+    # spells the common event once, after evaluating both arguments.
+    tests = Path(__file__).parent
+    src = root / "dispatch.ebi"
+    src.write_bytes((tests / "variants/dispatch.ebi").read_bytes())
+    impl = OUTCOME.replace("-> {error, Why};", "-> marks:event(5), {error, translated};")
+    (root / "outcome.ebi").write_text(impl.replace("BODY", "marks:event(5), F(X), F(X)"))
+    host.compile(tests / "llvm_dispatch.cpp", root / "dispatch.o")
+    pairs = dict.fromkeys(("explicit", "statement", "field"), "direct")
+    for level, inline in product(range(4), (False, True)):
+        flags = [f"-O{level}"] + ([] if inline else ["--no-inline"])
+        out = root / "dispatch" / "-".join(flags)
+        host.run(host.ebi, "build", src, *flags, "--emit-llvm", "--opt-report", "-o", out)
+        abi = json.loads((out / "dispatch.abi.json").read_bytes())
+        host.link(root / "run", root / "dispatch.o", *sorted(out.glob("*.o")),
+                  flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
+        host.run(root / "run", str(abi["atoms"]["translated"]), str(abi["status"]["case_clause"]))
+        compare(tools, out, "dispatch", pairs)
+
+
 def identity(host, root, tools, effects):
     tests = Path(__file__).parent
     source = (tests / "variants/identity_cost.ebi").read_text()
@@ -239,6 +261,7 @@ def run(root):
         flags = [f"-O{level}"] + ([] if inline else ["--no-inline"])
         exercise(host, root, tools, kind, flags)
     journal(host, root, tools)
+    dispatch(host, root, tools)
     for effects in (False, True):
         identity(host, root, tools, effects)
 
