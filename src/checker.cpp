@@ -1363,7 +1363,8 @@ Ty Checker::infer(const Node& e,Env& env,Ty hint) {
     // A maybe input is synthesized once to select the operation. Reuse
     // that judgment when it becomes the first argument of bind/2.
     if (maybe && maybe->checked.erase(e)) return e->type;
-    if (maybe && !hint && maybe->producers.contains(e)) hint=maybeStepHint(e);
+    if (maybe && (!hint || hint->kind==K::Var) && maybe->producers.contains(e))
+        if (auto selected=maybeStepHint(e)) hint=selected;
     if (e->gc && (inGuard || inProof || current->pure() || current->erased()))
         fail(*e->gc,"E_GC_SITE: gc:hint/1 requires a runtime expression");
     if (e->stack && (inGuard || current->pure()))

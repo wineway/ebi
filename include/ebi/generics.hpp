@@ -14,7 +14,7 @@ std::set<std::string> moduleCandidates(const Function& f, const std::string& rec
 void resolveOperation(Program& program, Function& f, const Node& e);
 // Declared result with any receiver fixed by the call arguments. This
 // does not instantiate a generic or check/evaluate its body.
-Ty declaredCallType(const Node& call, const Env& env);
+Ty declaredCallType(const Node& call, const Env& env, const Types& arguments = {});
 void requireMonadFail(Program& program, const Ty& head, const Loc& loc, const std::string& missing);
 void validateBehaviours(Program& program);
 void checkSelectedHeads(const Node& call, const Subst& heads, const Types& arguments);

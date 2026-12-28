@@ -36,6 +36,7 @@ Node stepInput(const Node& edge) {
 struct Checker::StepDeclarations {
     Checker& checker;
     Env env;
+    std::map<Ty, const Signature*> references;
 
     void remember(const Node& pattern, const Ty& type, bool shadow = false) {
         if (shadow)
@@ -60,6 +61,69 @@ struct Checker::StepDeclarations {
         return expression(body.back(), producer);
     }
 
+    Ty lambda(const Node& x, bool producer = false) {
+        Types results;
+        for (auto& clause : x->clauses) {
+            auto inner = *this;
+            for (auto& pattern : clause.patterns)
+                inner.remember(pattern, ty(K::Any), true);
+            auto t = inner.sequence(clause.body, producer);
+            if (!t)
+                return {};
+            results.push_back(t);
+        }
+        return function(Types(x->clauses.front().patterns.size(), ty(K::Any)),
+                        unionOf(std::move(results)));
+    }
+
+    // A data variable can be returned unchanged, including through a
+    // tuple or a callback result. Only positions contributing the entire
+    // step result can pass the layer's receiver to a generic producer.
+    Ty returned(const Node& call, const Signature& sig, const Ty& output, bool producer,
+                size_t first = 0) {
+        if (!contains(output, K::Var) || sig.inputs.size() + first != call->args.size())
+            return output;
+        Subst actual;
+        auto selected = [&](const Ty& formal) {
+            return producer && !output->application && output->kind == K::Var &&
+                   formal->kind == K::Var && formal->name == output->name;
+        };
+        auto collect = [&](this auto&& self, const Ty& formal, const Ty& value) -> void {
+            if (!value)
+                return;
+            if (formal->kind == K::Var) {
+                auto [it, inserted] = actual.try_emplace(formal->name, value);
+                if (!inserted)
+                    it->second = unionOf({it->second, value});
+                return;
+            }
+            auto input = base(formal), arg = base(value);
+            if (input->kind != arg->kind || input->args.size() != arg->args.size())
+                return;
+            if (input->kind == K::Fun && !input->args.empty())
+                self(input->args.back(), arg->args.back());
+            else if (input->kind == K::Product)
+                for (size_t i = 0; i < input->args.size(); ++i)
+                    self(input->args[i], arg->args[i]);
+        };
+        auto argument = [&](this auto&& self, const Ty& formal, const Node& arg) -> void {
+            if (!contains(formal, K::Var))
+                return;
+            auto input = base(formal);
+            if (input->kind == K::Product && arg->op == Op::Tuple && !arg->sourceConstraint &&
+                input->args.size() == arg->args.size()) {
+                for (size_t i = 0; i < arg->args.size(); ++i)
+                    self(input->args[i], arg->args[i]);
+            } else if (input->kind == K::Fun && !input->args.empty() && arg->op == Op::Lambda)
+                collect(input, lambda(arg, selected(input->args.back())));
+            else
+                collect(input, expression(arg, selected(input)));
+        };
+        for (size_t i = 0; i < sig.inputs.size(); ++i)
+            argument(sig.inputs[i], call->args[i + first]);
+        return actual.empty() ? output : substitute(output, actual);
+    }
+
     Ty expression(const Node& x, bool producer = false) {
         switch (x->op) {
         case Op::Var:
@@ -73,20 +137,48 @@ struct Checker::StepDeclarations {
                     t = x->args.back()->sourceConstraint;
                 return t ? patternField(t, x->recordField->slot) : Ty{};
             }
-            if (producer && x->target && x->target->sig && x->target->sig->output->kind == K::Hkt) {
-                checker.maybe->producers.insert(x);
-                if (auto t = declaredCallType(x, env))
+            if (x->target && x->target->sig && x->target->sig->output->kind == K::Hkt) {
+                const auto& sig = *x->target->sig;
+                Types arguments(x->args.size());
+                for (size_t i = 0; i < arguments.size(); ++i)
+                    if (contains(sig.inputs.at(i), K::Hkt))
+                        arguments[i] = expression(x->args[i]);
+                auto it = sig.interfaces.find(sig.output->name);
+                bool constrained =
+                    producer && it != sig.interfaces.end() && monadInterface(it->second);
+                if (constrained)
+                    checker.maybe->producers.insert(x);
+                if (auto t = declaredCallType(x, env, arguments); t || !constrained)
                     return t;
-                return checker.maybeStepHint(x);
+                if (auto hint = checker.maybeStepHint(x))
+                    return hint;
+                // An open producer contributes no head of its own. A
+                // sibling branch may supply one before ordered checking.
+                return ty(K::Bottom);
             }
-            [[fallthrough]];
-        case Op::Ref:
+            if (x->target && x->target->sig)
+                return returned(x, *x->target->sig, declaredCallType(x, env), producer);
             return declaredCallType(x, env);
-        case Op::Apply:
-            if (auto t = expression(x->args.front());
-                t && base(t)->kind == K::Fun && !base(t)->args.empty())
+        case Op::Ref: {
+            auto t = declaredCallType(x, env);
+            if (t && x->target && x->target->sig) {
+                if (!x->target->sig->constructors.empty())
+                    return {};
+                references.emplace(t, &*x->target->sig);
+            }
+            return t;
+        }
+        case Op::Lambda:
+            return lambda(x);
+        case Op::Apply: {
+            const auto& target = x->args.front();
+            auto t = target->op == Op::Lambda ? lambda(target, producer) : expression(target);
+            if (auto ref = references.find(t); ref != references.end())
+                return returned(x, *ref->second, ref->second->output, producer, 1);
+            if (t && base(t)->kind == K::Fun && !base(t)->args.empty())
                 return base(t)->args.back();
             return {};
+        }
         case Op::Tuple: {
             if (x->sourceConstraint)
                 return x->sourceConstraint;
@@ -315,6 +407,13 @@ Ty Checker::maybeBlock(const Node& e, Env& outer, const Ty& hint) {
     // as the ordered pattern environments become available.
     StepDeclarations{*this, {env.bindings}}.layer(e, &context);
     auto result = maybeStatement(e, env, hint);
+    // A discarded step never reaches genericCall. Its declared Monad
+    // obligation still rules out falling back to ordinary matching.
+    if (!context.head && !context.producers.empty()) {
+        auto first = *std::ranges::min_element(context.producers, {}, &Expr::valueId);
+        fail(first->loc, "E_HKT_AMBIGUOUS: expected a named Monad constructor for " +
+                             first->target->sig->output->name + ", supply a named signature");
+    }
     if (context.arrow && !context.head)
         fail(*context.arrow, "E_MONAD_CONTEXT: <- requires a named Monad step in this maybe");
     maybe = parent;

@@ -38,6 +38,19 @@ choose(X, F) ->
 -spec forward(N(i32()), fun((i32()) -> N(B))) -> N(B) when N :: monad().
 forward(X, F) -> choose(X, F).
 """
+PRODUCERS = """-spec wrap(T) -> M(T) when M :: monad().
+wrap(X) -> M:pure(X).
+-spec pass(M(T)) -> M(T) when M :: monad().
+pass(X) -> X.
+-spec same(T) -> T.
+same(X) -> X.
+-spec first({T, U}) -> T.
+first({X, _}) -> X.
+-spec choose(T, U) -> U.
+choose(_, X) -> X.
+-spec from(fun(() -> T)) -> T.
+from(F) -> F().
+"""
 
 
 def run(file, *options, error=None):
@@ -122,9 +135,6 @@ def fields():
 
 
 def skipped_steps():
-    wrap = """-spec wrap(T) -> M(T) when M :: monad().
-wrap(X) -> M:pure(X).
-"""
     # Selecting a layer is static, including steps on a discarded edge.
     # Checking that edge must not cause the producer or its bind to run.
     suffixes = (
@@ -133,27 +143,52 @@ wrap(X) -> M:pure(X).
         "{A,B} = {fetch(I),I}, X <- A, save(X)",
         "X <- wrap(I), save(X)",
         "F = fun fetch/1, X <- F(I), save(X)",
+        "F = fun same/1, X <- F(fetch(I)), save(X)",
+        "F = fun() -> fetch(I) end, X <- F(), save(X)",
+        "X <- from(fun() -> fetch(I) end), save(X)",
+        "X <- first({fetch(I), other(I)}), save(X)",
+        "X <- choose(other(I), wrap(I)), save(X)",
+        "X <- pass(same(fetch(I))), save(X)",
         "X <- try fetch(I) after I end, save(X)",
         "X <- maybe Y ?= fetch(I), fetch(Y) end, save(X)",
         "R = #r{t=I,other=2}, R := R#r{t <- begin fetch(R#r.t) end}, save(R#r.t)",
+        "R = #r{t=I,other=2}, R := R#r{t <- same(fetch(R#r.t))}, save(R#r.t)",
     )
     for suffix in suffixes:
         text = "maybe true ?= false, " + suffix + " end"
-        step(text, "E_MONAD_FAIL", extra=wrap)
+        step(text, "E_MONAD_FAIL", extra=PRODUCERS)
         result.write_text(CAPABLE)
-        dump = step(text, extra=wrap)
+        dump = step(text, extra=PRODUCERS)
         assert dump.count("atom pattern_mismatch") == 1, dump
-        assert " lambda " not in dump and "call fetch" not in dump, dump
+        assert " lambda " not in dump and "call fetch" not in dump and "call wrap" not in dump, dump
         result.write_text(BASE)
     step("maybe true ?= false, X <- begin fetch(I) end, Y <- other(X), save(Y) end",
          "E_HKT_MISMATCH")
+    step("maybe true ?= false, X <- pass(same(other(I))), save(X) end",
+         "E_HKT_MISMATCH", extra=PRODUCERS)
+    step("maybe true ?= false, X <- from(fun() -> other(I) end), save(X) end",
+         "E_HKT_MISMATCH", extra=PRODUCERS)
     for rhs in ("begin wrap(I) end", "case I of 0 -> wrap(1); _ -> wrap(I) end",
-                "case I of 0 -> wrap(1); _ -> fetch(I) end", "try wrap(I) after I end"):
-        dump = step(f"maybe X <- {rhs}, save(X) end", extra=wrap)
+                "case I of 0 -> wrap(1); _ -> fetch(I) end", "try wrap(I) after I end",
+                "same(wrap(I))", "first({wrap(I), other(I)})"):
+        dump = step(f"maybe X <- {rhs}, save(X) end", extra=PRODUCERS)
         assert dump.count(" lambda ") == 1, dump
+    # The assignment hides the expected result. Later step declarations
+    # can select the named receiver for an earlier generic producer.
+    for rhs in ("case I of 0 -> wrap(X); _ -> fetch(X) end", "same(fetch(X))",
+                "choose(other(X), fetch(X))", "pass(same(fetch(X)))",
+                "from(fun() -> fetch(X) end)"):
+        dump = step(f"R = maybe X <- wrap(I), Y <- {rhs}, save(Y) end, R", extra=PRODUCERS)
+        assert dump.count(" lambda ") == 2 + rhs.startswith("from"), dump
     # An argument or discarded statement does not select a receiver.
     step("maybe X <- begin fetch(I), I end, save(X) end", "E_MONAD_CONTEXT")
-    step("maybe X <- begin wrap(I), fetch(I) end, save(X) end", "E_HKT_AMBIGUOUS", extra=wrap)
+    step("maybe X <- choose(fetch(I), I), save(X) end", "E_MONAD_CONTEXT", extra=PRODUCERS)
+    step("R = fetch(I), maybe F = fun(R) -> R end, X <- F(I), save(X) end", "E_MONAD_CONTEXT")
+    step("maybe X <- begin wrap(I), fetch(I) end, save(X) end", "E_HKT_AMBIGUOUS", extra=PRODUCERS)
+    step("maybe X <- first({I, wrap(I)}), save(X) end", "E_HKT_AMBIGUOUS", extra=PRODUCERS)
+    for op in ("?=", "<-"):
+        step(f"maybe true ?= false, X {op} wrap(I), save(X) end",
+             "E_HKT_AMBIGUOUS", output="false | result:result(boolean())", extra=PRODUCERS)
 
 
 def failure():
@@ -180,12 +215,9 @@ whole(X) -> maybe V ?= X, V end.
 """
     step("whole(fetch(I))", output="result:result(i32())", extra=plain)
     # Only the receiver is supplied by the result, never the payload.
-    wrap = """-spec wrap(T) -> M(T) when M :: monad().
-wrap(X) -> M:pure(X).
-"""
-    step("maybe X <- wrap(I), save(X) end", extra=wrap)
-    step("maybe X <- wrap(I), Y <- fetch(X), save(Y) end", extra=wrap)
-    step("maybe X <- wrap(I), X end", "E_HKT_AMBIGUOUS", output="i32()", extra=wrap)
+    step("maybe X <- wrap(I), save(X) end", extra=PRODUCERS)
+    step("maybe X <- wrap(I), Y <- fetch(X), save(Y) end", extra=PRODUCERS)
+    step("maybe X <- wrap(I), X end", "E_HKT_AMBIGUOUS", output="i32()", extra=PRODUCERS)
     library = root / "chain.ebi"
     library.write_text(LIBRARY)
     run(library, "--emit-interface", "-o", root / "pkg")

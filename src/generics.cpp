@@ -901,7 +901,7 @@ Ty Checker::moduleCall(const Node& e, Env& env, const Ty& hint) {
     return inferNode(e, env, hint);
 }
 
-Ty declaredCallType(const Node& call, const Env& env) {
+Ty declaredCallType(const Node& call, const Env& env, const Types& arguments) {
     auto sig = call->abstractCall                  ? call->abstractCall.get()
                : call->target && call->target->sig ? &*call->target->sig
                                                    : nullptr;
@@ -915,8 +915,12 @@ Ty declaredCallType(const Node& call, const Env& env) {
     // A free constructor in a callee is not the caller's variable of the
     // same spelling. Only return a higher-kinded result after selection.
     Selector inner{env};
-    for (size_t i = 0; i < call->args.size(); ++i)
-        inner.expression(sig->inputs.at(i), call->args[i]);
+    for (size_t i = 0; i < call->args.size(); ++i) {
+        if (arguments.empty())
+            inner.expression(sig->inputs.at(i), call->args[i]);
+        else
+            inner.type(sig->inputs.at(i), arguments.at(i), call->args[i]->loc);
+    }
     if (result->kind == K::Hkt && inner.heads.contains(result->name))
         return withArgs(inner.heads.at(result->name), result->args);
     return {};
