@@ -58,6 +58,11 @@ ebi_test(llvm_entry_contracts llvm_entry_contracts.py "${CMAKE_CXX_COMPILER}" "$
     "${PROJECT_BINARY_DIR}/aot-entry-contracts")
 ebi_test(llvm_entry_helpers llvm_entry_helpers.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
     "${PROJECT_BINARY_DIR}/aot-entry-helpers")
+add_test(NAME entry_measurement COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/benchmarks/native/entries/measure.py" --smoke
+    --ebi "$<TARGET_FILE:ebi>" --cxx "${EBI_BENCH_CLANG}" --objdump "${EBI_OBJDUMP}"
+    --output "${PROJECT_BINARY_DIR}/entry-measurement")
+set_tests_properties(entry_measurement PROPERTIES TIMEOUT 180 ENVIRONMENT "${compiler_env}")
 add_test(NAME cpu_measurement COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/benchmarks/native/dispatch.py" --smoke
     --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"

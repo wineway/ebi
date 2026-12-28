@@ -1,0 +1,98 @@
+# Verifying and optimizing host objects
+
+These examples use the [Linux x86-64 build](../README.md) and start in the repository root. All optimization modes in this guide are opt-in. The ordinary build uses the baseline CPU and `-O2`. Compare one change at a time and retain the ABI report for the objects you actually link.
+
+## Fixed-layout host entries
+
+The [order example](../spec/11-runtime-interop.md#a-native-entry-point-with-boundary-checks) uses `-check({value/1, [native, zero_alloc]}).`. A C++ caller supplies a pointer to the validated native record and a separate `__uint128_t` result slot. The public symbol still returns a status code. Read the result only on success. A dynamic adapter must check the tag, arity and range of **all** fields before narrowing them. Its work is outside the verified entry.
+
+```sh
+build/native/ebi build tests/llvm_entry_contracts/entries.ebi -O2 \
+    --no-gc-budget 4096 --allocation-report --emit-llvm -o build/entries
+python3 -c 'import json; print(json.load(open("build/entries/entries.abi.json"))["entry_contracts"])'
+```
+
+The compiler accepts scalar arguments and flat native records of machine numbers, including borrowed records and refined fields. An entry can call private scalar helpers in its own module. The compiler checks the baseline ABI, LLVM before and after optimization, frame sizes and all branches in the emitted ELF. It rejects recursion, dynamic stack storage, context-dependent builds, exported callees and outside helpers. An operation may satisfy a contract at one optimization level and require an external helper at another.
+
+| Requirement | What to check in `entry_contracts` |
+|---|---|
+| `native` | The symbol, fixed representation and actual host entry agree. |
+| `zero_alloc` | `gc_heap_words` is zero on every path. |
+| `no_alloc` | `native_allocations` is zero. This requirement implies `zero_alloc`. |
+| `no_gc` | The host supplied an instruction budget at least as large as `instruction_bound`. |
+
+The host reserves the budget for each invocation. A missing or insufficient budget rejects `no_gc`. Supplying an unused budget also fails. Counts do not measure CPU cycles. Neither this rule nor the budget changes the [process-stack checks](native-stack.md) or [resource transfer contracts](interfaces.md#transfer-cost).
+
+To see how the compiler accounts for calls, build [an example with shared helpers](../tests/llvm_entry_helpers/routes.ebi) and inspect `bill/3`.
+
+```sh
+build/native/ebi build tests/llvm_entry_helpers/routes.ebi -O3 --no-inline \
+    --no-gc-budget 4096 -o build/routes
+python3 -c 'import json; rows = json.load(open("build/routes/routes.abi.json"))["entry_contracts"]; print(next(r for r in rows if r["function"] == "routes:bill/3"))'
+```
+
+In `machine_bodies`, start at the entry symbol. Add its `instructions` to the bounds for each symbol in `calls`. Repeated calls and tail jumps count at every site. The upper bound includes cold branches and error paths. Each `frame_bytes` describes one emitted function. Run the same example without `--no-inline` to see which calls remain. The compiler counts instructions from inlined helpers as part of their caller.
+
+For the order example, [measure direct calls and host conversion](../benchmarks/native/entries/README.md) using the same generated function and the same orders. The converted path includes validation of the tag and all five fields.
+
+## CPU selection for integer reductions
+
+```sh
+build/native/ebi build benchmarks/ebi/bench_sum.ebi -O3 \
+    --cpu dispatch --cpu-limit avx2 --emit-asm --opt-report -o build/sum
+```
+
+The compiler uses the proof for the unsigned unit-step reduction, including the checked fallback. A batch needs at least one eligible reduction. Leave loop versioning enabled and use `-O2` or `-O3`. The host must expose a stable common CPU feature set to all callers. The baseline path handles lengths below 64 without touching the selector cache. On the first longer call the selector checks CPU and OS register support. Its result is shared across the module. Calling the public query also initializes the cache.
+
+Read `cpu_dispatch` in the ABI report to find the actual symbols. The sample's query is `uint32_t ebi_cpu_v1_9_bench_sum(void)`. It returns 0 for baseline, 1 for AVX2 and 2 for AVX-512. The ceiling can lower this choice. It cannot force an unsupported version. Omit `--cpu-limit` for the AVX-512 ceiling. Strict floating-point functions stay on the baseline path. For [reproducible timing](../benchmarks/native/README.md#cpu-dispatch-and-profile-measurements), separate the first probe from steady-state calls.
+
+## Cross-module linking
+
+```sh
+build/native/ebi build tests/llvm_lto/shop.ebi tests/llvm_lto/rates.ebi \
+    tests/llvm_lto/audit.ebi -O3 --lto thin --opt-report -o build/shop
+```
+
+The `audit` module calls `shop`, which calls `rates`. Each optimized input has a declaration for the actual imported public scalar call. Inspect a bitcode file with `llvm-dis-21 build/shop/audit.lto.bc -o -`. Repeat with `--no-inline` to examine the retained calls. The ordinary object path can have private copies of the same functions.
+
+| Requested mode | Files for one host link |
+|---|---|
+| Ordinary | The complete set of ordinary `.o` files. |
+| `--lto thin` | One `.lto.obj` per module. |
+| `--lto full` | The entry module's single combined `.lto.obj`. |
+
+Use `lto.objects` from any member's ABI report for the complete optimized list. These are x86-64 ELF objects. The `.lto.bc` files are LLVM bitcode inputs. Linking the ordinary and optimized sets together would define the same entries twice. All modules in an optimized group must be rebuilt together, including when switching back to ordinary outputs.
+
+## Training and using a profile
+
+This example uses the compiler-rt profile archive for Clang 21.1. The training and evaluation commands deliberately use different inputs. The host checks the Ebi results against a separate reference implementation. Its printed elapsed time includes validation.
+
+```sh
+set -eu
+runtime=${PROFILE_RT:-$(clang++-21 --print-file-name=libclang_rt.profile-x86_64.a)}
+test -f "$runtime"
+mkdir -p build/profile
+build/native/ebi build tests/llvm_pgo/orders.ebi tests/llvm_pgo/tariff.ebi \
+    -O3 --profile-generate -o build/profile/train
+clang++-21 -std=c++20 -O3 tests/llvm_pgo/host.cpp build/profile/train/*.o \
+    -Wl,-u,__llvm_profile_runtime "$runtime" -o build/profile/train-host
+LLVM_PROFILE_FILE=build/profile/orders.profraw build/profile/train-host train
+llvm-profdata-21 merge build/profile/orders.profraw -o build/profile/orders.profdata
+build/native/ebi build tests/llvm_pgo/orders.ebi tests/llvm_pgo/tariff.ebi \
+    -O3 --profile-use build/profile/orders.profdata --opt-report -o build/profile/use
+clang++-21 -std=c++20 -O3 tests/llvm_pgo/host.cpp build/profile/use/*.o \
+    -o build/profile/eval-host
+build/profile/eval-host evaluate
+```
+
+To use a separately installed runtime, export `PROFILE_RT` with its archive path before running the example. Set `-DEBI_PROFILE_RUNTIME=/path/to/libclang_rt.profile-x86_64.a` when configuring CMake to enable the training and measurement tests if Clang cannot find the archive.
+
+For LTO, keep the same `--lto` setting in both builds. Substitute the optimized object group for the ordinary objects in **both** host links. The ordinary objects remain a separate comparison build. The training link needs the profile runtime. The final host does not.
+
+Each `profile.functions` row identifies a symbol, record, control-flow hash and counter count. During use, `observed` records whether training reached the function. Cold entries and unobserved errors remain callable. Merge complete profiles. A sparse merge that drops untrained functions is incomplete. The identity includes the source snapshot, target, compiler version, specialization and code generation settings. Training and use can request different diagnostic reports.
+
+Add `--verify-only` to the original LTO or profile build command to check the existing batch in place. The compiler regenerates the artifacts privately and compares all requested bytes, including the reports and bitcode. The check does not load the published objects, update a running host or replace files. An unsuccessful rebuild leaves the previous batch intact. The LTO and profile modes use ordinary entries without a process context, host adapter or additional target requirements. LTO can also [dispatch verified local reductions](../spec/11-runtime-interop.md#cpu-dispatch-in-an-lto-group) while importing scalar computations. Training and using profiles currently require a baseline build without dispatch.
+
+When rebuilding Ebi with a different host C++ compiler, use the [cross-build check](../tests/README.md#rebuild-the-same-artifacts-with-different-ebi-binaries) to compare complete batches and replay the original publications. Keep the LLVM release, inputs, paths, target and code generation options fixed. A difference in the requested IR alone can cause a read-only check to fail.
+
+See the [runtime specification](../spec/11-runtime-interop.md#profile-guided-optimization) for the scope of these guarantees.

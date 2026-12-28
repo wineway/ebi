@@ -16,6 +16,39 @@ The standard tests cover the frontend, LLVM, and native execution. They include 
 
 On a Linux x86-64 native build, run `ctest --preset native -R 'standalone|llvm_cell_waits|process_groups|llvm_processes' --output-on-failure`. [Standalone programs](../docs/standalone.md) are compared with ordinary hosts across all four optimization levels. Tests check entry selection, scalar formats, exceptions, linked dependencies, execution without the toolchain, cancellation, quotas, stack selection, live roots and ownership. Recheck altered, mixed or incomplete publications without running a submitted program. The cell tests also use the IR probe to check that each resumed operation belongs to its original source and to the callback actually registered with the runtime.
 
+## Length specialization, recursive waits and host optimization
+
+- Run `ctest --preset rocq -R 'specialize_indices|llvm_index_specialization' --output-on-failure` for [the integer vector profile](../docs/index-specialization.md). These tests compare proof obligations, ordinary and specialized targets, and native results including overflow.
+- Run `ctest --preset native -R 'llvm_recursive_waits|llvm_wait_graph|control_flow' --output-on-failure` for non-tail recursion across a mandatory yield, bounded native stack use, cancellation and receive failure.
+- Run `ctest --preset native -R 'llvm_entry_|llvm_cpu_|llvm_lto|llvm_pgo|entry_measurement|cpu_measurement|pgo_measurement' --output-on-failure` for [host contracts, dispatch and link optimization](../docs/native-optimization.md). LLVM bitcode, object files, linked calls and the independently regenerated batch are checked separately. CMake detects the LLVM 21 profile runtime through Clang. Without that archive `llvm_pgo` still checks generation and invalid options. Training, use and `pgo_measurement` require the archive.
+
+### Rebuild the same artifacts with different Ebi binaries
+
+Run [the cross-build check](llvm_reproducible.py) manually from the repository root. Use the same checkout, LLVM 21.1 release, Linux x86-64 target and [pinned Rocq installation](../docs/rocq.md#building-from-a-clean-directory) for every build. The profile tests require `clang++-21`, `llvm-profdata-21` and the matching compiler-rt profile archive. Set `PGO_RT` to the archive path if Clang's resource directory does not contain it.
+
+```sh
+for preset in native gcc no-gc llvm asan
+do
+    cmake --preset "$preset"
+    cmake --build --preset "$preset" --target ebi --parallel 2
+done
+export EBI_ROCQ="$PWD/build/rocq-pure/bin/rocq"
+export EBI_ROCQCHK="$PWD/build/rocq-pure/bin/rocqchk"
+PGO_RT=${PGO_RT:-"$(clang++-21 -print-resource-dir)/lib/linux/libclang_rt.profile-x86_64.a"}
+out=$(mktemp -d build/cross-builds.XXXXXXXX)
+python3 -B tests/llvm_reproducible.py --out "$out" --runtime "$PGO_RT" \
+    --native build/native/ebi --gcc build/gcc/ebi --no-gc build/no-gc/ebi \
+    --llvm build/llvm/ebi --asan build/asan/ebi
+```
+
+Use a new or empty `--out` directory for each run. For a two-build comparison, keep `--native` as the reference and supply one other compiler, for example `--gcc`. Only `--llvm` denotes a build without runtime support. It must reject both process examples with the expected diagnostics and leave no partial batch.
+
+The 15 batches cover length specialization, fixed entry contracts, staged and fused numeric sequences, recursive waits, receive failure, CPU dispatch, dispatch with both LTO modes, and profile generation and use for ordinary objects, ThinLTO and full LTO. The [native host](llvm_pgo/host.cpp) trains one shared profile per link mode and checks the optimized result on separate inputs.
+
+The driver compares every requested file byte for byte. Each compiler also runs `--verify-only` on the eight LTO or profile batches built by `--native`. The [read-only checks](../spec/11-runtime-interop.md#rebuilding-a-batch-with-another-compiler-build) compare contents, inodes and modification times before and after replay. A second compiler must reject changed options and a copy missing a bitcode member.
+
+Inspect `$out/cross-builds.json` for compiler versions and hashes, source and profile digests, options, output hashes, successful replays and expected rejections. `$out/commands.log` retains commands, elapsed times, host output and diagnostics even if a check fails. The original files remain under `$out/<batch>/<build>/` for inspection.
+
 ## Numeric sequences and exceptions
 
 Run `ctest --preset native -R 'sequence_plan|llvm_sequences|llvm_error_atoms' --output-on-failure` to compare [staged and fused loops](../docs/arrays.md#running-a-native-reduction). The planner tests use real erased programs and altered IR. Native tests compare callback order, mailbox traces, checked lookups, empty inputs, ordered floats, signed sums, explicit allocations and resource cleanup. They inspect the loop bodies and temporaries before LLVM optimization and check object imports after code generation. The atom tests distinguish exceptions from returned error tags, including across checked calls, and protect unused result slots against accidental reads.

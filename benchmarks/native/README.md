@@ -46,7 +46,7 @@ build/llvm/ebi build benchmarks/ebi/bench_sum.ebi --backend llvm -O3 \
 build/llvm/ebi build examples/demo.ebi -o build/demo
 ```
 
-By default, `build` uses LLVM and publishes `.o` and `.abi.json` files directly in `out/` or the directory specified by `-o`. Tests compare the artifacts with and without an explicit `--backend llvm`, then compare all files in the previous output directory when a later module in the same batch fails. The defaults are `-O2` and the baseline CPU for `linux-x86_64`. Use `--cpu native` only for a matching local deployment. Each ELF file is checked for architecture, format, expected exports, and unresolved symbols. The compiler diagnoses unsupported LTO, PGO, and mandatory `native` and `no_gc` requirements. Enabling the native runtime allows supported [`stack` programs](../../docs/native-stack.md) to build. The compiler can verify `zero_alloc` for some closed chains of stack calls and for the direct transfer of checked buffers described below. It can verify `no_alloc` only for the latter.
+By default, `build` uses LLVM and publishes `.o` and `.abi.json` files directly in `out/` or the directory specified by `-o`. Tests compare the artifacts with and without an explicit `--backend llvm`, then compare all files in the previous output directory when a later module in the same batch fails. The defaults are `-O2` and the baseline CPU for `linux-x86_64`. Use `--cpu native` only for a matching local deployment. Each ELF file is checked for architecture, format, expected exports, and unresolved symbols. The [host optimization guide](../../docs/native-optimization.md) describes the supported CPU dispatch, ThinLTO, full LTO and profile-guided builds. It also covers `native`, `zero_alloc`, `no_alloc` and budgeted `no_gc` for fixed-layout leaf entries. Enabling the native runtime allows supported [`stack` programs](../../docs/native-stack.md) to build. The compiler can verify `zero_alloc` for some closed chains of stack calls and for the direct transfer of checked buffers described below. A direct transfer can also satisfy `no_alloc`.
 
 ## Controlled test ABI
 
@@ -72,6 +72,23 @@ At `-O2` and `-O3`, the compiler can generate two paths for an unsigned integer 
 A sufficient length bound for accumulating `u32` into `u64` is 4294967297. The original path handles longer inputs. To disable this optimization, use `--no-loop-versioning`. Tests with a `u8` accumulator exercise both the fast path and the path that retains the checks. Counterexamples cover overflow, nonzero starting values, and changes in stride. The `loop_versions` report records the conditions, source locations, and transformation sites.
 
 The counts of instructions, branches, calls, reads, writes, and stack slots in `.opt.json` and `.allocation.json` refer to static sites in LLVM IR. Dynamic costs without execution data remain `null`. A view pointing to its original source establishes only the identity of the storage at delivery. Separate runtime tests exercise pinning, relocation, and address lookup after relocation for [registered read-only byte roots](../../src/runtime/views.md). General GC root maps, comprehensive copy tracking, and a stable FFI await later validation.
+
+## CPU dispatch and profile measurements
+
+[The dispatch driver](dispatch.py) builds the same Ebi source five ways. It compares checked loops, ordinary versioned loops and three dispatch ceilings. Run on a permitted CPU, with the first short call and the first eligible call timed separately.
+
+```sh
+python3 -B benchmarks/native/dispatch.py --ebi build/native/ebi \
+    --cxx clang++-21 --objdump llvm-objdump-21 --output build/dispatch-samples
+```
+
+Each paired round uses fresh processes, randomized profile order and identical input hashes and call counts across profiles. Inspect `dispatch.json` and the linked assembly to distinguish generated variants from the selected tier. The short calls always use the baseline path. `--smoke` checks the workload with two rounds. The standard run uses 16 rounds. Keep the input size, object size and first-call cost with the steady-state measurements.
+
+[The PGO driver](pgo/README.md) compares a separate two-module workload with and without training across ordinary, ThinLTO and full LTO builds. Use its disjoint training and evaluation data. CPU dispatch and profile training currently run as separate experiments.
+
+## Direct and converted order calls
+
+The [entry benchmark](entries/README.md) measures a complete `order:value/1` with `native` and `zero_alloc`. The direct path starts from a prevalidated record. The dynamic path checks the tag, arity and every field before calling the same generated function. Each path has a matching C++ implementation and its own timing distribution. The host conversion is outside the verified entry.
 
 ## Comparison methodology
 

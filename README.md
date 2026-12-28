@@ -52,6 +52,10 @@ build/native/ebi check tests/drop_cases/packet.ebi --emit-interface -o build/int
 - `--emit-interface` packages the library's **complete source code** and a normalized summary in an `.ebii` file. The base format is v2. Batches that include uninitialized allocations, checked buffer inputs, typed heap objects, or update summaries use v3. A package with a memory contract uses [v4](docs/interfaces.md#memory-replay) and requires consumers to repeat the Iris check. Rebuild invalidated libraries and their clients together from source. `check --emit-interface` publishes checked source alone. `build --emit-interface` also publishes native objects. Clients load and revalidate the package with `-I build/interfaces`. See [separate compilation and resource transfer](docs/interfaces.md).
 - `build -o build/release --emit-rocq build/release/Model.v` publishes the model and build artifacts together. A failure leaves the last successful release intact. To inspect the original proposition when a proof fails, use `verify --emit-rocq Model.v` or put the diagnostic file outside the build output directory.
 
+## Optimizing a native build
+
+[Verify scalar and record entry contracts, select a CPU implementation, and compare LTO and profile-guided builds](docs/native-optimization.md). The [integer vector example](docs/index-specialization.md) shows how a proof of length selects a private implementation while retaining the generic entry.
+
 ## Native variants and external inputs
 
 Use [the variant examples](docs/variants.md) to compare `case`, `maybe` and a specialized generic bind. The LLVM reports show which calls were specialized, which tags survived optimization and how private arguments cross a call. An [explicit integer adapter](docs/interfaces.md#host-integer) also lets a host supply an untrusted value to a guarded index operation.
