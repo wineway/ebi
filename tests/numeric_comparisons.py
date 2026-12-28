@@ -99,6 +99,17 @@ def incompatible(root):
          "-> M = case B of true -> #{a=>1}; false -> #{} end, M == #{a=>X}", "=="),
         ("", "", "-> #{1.0=>1.0} == #{1.0=>1}", "=="),
         ("", "", "-> {ok,{1}} == {ok,{1.0}}", "=="),
+        ("", "", "-> {error(stop),1} == {a,1.0}", "=="),
+        ("", "", "-> [error(stop),1] == [a,1.0]", "=="),
+        ("", "", "-> {#{i=>error(stop),j=>1}} == {#{i=>a,j=>1.0}}", "=="),
+        ("boolean(), u8(), u32()", "B,X,Y",
+         "-> T = case B of true -> {ok,X}; false -> {ok,Y} end, element(2,T) == Y", "=="),
+        ("boolean(), u8(), u32()", "B,X,Y",
+         "-> L = case B of true -> [X]; false -> [Y] end, hd(L) == Y", "=="),
+        ("boolean(), atom(), u8(), u32()", "B,K,X,Y",
+         "-> M = case B of true -> #{K=>X}; false -> #{i=>Y} end, map_get(i,M) == Y", "=="),
+        ("boolean(), atom(), u8(), u32()", "B,K,X,Y",
+         "-> M = case B of true -> #{K=>X}; false -> #{i=>Y} end, #{i:=A} = M, A == Y", "=="),
         ("boolean(), u8(), u32()", "B,X,Y", "-> V = case B of true -> X; false -> Y end, V == Y", "=="),
         ("u32() | u8(), integer()", "X,Y", "when X =:= 1 -> X == Y; f(_,_) -> false", "=="),
         ("u32(), u8()", "X,Y", "-> if X > 0 -> X == Y; true -> false end", "=="),
@@ -112,6 +123,23 @@ def incompatible(root):
     for other in ("integer()", "u8()"):
         reject(root, source(other, "Y", "-> T = #r{x=1}, T#r.x == Y",
                             "-record(r, {x :: u32()}).\n"), "==")
+    # A second join must preserve the comparison format of each possible
+    # field, independently of which outer alternative is visited first.
+    for x, y, read in (("{V}", "{Y}", "element(1,T)"),
+                       ("[V]", "[Y]", "hd(T)"),
+                       ("#{i=>V}", "#{i=>Y}", "map_get(i,T)"),
+                       ("#{i=>V}", "M", "map_get(i,T)"),
+                       ("#{i=>X,K=>Y}", "M", "map_get(i,T)")):
+        for a, b in ((x, y), (y, x)):
+            body = ("-> V = case D of true -> X; false -> Y end, "
+                    f"T = case B of true -> {a}; false -> {b} end, {read} == Y")
+            reject(root, source("boolean(),boolean(),u8(),u32(),atom(),#{i:=u32()}",
+                                "B,D,X,Y,K,M", body), "==")
+    for branch in ("#{other=>X}", "#{K=>X}"):
+        for a, b in ((branch, "M"), ("M", branch)):
+            body = f"-> T = case B of true -> {a}; false -> {b} end, map_get(other,T) == Y"
+            reject(root, source("boolean(),atom(),u8(),u32(),#{atom()=>u32(),i=>u8()}",
+                                "B,K,X,Y,M", body), "==")
     reject(root, source("u8()", "Y", "-> #r{x=1} == {r,Y}",
                         "-record(r, {x :: u32()}).\n"), "==")
     reject(root, source("narrow(), u16()", "X,Y", "-> X == Y", "-type narrow() :: u8().\n"),
@@ -120,6 +148,7 @@ def incompatible(root):
     reject(root, source("", "", "-> {1.0} == {1}", "-total([f/0]).\n"), "==",
            modes=("check", "verify", "build"))
     for kind, test, literal in (("u8", "X < 256", "256"), ("u8", "-1 == X", "1"),
+                                ("u8", "{error(stop),256} == {a,X}", "256"),
                                 ("i8", "X /= -129", "129"), ("i8", "128 > X", "128"),
                                 ("f32", "3.5e38 == X", "3.5e38")):
         reject(root, source(f"{kind}()", "X", "-> " + test), literal, error="E_NUMERIC_RANGE")
@@ -143,6 +172,7 @@ def compatible(root):
         ("f32()", "X", "-> #{k=>X} == #{k=>1.1}"),
         ("atom(), u8()", "K,Y", "-> #{K=>Y} == #{K=>1}"),
         ("atom()", "K", "-> #{K=>1.0, K=>1} == #{K=>1}"),
+        ("u8()", "X", "-> [error(stop),1] == [a,X]"),
         ("atom(), u8()", "K,Y", "-> A = #{K=>Y}, A == #{K=>1}"),
         ("", "", "-> #{1=>1.0} == #{1.0=>1}"),
         ("", "", "-> #{0.0=>1.0} == #{-0.0=>1}"),

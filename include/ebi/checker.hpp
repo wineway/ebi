@@ -79,6 +79,9 @@ class Checker {
     void recordResult(const Function& f,const Ty& output);
     Ty callResult(const Node& e,Ty result,const Subst& subst);
     Ty recordOrigin(const Node& e,Ty type,const Env& env);
+    Ty mapMember(const Ty& input,const Ty& matched,const Node& key,const Node& source,
+                 const Env& env) const;
+    Ty mapResult(const Node& expr,const Env& env,bool hints=false) const;
     Node aggregateSource(const Node& expr,const Env& env) const;
     Node commonField(const Node& tuple,size_t index,const Env& env) const;
     Node tupleProjection(const Node& expr,const Env& env) const;
@@ -144,7 +147,7 @@ class Checker {
     Ty construct(const Node& e, Env& env, const Ty& hint);
     Ty binary(const Node& e, Env& env, bool pattern);
     void bind(const Node& pat, Ty type, Env& env, bool& linear, bool erased = false,
-              Origin origin = {}, bool scoped = false);
+              Origin origin = {}, bool scoped = false, const Node& source = {});
     Ty shape(const Node& pat, const Env& env, bool refined);
     bool narrow(const Node& test, Env& env, bool truth);
     Env merge(const std::vector<Env>& branches, const Env& fallback);

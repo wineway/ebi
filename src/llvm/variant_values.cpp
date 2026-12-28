@@ -250,6 +250,18 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         return result;
     }
 
+    // BindingMerge has no separate declared type. Recover it from the
+    // narrowed bindings, independently of the branch expression's result.
+    auto edgeType = [&] {
+        Types alternatives;
+        for (const auto& value : values) {
+            if (!logicalType(value))
+                reject(loc, "missing selection edge type");
+            alternatives.push_back(logicalType(value));
+        }
+        return unionOf(std::move(alternatives));
+    };
+
     // Local, unboxed tuples keep a separate SSA column for every field.
     // Recurse at the original boundaries, including the zero-field tuple.
     auto tuple = expected;
@@ -258,11 +270,14 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
             return logicalType(item) && equal(logicalType(first), logicalType(item));
         }))
         tuple = logicalType(first);
-    // A try can return distinct refinements of the same unboxed tuple.
+    if (localProduct && !tuple && all(Value::Aggregate))
+        tuple = edgeType();
+    auto logical = tuple;
+    bool localTuple = localProduct && all(Value::Aggregate) && tuple && !variantShape(tuple);
+    // An expression can return distinct refinements of the same unboxed tuple.
     // Use a common column type for each field while keeping the checked
     // union as the logical type. Tagged alternatives keep their own layout.
-    if (localProduct && all(Value::Aggregate) && tuple && !variantShape(tuple) &&
-        tuple->kind == K::Union && !tuple->args.empty()) {
+    if (localTuple && tuple->kind == K::Union && !tuple->args.empty()) {
         const auto arity = first.fields.size();
         if (std::ranges::all_of(tuple->args, [&](const Ty& item) {
                 return item->kind == K::Product && !item->layout && item->name.empty() &&
@@ -278,14 +293,14 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
             tuple = ty(K::Product, {}, std::move(fields));
         }
     }
-    if ((tupleScope || (localProduct && !variantShape(expected))) && all(Value::Aggregate) &&
-        tuple && tuple->kind == K::Product && !tuple->layout && tuple->name.empty()) {
+    if ((tupleScope || localTuple) && all(Value::Aggregate) && tuple &&
+        tuple->kind == K::Product && !tuple->layout && tuple->name.empty()) {
         for (const auto& item : values)
             if (item.data || item.fields.size() != tuple->args.size() ||
                 (item.type && (item.type->layout || record(item.type))))
                 reject(loc, "incompatible local tuple fields");
         Value joined{Value::Aggregate, nullptr, false, nullptr, tuple};
-        joined.logical = expected ? expected : tuple;
+        joined.logical = logical;
         for (size_t field = 0; field < tuple->args.size(); ++field) {
             Values column;
             for (const auto& item : values)
@@ -418,18 +433,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         return scalar(values);
     }
 
-    // BindingMerge has no separate declared type. Reconstruct it from the
-    // checked, narrowed values, not from the branch expression's result.
-    Ty type = expected;
-    if (!type) {
-        Types alternatives;
-        for (const auto& value : values) {
-            if (!logicalType(value))
-                reject(loc, "missing variant edge type");
-            alternatives.push_back(logicalType(value));
-        }
-        type = unionOf(std::move(alternatives));
-    }
+    auto type = expected ? expected : edgeType();
     auto shape = variantShape(type);
     if (!shape)
         reject(loc, "selection requires a declared native record or a closed variant");

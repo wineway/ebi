@@ -6,6 +6,7 @@
 #include "ebi/specialize.hpp"
 #include "ebi/generics.hpp"
 #include "ebi/tuple_expansion.hpp"
+#include "map_types.hpp"
 #include "pattern_coverage.hpp"
 
 #include <algorithm>
@@ -64,6 +65,35 @@ bool ordinaryData(const Ty& t) {
     if (t->kind>=K::Record || t->kind==K::Name || t->module=="ebi" || t->layout)
         return false;
     return std::ranges::all_of(t->args,ordinaryData);
+}
+// Plain value domains constrain the completed aggregate. Checking a
+// branch in isolation would also constrain overwritten values or fields
+// of a constructor that never returns. Keep context for type-directed
+// expressions (machine formats, references, callbacks and type variables).
+Ty memberHint(const Ty& expected) {
+    if (expected && ordinaryData(expected) && !contains(expected,K::Fun) &&
+        !contains(expected,K::Var) && !contains(expected,K::Meta)) return {};
+    return expected;
+}
+// Use all compatible shapes for contextual typing. The original union
+// still constrains the complete value at the argument or result boundary.
+Ty constructorHint(const Ty& expected,const auto& accepts) {
+    if (!expected || expected->kind!=K::Union) return expected;
+    Types candidates;
+    for (auto& row : expected->args)
+        if (accepts(row)) candidates.push_back(row);
+    return candidates.empty() ? Ty{} : unionOf(std::move(candidates));
+}
+// Project each possible shape before joining the results. Projecting
+// the union of all list elements first also mixes heads into tails.
+Ty projectAlternatives(const Ty& input,const auto& project) {
+    auto t=base(input);
+    if (t->kind==K::Difference) return projectAlternatives(t->args[0],project);
+    if (t->kind==K::Bottom) return t;
+    if (t->kind!=K::Union) return project(t);
+    Types results;
+    for (auto& arm : t->args) results.push_back(projectAlternatives(arm,project));
+    return unionOf(std::move(results));
 }
 bool pureVariable(const Ty& t) {
     return t->kind==K::Var || t->kind==K::Meta;
@@ -609,7 +639,17 @@ void Checker::require(const Node& e,const Ty& actual,const Ty& expected,Env& env
         !usageConstraint(current->sig->constraints.at(a->name)) &&
         subtype(current->sig->constraints.at(a->name),b)) return;
     if (e->origin) missingEvidence(e,b);
-    fail(e->loc,"type mismatch in "+current->name()+": expected "+show(b)+", got "+show(a));
+    auto message="type mismatch in "+current->name()+": expected "+show(b)+", got "+show(a);
+    if (b->kind==K::Map && subtype(a,ty(K::Map))) {
+        for (const auto& field : b->args) {
+            auto& key=field->args[0];
+            if (field->name==":=" && !mapKey(key).empty() && !requiredMapField(a,key)) {
+                message+=" (required key "+show(key)+" is not guaranteed)";
+                break;
+            }
+        }
+    }
+    fail(e->loc,message);
 }
 
 void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst,Env& env) {
@@ -1214,9 +1254,9 @@ Ty Checker::builtin(const Node& e,Env& env,Ty hint) {
     if ((n=="tuple_size" || n=="size") && arity==1) {
         auto tuple=ty(K::Tuple);
         call({n=="size" ? unionOf({tuple,ty(K::Bits)}) : tuple},natural());
-        auto t=base(xs[0]->type);
-        if (t->kind==K::Product) return integer(t->args.size());
-        return natural();
+        return projectAlternatives(xs[0]->type,[](const Ty& t) {
+            return t->kind==K::Product ? integer(t->args.size()) : natural();
+        });
     }
     if (n=="element" && arity==2) {
         call({range(1,{}),ty(K::Tuple)},any);
@@ -1226,8 +1266,7 @@ Ty Checker::builtin(const Node& e,Env& env,Ty hint) {
                 auto tuple=base(row);
                 return tuple->kind==K::Product && *lower(i)<=tuple->args.size();
             })) {
-            auto field=patternField(t,lower(i)->get_ui()-1);
-            if (hasNativeRecord(field)) return field;
+            return patternField(t,lower(i)->get_ui()-1);
         }
         if (i->kind==K::Integer && t->kind==K::Product && *lower(i)>=1 && *lower(i)<=t->args.size()) {
             auto field=lower(i)->get_ui()-1;
@@ -1265,17 +1304,15 @@ Ty Checker::builtin(const Node& e,Env& env,Ty hint) {
     if (current->pure()) return unresolved();
     if ((n=="hd" || n=="tl") && arity==1) {
         call({allLists},any);
-        auto t=base(xs[0]->type);
-        if (t->kind==K::Cons) return t->args[n=="hd"?0:1];
-        return n=="hd" ? itemType(t) : list(itemType(t));
+        return projectAlternatives(xs[0]->type,[&](const Ty& t) {
+            if (t->kind==K::Nil) return ty(K::Bottom);
+            if (t->kind==K::Cons) return t->args[n=="hd"?0:1];
+            return n=="hd" ? itemType(t) : list(itemType(t));
+        });
     }
     if (n=="map_get" && arity==2) {
         call({any,ty(K::Map)},any);
-        auto key=xs[0]->type, map=base(xs[1]->type);
-        if (map->kind==K::Map && !mapKey(key).empty())
-            for (auto& field : map->args)
-                if (equal(key,field->args[0])) return field->args[1];
-        return any;
+        return mapMember(xs[1]->type,xs[1]->type,xs[0],xs[1],env);
     }
     if (n=="is_map_key" && arity==2) return call({any,ty(K::Map)},boolean());
     if (n=="self" && !arity) return ty(K::Pid);
@@ -1357,32 +1394,38 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
     case Op::String: return e->text.empty()?ty(K::Nil):list(range(0,0x10ffff));
     case Op::Nil: return ty(K::Nil);
     case Op::Cons: {
+        hint=constructorHint(hint,[](const Ty& row) {
+            return isList(row) && row->kind!=K::Nil;
+        });
         Ty head,tail;
-        if (hint && isList(hint)) {
-            head=itemType(hint);
-            tail=hint;
-            if (hint->kind==K::Vector)
-                tail=withArgs(hint,{calc("sub",{hint->args[0],integer(1)}),head});
+        if (hint && hint->kind==K::Vector) {
+            head=hint->args[1];
+            tail=withArgs(hint,{calc("sub",{hint->args[0],integer(1)}),head});
+        } else if (hint && (hint->kind==K::Cons || hint->kind==K::List || hint->kind==K::Union)) {
+            head=patternField(hint,0);
+            tail=patternField(hint,1);
         }
-        auto a=infer(xs[0],env,head);
-        auto b=infer(xs[1],env,tail);
+        auto a=infer(xs[0],env,memberHint(head));
+        auto b=infer(xs[1],env,memberHint(tail));
         if (!subtype(b,list(ty(K::Any))))
             fail(xs[1]->loc,"expected a proper list tail, got "+show(b));
+        if (a->kind==K::Bottom || b->kind==K::Bottom) return ty(K::Bottom);
         return ty(K::Cons,{}, {a,b});
     }
     case Op::Tuple: {
         Types fields;
-        if (hint && hint->kind==K::Union) {
-            auto it=std::ranges::find_if(hint->args,[&](const Ty& x){
-                return x->kind==K::Product && x->args.size()==xs.size() &&
-                    (xs.empty() || xs[0]->op!=Op::Atom || subtype(atom(xs[0]->text),x->args[0]));
-            });
-            if (it!=hint->args.end()) hint=*it;
-        }
+        hint=constructorHint(hint,[&](const Ty& row) {
+            return row->kind==K::Product && row->args.size()==xs.size() &&
+                (xs.empty() || xs[0]->op!=Op::Atom || subtype(atom(xs[0]->text),row->args[0]));
+        });
         for (size_t i=0;i<xs.size();++i) {
-            auto expected=hint && hint->kind==K::Product && i<hint->args.size()?hint->args[i]:Ty{};
-            fields.push_back(infer(xs[i],env,expected));
+            Ty expected;
+            if (hint && (hint->kind==K::Product || hint->kind==K::Union))
+                expected=patternField(hint,i);
+            fields.push_back(infer(xs[i],env,memberHint(expected)));
         }
+        if (std::ranges::any_of(fields,[](const Ty& t){ return t->kind==K::Bottom; }))
+            return ty(K::Bottom);
         if (e->sourceConstraint && hint && hint->kind==K::Product &&
             hint->name.starts_with('#') && e->text==hint->name) {
             // Field projection retains the declared format even if the
@@ -1394,36 +1437,43 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
         return ty(K::Product,{},fields);
     }
     case Op::Map: {
-        Types fields;
-        for (auto& x : xs) {
+        hint=constructorHint(hint,[](const Ty& row) { return row->kind==K::Map; });
+        for (size_t i=0;i<xs.size();++i) {
+            auto& x=xs[i];
             if (x->op!=Op::Field) {
                 auto b=infer(x,env);
                 require(x,b,ty(K::Map),env);
-                // A map update replaces the outer object. Keep the lifetimes
-                // of its existing fields, even if the input itself is local.
-                b=base(b);
-                if (b->kind==K::Map) fields=b->args;
-                else if (containsLocalValue(b))
+                // Only the outer object is replaced. Retain the existing
+                // restrictions on updates that might hide a local field.
+                auto source=base(b);
+                if (source->kind!=K::Map && containsLocalValue(source))
                     fail(x->loc,"E_LOCAL_ESCAPE: updating this map would hide a local field");
                 continue;
             }
             if (x->text==":=" && e->text!="update")
                 fail(x->loc,"use '=>' to create a map field");
             auto k=infer(x->args[0],env);
-            auto v=infer(x->args[1],env);
+            Ty expected;
+            if (hint && (hint->kind==K::Map || hint->kind==K::Union))
+                expected=memberHint(mapValueType(hint,k));
+            // Look ahead only at static keys. All keys and values are
+            // still inferred exactly once in evaluation order.
+            bool literal=!mapKey(k).empty();
+            auto overwrites=[&](const Node& next) {
+                const auto& key=next->args[0];
+                if (key->op==Op::Var) {
+                    auto binding=env.operand(key);
+                    return binding && (binding->id==x->args[0]->binding ||
+                                       (literal && equal(binding->type,k)));
+                }
+                return literal && (key->op==Op::Atom || key->op==Op::Int) && equal(valueOf(key,env),k);
+            };
+            if (expected && std::ranges::any_of(xs | std::views::drop(i+1),overwrites))
+                expected.reset();
+            auto v=infer(x->args[1],env,expected);
             x->type=ty(K::Product,":=", {k,v});
-            if (!mapKey(k).empty()) {
-                std::erase_if(fields,[&](auto& f){return equal(f->args[0],k);});
-                fields.push_back(x->type);
-            } else {
-                // A computed key may overwrite any overlapping known field.
-                // It does not establish the presence of a particular key.
-                for (auto& field : fields)
-                    if (meet(field->args[0],k)->kind!=K::Bottom)
-                        field=withArgs(field,{field->args[0],unionOf({field->args[1],v})});
-            }
         }
-        return ty(K::Map,{},fields);
+        return mapResult(e,env);
     }
     case Op::Binary: return binary(e,env,false);
     case Op::BinaryOp: case Op::Unary: return operation(e,env,hint);
@@ -1464,7 +1514,7 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
                      "\n" + xs[1]->loc.str() + ": matched value here");
         }
         bool linear=true;
-        bind(xs[0],t,env,linear,false,xs[1]->origin);
+        bind(xs[0],t,env,linear,false,xs[1]->origin,false,xs[1]);
         if (linear) rememberAggregate(xs[0],xs[1],env);
         if (!linear && !restriction.empty() && !(xs[0]->op == Op::Var && xs[1]->op == Op::Var &&
                                                xs[0]->binding == xs[1]->binding))

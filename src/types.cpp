@@ -1,6 +1,7 @@
 #include "ebi/types.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/core.hpp"
+#include "map_types.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -352,6 +353,7 @@ bool subtype(const Ty& a, const Ty& b) {
     if (b->kind == K::Union) {
         if (std::ranges::any_of(b->args,[&](const Ty& x){return subtype(a,x);}))
             return true;
+        if (a->kind == K::Map) return mapUnionCovers(a,b->args);
         if (simpleInt(a) || productKind(a->kind) || a->kind == K::List) {
             Ty rest = a;
             for (auto& x : b->args) rest = subtract(rest,x);
@@ -393,18 +395,7 @@ bool subtype(const Ty& a, const Ty& b) {
     }
     if (a->kind != b->kind)
         return false;
-    if (a->kind == K::Map) {
-        for (auto& field : b->args) {
-            bool found = false;
-            for (auto& given : a->args) {
-                if (!equal(field->args[0],given->args[0])) continue;
-                if (!subtype(given->args[1],field->args[1])) return false;
-                found = given->name == ":=";
-            }
-            if (field->name == ":=" && !found) return false;
-        }
-        return true;
-    }
+    if (a->kind == K::Map) return mapSubtype(a,b);
     if (a->kind == K::Fun && b->args.empty()) return true;
     if (a->args.size() != b->args.size())
         return false;
@@ -483,9 +474,7 @@ bool preservesRecords(const Ty& actual, const Ty& required) {
                                  !sameLayout(a,b))) return false;
     if (a->kind==K::Map && b->kind==K::Map) {
         for (auto& field : b->args)
-            for (auto& source : a->args)
-                if (equal(field->args[0],source->args[0]) &&
-                    !preservesRecords(source->args[1],field->args[1])) return false;
+            if (!preservesRecords(mapValueType(a,field->args[0]),field->args[1])) return false;
         return true;
     }
     if (a->kind==K::Cons && b->kind==K::List)
@@ -507,15 +496,28 @@ namespace {
 // numeric formats would still have to be checked after a join or projection.
 bool sameNumericFormats(const Ty& a,const Ty& b) {
     if (a==b) return true;
+    // A field may already be a join when its enclosing aggregate joins.
+    // Every source alternative needs a covering arm with its own format.
+    if (a->kind==K::Union)
+        return std::ranges::all_of(a->args,[&](const Ty& arm){return sameNumericFormats(arm,b);});
+    if (b->kind==K::Union)
+        return std::ranges::any_of(b->args,[&](const Ty& arm){
+            return subtype(a,arm) && sameNumericFormats(a,arm);
+        });
     if ((simpleInt(a) && simpleInt(b)) || (a->kind==K::Float && b->kind==K::Float))
         return equal(numericFormat(a),numericFormat(b));
     if (a->kind==K::Cons && b->kind==K::List)
         return sameNumericFormats(a->args[0],b->args[0]) && sameNumericFormats(a->args[1],b);
     if (a->kind==K::Map && b->kind==K::Map) {
-        for (auto& x : a->args)
-            for (auto& y : b->args)
-                if (equal(x->args[0],y->args[0]) &&
-                    !sameNumericFormats(x->args[1],y->args[1])) return false;
+        if (equal(a,b)) {
+            for (size_t i=0;i<a->args.size();++i)
+                if (!sameNumericFormats(a->args[i]->args[1],b->args[i]->args[1])) return false;
+            return true;
+        }
+        // Compare with each declared constraint. The format of one
+        // literal field cannot stand in for the rest of a key domain.
+        for (auto& field : b->args)
+            if (!sameNumericFormats(mapValueType(a,field->args[0]),field->args[1])) return false;
         return true;
     }
     if (a->kind!=b->kind || a->args.size()!=b->args.size()) return true;
@@ -648,19 +650,7 @@ Ty meet(const Ty& a, const Ty& b) {
             fields.push_back(meet(a->args[i],b->args[i]));
         return product(a->kind,fields);
     }
-    if (a->kind == K::Map && b->kind == K::Map) {
-        auto fields = a->args;
-        for (auto& f : b->args) {
-            auto it = std::ranges::find_if(fields,[&](auto& x){return equal(x->args[0],f->args[0]);});
-            if (it == fields.end()) fields.push_back(f);
-            else {
-                auto inner = meet((*it)->args[1],f->args[1]);
-                if (inner->kind == K::Bottom) return inner;
-                *it = ty(K::Product,":=", {f->args[0],inner});
-            }
-        }
-        return ty(K::Map,{},fields);
-    }
+    if (a->kind == K::Map && b->kind == K::Map) return intersectMaps(a,b);
     return ty(K::Bottom);
 }
 
@@ -736,7 +726,7 @@ std::string show(const Ty& t) {
     case K::Pid: return "pid()";
     case K::Port: return "port()";
     case K::Reference: return "reference()";
-    case K::Map: return xs.empty() ? "map()" : "#{" + display(xs) + "}";
+    case K::Map: return xs.empty() && t->name.empty() ? "map()" : "#{" + display(xs) + "}";
     case K::Tuple: return "tuple()";
     case K::Product: return "{" + display(xs) + "}";
     case K::Record: {

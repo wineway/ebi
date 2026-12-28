@@ -1,5 +1,6 @@
 #include "ebi/checker.hpp"
 #include "ebi/numbers.hpp"
+#include "map_types.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,6 +8,21 @@
 
 namespace ebi {
 namespace {
+// A constructor with a throwing field has no normal value. The comparison
+// still has to check the other operands, including nested numeric literals.
+Ty comparisonShape(const Ty& type, const Node& source) {
+    if (!source || type->kind != K::Bottom)
+        return type;
+    if (source->op == Op::Map)
+        return ty(K::Map);
+    if (source->op != Op::Tuple && source->op != Op::Cons)
+        return type;
+    Types fields;
+    for (auto& field : source->args)
+        fields.push_back(comparisonShape(field->type, field));
+    return ty(source->op == Op::Tuple ? K::Product : K::Cons, {}, std::move(fields));
+}
+
 struct Operand {
     Ty type;
     // Only a literal at this syntactic position gets a contextual type.
@@ -115,7 +131,7 @@ struct Comparison {
             auto b = std::strtod(y->text.c_str(), nullptr);
             return a == b && std::signbit(a) == std::signbit(b) ? Keys::Same : Keys::Distinct;
         }
-        return meet(left.type, right.type)->kind == K::Bottom ? Keys::Distinct : Keys::Unknown;
+        return mapKeysOverlap(left.type, right.type) ? Keys::Unknown : Keys::Distinct;
     }
 
     using Fields = std::vector<Entry>;
@@ -168,7 +184,8 @@ struct Comparison {
                 std::erase_if(fields, [&](const Entry& field) {
                     return compareKeys(field.key, key) == Keys::Same;
                 });
-                fields.push_back({key, {base(value->type), value, direct, operand.scope}});
+                fields.push_back(
+                    {key, {comparisonShape(base(value->type), value), value, direct, operand.scope}});
             }
         }
         return maps;
@@ -241,7 +258,7 @@ struct Comparison {
     // Visit source order, without rechecking or evaluating either operand.
     // Rebuild a literal's enclosing shape too, so typed Core and the LLVM
     // field both use the selected precision.
-    void apply(const Node& expression) const {
+    void apply(const Node& expression, const auto& mapResult) const {
         if (auto it = literals.find(expression); it != literals.end()) {
             auto& target = it->second;
             if (!target)
@@ -263,23 +280,22 @@ struct Comparison {
             return;
         auto outer = expression->type;
         auto shape = expression->stack ? outer->args.front() : outer;
-        auto fields = shape->args;
-        for (size_t i = 0; i < expression->args.size(); ++i) {
-            auto& part = expression->args[i];
+        Types fields;
+        for (auto& part : expression->args) {
             if (expression->op == Op::Map) {
                 if (part->op != Op::Field)
                     continue;
-                auto pos = std::ranges::find(fields, part->type);
-                apply(part->args[1]);
+                apply(part->args[1], mapResult);
                 part->type = withArgs(part->type, {part->type->args[0], part->args[1]->type});
-                if (pos != fields.end())
-                    *pos = part->type;
             } else {
-                apply(part);
-                fields.at(i) = part->type;
+                apply(part, mapResult);
+                fields.push_back(part->type);
             }
         }
-        auto result = withArgs(shape, std::move(fields));
+        if (shape->kind == K::Bottom)
+            return;
+        auto result = expression->op == Op::Map ? mapResult(expression)
+                                                : withArgs(shape, std::move(fields));
         expression->type = expression->stack ? withArgs(outer, {result}) : result;
     }
 };
@@ -287,6 +303,8 @@ struct Comparison {
 
 void Checker::checkComparison(const Node& e, const Ty& lhs, const Ty& rhs, const Env& env) {
     Operand left{adtSpace(base(lhs)), e->args[0]}, right{adtSpace(base(rhs)), e->args[1]};
+    left.type = comparisonShape(left.type, left.source);
+    right.type = comparisonShape(right.type, right.source);
     if (left.open() && left.source->origin && right.numeric())
         missingEvidence(left.source, right.type);
     if (right.open() && right.source->origin && left.numeric())
@@ -320,6 +338,6 @@ void Checker::checkComparison(const Node& e, const Ty& lhs, const Ty& rhs, const
     comparison.visit(left, right);
     if (!comparison.literals.empty())
         for (auto& operand : e->args)
-            comparison.apply(operand);
+            comparison.apply(operand, [&](const Node& map) { return mapResult(map, env); });
 }
 } // namespace ebi

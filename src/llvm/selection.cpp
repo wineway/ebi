@@ -84,8 +84,8 @@ Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& input
                 reject(loc, "missing binding on a selection path");
             column.push_back(found->second);
         }
-        env.names.insert_or_assign(joined.binding, mergeValues(column, exits, {}, loc));
+        env.names.insert_or_assign(joined.binding, mergeValues(column, exits, {}, loc, true));
     }
-    return mergeValues(results, exits, type, loc);
+    return mergeValues(results, exits, type, loc, true);
 }
 } // namespace ebi::aot

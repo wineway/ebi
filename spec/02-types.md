@@ -21,6 +21,24 @@ The checker propagates expected types from the signature into the function body 
 
 Inclusion of one value domain in another does not by itself authorize changes to machine formats, resource permissions, writable location types, reference lifetimes, or cross-process capabilities. A value read as `0..1` can be used as `0..255`, for example. A view that permits writing 255 cannot point to a location that accepts only 0 and 1. See [Layouts and views](04-numbers-layout.md) and [Borrowing](05-ownership.md).
 
+<a id="aggregate-consistency"></a>
+
+## Tuple, list and map types at function boundaries
+
+Check an argument against its parameter and every normal return against the declared result. A binding preserves the possible values of its expression. At a control-flow join, include every alternative that can return normally. A path that raises supplies no value. Check its expressions and preserve its effects under the [exception rules](01-syntax.md#exception-propagation).
+
+When a union supplies the expected type, use the alternatives compatible with the constructor's shape to determine the context for its fields. The order of the alternatives cannot select a numeric format. For example, a direct `[1.5]` has a list context in `none | [f32()]`. In `F = 1.5, [F]` the binding has already fixed the type of `F`. Check the completed value against the entire original union, including any relationships between fields.
+
+- A tuple must have the required arity and satisfy each field in order, at every level of nesting. In a union such as `{ok, byte()} | {error, atom()}`, the tag and payload must belong to the same alternative.
+- The empty list satisfies `[T]`. Each element of a nonempty list must satisfy `T`, and its tail must be a proper list of that element type. For example, `[1,2]` and `[]` satisfy `[byte()]`. A possible result of `[3,256]` violates the same contract.
+- Map constraints apply by key, independently of field order. A required key (`:=`) must be present. An optional key (`=>`) may be absent. Its value must satisfy the field type whenever it is present. Extra fields are allowed. Account for the last write to a key and every possible overlap with a computed key. An unspecified field in an open map has no guaranteed absence or value type.
+
+For example, if `M` can be either `#{}` or `#{id => wrong}`, passing `M` to a function expecting `#{id => byte()}` must fail. Passing the selection directly and binding it first have the same obligation. The empty alternative cannot erase the incompatible field on the other path. The literal `#{}` is known to be empty. The type `map()` gives no information about which keys exist.
+
+Two writes through the same binding, as in `#{K => wrong, K => 1}`, leave the second value at that key. All the expressions still run in source order until one raises. Two different variables of the same type may refer to different keys. A projection from several possible shapes must cover all values that the projection can return.
+
+These rules preserve the existing constraints on [numeric formats](04-numbers-layout.md), [resource ownership](05-ownership.md) and [indexed values](08-dependent-types.md). They introduce no implicit container conversions.
+
 ## Ordered pattern coverage
 
 Evaluate the arguments or scrutinee once, in source order. Try each clause against those original values. A fresh name binds a value. A repeated name requires exact equality with its previous binding. The wildcard `_` never binds. A failed pattern discards its tentative bindings. The first matching clause whose [guards](01-syntax.md#guard-evaluation) succeed selects its body. A later failure in that body never retries a sibling clause.

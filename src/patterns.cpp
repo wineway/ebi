@@ -211,7 +211,7 @@ Ty Checker::domain(const Clauses& cs,size_t i) {
 }
 
 void Checker::bind(const Node& pat,Ty t,Env& env,bool& linear,bool erased,Origin origin,
-                   bool scoped) {
+                   bool scoped,const Node& source) {
     auto& xs=pat->args;
     pat->origin=origin;
     Ty original;
@@ -302,7 +302,7 @@ void Checker::bind(const Node& pat,Ty t,Env& env,bool& linear,bool erased,Origin
     }
     if (erased) fail(pat->loc,"cannot inspect an erased parameter");
     if (pat->op==Op::Match) {
-        for (auto& p : xs) bind(p,t,env,linear,false,origin,scoped);
+        for (auto& p : xs) bind(p,t,env,linear,false,origin,scoped,source);
         return;
     }
     if (t->kind==K::Vector) {
@@ -340,14 +340,7 @@ void Checker::bind(const Node& pat,Ty t,Env& env,bool& linear,bool erased,Origin
     } else if (pat->op==Op::Map) {
         for (auto& x : xs) {
             auto k=infer(x->args[0],env);
-            Ty val=ty(K::Any);
-            if (compatible->kind==K::Map) {
-                for (auto& f : compatible->args)
-                    if (equal(f->args[0],k)) val=f->args[1];
-            } else if (!mapKey(k).empty()) {
-                auto field=requiredMapField(compatible,k);
-                if (field && hasNativeRecord(field)) val=field;
-            }
+            auto val=mapMember(t,compatible,x->args[0],source,env);
             bind(x->args[1],val,env,linear,false,project(origin,mapKey(k)),scoped);
             x->type=val;
         }
@@ -649,7 +642,8 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
                          inputs[i]!=control->args.front()->type;
             if (widened && &c==&cs.back()) t=control->args.front()->type;
             if (!widened) t=patternTypes(inputs[i],t);
-            bind(p,t,start,linear,false,origin,scopedMatch(control));
+            auto source=control && control->op==Op::Case && !widened ? control->args.front() : Node{};
+            bind(p,t,start,linear,false,origin,scopedMatch(control),source);
             // Only the generated alias shares the ?= site. User aliases
             // in a continuing block keep the narrower successful pattern.
             if (widened && p->op==Op::Match && p->loc==c.loc) {

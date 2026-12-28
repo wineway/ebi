@@ -1,8 +1,11 @@
 #include "ebi/checker.hpp"
 #include "ebi/numbers.hpp"
+#include "map_types.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <ranges>
+#include <set>
 
 namespace ebi {
 namespace {
@@ -80,18 +83,21 @@ struct MapLookup {
     Nodes replacements;
     Node unique() const { return replacements.empty() ? member : Node{}; }
 };
-MapLookup knownMapField(const Node& source, const Ty& key) {
-    if (!source || source->op != Op::Map || !key ||
-        (key->kind != K::Literal && key->kind != K::Integer))
+MapLookup knownMapField(const Node& source, const Ty& key, unsigned binding = 0) {
+    if (!source || source->op != Op::Map || !key)
+        return {};
+    bool literal = key->kind == K::Literal || key->kind == K::Integer;
+    if (!literal && !binding)
         return {};
     MapLookup result{{}, true};
     for (auto& field : source->args) {
         if (field->op != Op::Field) {
             result.closed = false;
-        } else if (equal(field->args[0]->type, key)) {
+        } else if ((literal && equal(field->args[0]->type, key)) ||
+                   (binding && field->args[0]->op == Op::Var && field->args[0]->binding == binding)) {
             result.member = field->args[1];
             result.replacements.clear();
-        } else if (meet(field->args[0]->type, key)->kind != K::Bottom) {
+        } else if (mapKeysOverlap(field->args[0]->type, key)) {
             // A computed key can replace any earlier overlapping field.
             result.replacements.push_back(field->args[1]);
         }
@@ -272,6 +278,77 @@ void Checker::rememberAggregate(const Node& pattern, const Node& source, Env& en
     }
 }
 
+Ty Checker::mapMember(const Ty& input, const Ty& matched, const Node& key,
+                      const Node& source, const Env& env) const {
+    auto k = key->type;
+    auto value = mapValueType(matched, k);
+    bool literal = !mapKey(k).empty();
+    if (!literal && key->op == Op::Var && key->binding) {
+        // Only the same evaluated key establishes a definite write.
+        // All subsequent overlapping writes remain possible.
+        auto field = knownMapField(aggregateSource(source, env), k, key->binding);
+        if (field.member) {
+            Types values{field.member->type};
+            for (auto& later : field.replacements)
+                values.push_back(later->type);
+            auto written = unionOf(std::move(values));
+            if (subtype(written, value))
+                value = written;
+        }
+    }
+    // A successful pattern can narrow the value domain. It cannot certify
+    // a native record layout missing from one of the incoming alternatives.
+    if (!hasNativeRecord(value))
+        return value;
+    if (!literal)
+        return ty(K::Any);
+    auto map = base(source && source->type ? source->type : input);
+    if (map->kind == K::Map && std::ranges::any_of(map->args, [&](const Ty& field) {
+            return equal(field->args[0], k);
+        }))
+        return value;
+    return requiredMapField(map, k) ? value : ty(K::Any);
+}
+
+// All operands have already been checked in evaluation order. Walk back
+// over the writes to distinguish repeated uses of one binding from two
+// independent keys of the same type. A throwing operand still stops the
+// constructor, even when a later write would have replaced its value.
+Ty Checker::mapResult(const Node& expr, const Env& env, bool hints) const {
+    auto typeOf = [&](const Node& x) { return hints ? hintOf(x) : x->type; };
+    std::set<unsigned> replaced;
+    Types writes;
+    Ty source;
+    for (auto map = expr; map;) {
+        Node input;
+        for (auto& field : std::views::reverse(map->args)) {
+            if (field->op != Op::Field) {
+                input = field;
+                break;
+            }
+            const auto& key = field->args[0];
+            auto value = typeOf(field->args[1]);
+            if (key->type->kind == K::Bottom || value->kind == K::Bottom)
+                return ty(K::Bottom);
+            if (key->op == Op::Var && key->binding && !replaced.insert(key->binding).second)
+                continue;
+            writes.push_back(withArgs(field->type, {key->type, value}));
+        }
+        if (!input)
+            break;
+        // Look through an update only while the original constructor
+        // still describes the complete input, without any refinement.
+        auto prior = replaced.empty() ? Node{} : aggregateSource(input, env);
+        if (!prior || prior->op != Op::Map || typeOf(prior) != typeOf(input)) {
+            source = typeOf(input);
+            break;
+        }
+        map = prior;
+    }
+    std::ranges::reverse(writes);
+    return mapWithFields(source, writes);
+}
+
 Node Checker::tupleField(const Node& expr, size_t index, const Ty& field, const Env& env) {
     if (auto known = commonField(aggregateSource(expr, env), index, env))
         return known;
@@ -435,7 +512,7 @@ bool Checker::requireContainer(const Node& expr, const Ty& actual, const Ty& exp
         if (wanted->name == ":=" && (found == actual->args.end() || (*found)->name != ":="))
             unknown(expected);
         if (!indexed(need)) {
-            if (found != actual->args.end() && !subtype((*found)->args[1], need))
+            if (!subtype(mapValueType(actual, key), need))
                 fail(expr->loc,
                      "type mismatch: expected " + show(expected) + ", got " + show(actual));
             continue;
@@ -757,6 +834,8 @@ Ty Checker::recordOrigin(const Node& e, Ty type, const Env& env) {
     case Op::Tuple:
     case Op::Cons:
     case Op::Map: {
+        if (type->kind == K::Bottom)
+            break;
         ValueOrigin aggregate{e->valueId};
         aggregate.open = false;
         Types hints;
@@ -769,15 +848,11 @@ Ty Checker::recordOrigin(const Node& e, Ty type, const Env& env) {
                     if (field.empty()) {
                         // A dynamic key can shadow every earlier field.
                         aggregate.fields.clear();
-                        hints.clear();
                         aggregate.open = true;
                         if (x->args[0]->origin)
                             aggregate.source = x->args[0]->origin->source;
                     } else {
                         aggregate.fields.erase(field);
-                        std::erase_if(hints,
-                                      [&](const Ty& f) { return mapKey(f->args[0]) == field; });
-                        hints.push_back(withArgs(x->type, {x->args[0]->type, hintOf(x->args[1])}));
                     }
                     x = x->args[1];
                 } else {
@@ -786,8 +861,6 @@ Ty Checker::recordOrigin(const Node& e, Ty type, const Env& env) {
                         aggregate.open = x->origin->open;
                         aggregate.fields = x->origin->fields;
                     }
-                    if (auto hint = hintOf(x); hint->kind == K::Map)
-                        hints = hint->args;
                     continue;
                 }
             } else {
@@ -804,7 +877,8 @@ Ty Checker::recordOrigin(const Node& e, Ty type, const Env& env) {
                 aggregate.fields[field] = x->origin;
         }
         if (!aggregate.source.file.empty()) {
-            aggregate.hint = withArgs(type, std::move(hints));
+            aggregate.hint = e->op == Op::Map ? mapResult(e, env, true)
+                                              : withArgs(type, std::move(hints));
             e->origin = std::make_shared<const ValueOrigin>(std::move(aggregate));
         }
         break;

@@ -70,6 +70,8 @@ def negative():
         "P=case B of true -> {ok,V}; false -> {no} end, X=element(2,P)",
         "M=case B of true -> #{x=>V}; false -> #{x=>cell_origins:source()} end, #{x:=X}=M",
         "M=case B of true -> #{x=>V}; false -> #{} end, #{x:=X}=M",
+        "M=case B of true -> #{x=>V}; false -> #{} end, X=map_get(x,M)",
+        "K=case B of true -> x; false -> y end, M=#{K=>V}, X=map_get(x,M)",
     ]
     cell = "ebi_heap:cell(u8())"
     owned = f"unique({cell})"
@@ -90,6 +92,8 @@ def negative():
     ] + [
         ("E_HEAP_STORAGE", origin + "use(cell_origins:source())."),
         ("E_HEAP_STORAGE", origin + "use({sample,1,2})."),
+        ("E_HEAP_STORAGE", origin + "K=case B of true -> x; false -> y end, "
+                          "take(#{K=>{sample,1,2}}).\n-spec take(#{x=>item()}) -> ok.\ntake(_) -> ok."),
         ("E_HEAP_STORAGE", origin + "use(case B of true -> V; false -> {sample,1,2} end)."),
         ("E_HEAP_STORAGE", origin + "ok.\n-spec wrong() -> item().\nwrong() -> {sample,1,2}."),
         ("E_HEAP_STORAGE", origin + "ok.\n-spec wrong(boolean()) -> {true,item()} | {false,item()}.\n"

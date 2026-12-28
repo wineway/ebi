@@ -10,6 +10,16 @@ ctest --preset native --parallel 3
 
 The standard tests cover the frontend, LLVM, and native execution. They include `proof_evidence`, `memory_lowering`, and `storage_lowering`, which run without an external verifier. The `backend` test compares the object files and reports from the default build with those from a build that explicitly selects LLVM. It also checks interface publication, rollback on failure, and concurrent reads and writes. The `backend_order` test checks the order of capability checks and artifact verification.
 
+## Tuple, list and map boundaries
+
+[Aggregate types](aggregate_types.py) checks the same values at parameters, returns and joins. It swaps branch order and compares direct calls, local bindings, bindings made inside each arm, and projections from the resulting values. Map cases distinguish a missing optional field from a field with an invalid value. They also check overlapping writes, distinct keys with the same type, and new versions of a binding.
+
+[Native tuple tests](llvm_aggregate_types.py) pass pairs through private functions, destructure nested selections and exercise exception paths at O0 through O3. They check the status and every byte of the caller's result slot and its guards. Public list and map identity functions pass verification and produce `E_LLVM_UNSUPPORTED` at build time. A type error must be reported before that target diagnostic. A rejected build must preserve the previous output.
+
+```sh
+ctest --preset clang -R '^(aggregate_types|llvm_aggregate_types|numeric_comparisons|heap_updates)$'
+```
+
 ## Ordered selection and match failures
 
 [Coverage tests](pattern_coverage.py) compare guards with boolean truth tables, check repeated names, captured variables, restricted failure values and rejected clauses, and distinguish a warning on ordinary partial code from a totality failure. [Native tests](llvm_patterns.py) inspect the first-column dispatch before optimization and run its generated objects at O0 through O3. The input sets include the full signed byte range and the high bit of a 64-bit unsigned integer.
