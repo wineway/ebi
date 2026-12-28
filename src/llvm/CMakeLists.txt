@@ -3,7 +3,7 @@ if(NOT LLVM_PACKAGE_VERSION MATCHES "^21[.]1[.]" OR NOT TARGET LLVM)
     message(FATAL_ERROR "LLVM AOT requires the LLVM 21.1 shared library")
 endif()
 message(STATUS "Ebi AOT: LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_DIR})")
-add_library(ebi_llvm STATIC backend.cpp binding.cpp runtime_binding.cpp link_code.cpp lower.cpp operations.cpp control.cpp reductions.cpp resources.cpp cells.cpp cell_audit.cpp
+add_library(ebi_llvm STATIC backend.cpp binding.cpp runtime_binding.cpp link_code.cpp lower.cpp operations.cpp control.cpp tail_calls.cpp reductions.cpp resources.cpp cells.cpp cell_audit.cpp
     transfers.cpp update_ir.cpp update_code.cpp update_descriptor.cpp update_report.cpp indices.cpp stack.cpp stack_arrays.cpp frame_audit.cpp stack_variants.cpp
     stack_contracts.cpp receive.cpp exceptions.cpp waiters.cpp wait_callbacks.cpp continuation.cpp resident.cpp invoke.cpp selection.cpp
     host_integer.cpp list_lookup.cpp index_vectors.cpp sequences.cpp sequence_plan.cpp cell_segments.cpp processes.cpp

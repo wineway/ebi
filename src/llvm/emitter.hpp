@@ -169,9 +169,10 @@ class Emitter {
     struct TailEdge {
         llvm::Function* callee;
         Loc loc;
-        bool direct;
+        llvm::CallInst* transfer{};
+        size_t operation{};
     };
-    std::map<llvm::Function*, std::vector<TailEdge>> stackTails;
+    std::map<llvm::Function*, std::vector<TailEdge>> tailEdges;
     StackPlans stackPlans;
     llvm::json::Array stackSites;
     llvm::json::Array waits;
@@ -277,6 +278,7 @@ class Emitter {
     void define(Definition& definition);
     std::optional<Reduction> reduction();
     void loop(const Reduction* proof);
+    void preserveLoopInputs(const Values& inputs);
     llvm::json::Object describe(const Ty& type, const Loc& loc);
 
     Value constant(const std::string& text, const Loc& loc);
@@ -305,7 +307,7 @@ class Emitter {
                         Status miss = FunctionClause);
     Value blockValue(const RuntimeNodes& body, Env& env);
     void sequence(const RuntimeNodes& body, Env& env);
-    void checkTailCycles() const;
+    void finalizeTailCalls();
     void findWaiters();
     bool mayWait(const RuntimeNode& call) const;
     struct Continuation;
@@ -324,12 +326,22 @@ class Emitter {
     Value processId(const RuntimeNode& node);
     Value spawnProcess(const RuntimeNode& node, Env& env);
     Value listLookup(const RuntimeNode& node, Env& env);
-    Value callback(const RuntimeNode& node, Env& env);
+    std::optional<Value> emitCallback(const RuntimeNode& node, Env& env, bool terminal);
+    Value callback(const RuntimeNode& node, Env& env) {
+        return emitCallback(node, env, false).value();
+    }
     Value applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env, bool tail);
     void prepareCallback(const Values& inputs, bool tail, const Loc& loc);
-    Value directCall(const RuntimeNode& node, const Definition& callee, Env& env);
+    // An empty result means the call has already transferred control.
+    std::optional<Value> directCall(const RuntimeNode& node, const Definition& callee, Env& env,
+                                    bool terminal = false);
+    void loopBack(const RuntimeNode& tail, Env& env);
+    bool compatibleTail(const Definition& callee) const;
+    bool forwardTail(const RuntimeNode& node, const Definition& callee, std::vector<V*>& args,
+                     V* dest);
     std::vector<V*> arguments(const RuntimeNode& node, const Definition& target, Env& env,
-                              V** resultSlot = nullptr, bool mustTail = false);
+                              V** resultSlot = nullptr);
+    void reportOperation(const RuntimeNode& node, bool tail);
     const Definition& target(const RuntimeNode& node, bool resumable = false) const;
     void finish(const Value& value, const Loc& loc);
 

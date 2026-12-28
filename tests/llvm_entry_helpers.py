@@ -59,9 +59,12 @@ def machine(objdump, obj, expected, roots, neighbors, tail):
                 if op.startswith("j") and start <= dst < end:
                     edges.append(dst)
                 else:
-                    check(op in ("call", "jmp") and dst in targets, (name, op, args))
+                    # LLVM can fold a condition and a tail jump into one
+                    # conditional branch to a private entry. Its fallthrough
+                    # remains in this body and the helper is still charged.
+                    check(dst in targets, (name, op, args))
                     calls.append(targets[dst])
-                    if op == "jmp":
+                    if op.startswith("j"):
                         jumps.append((name, targets[dst]))
             pc += len(raw)
             if op not in ("ret", "jmp"):
@@ -75,15 +78,15 @@ def machine(objdump, obj, expected, roots, neighbors, tail):
                         "frame_bytes": sizes[start], "calls": calls}
     if tail:
         check((REFUSE, ERRORS) in jumps, jumps)
-    return bodies
+    return bodies, Counter(jumps)
 
 
 def audit(objdump, dest, budget, level, no_inline, module):
     claims, source_edges, neighbors = OBJECTS[module]
     inline = level > 0 and not no_inline
     expected = {name: [] for name in claims} if inline else source_edges
-    bodies = machine(objdump, dest / f"{module}.o", expected, claims.keys(), neighbors,
-                     REFUSE in claims and level == 3 and no_inline)
+    bodies, jumps = machine(objdump, dest / f"{module}.o", expected, claims.keys(), neighbors,
+                            REFUSE in claims and level == 3 and no_inline)
     bounds, reachable = {}, {}
     calls = {name: body["calls"] for name, body in bodies.items()}
     for name in TopologicalSorter(calls).static_order():
@@ -118,6 +121,10 @@ def audit(objdump, dest, budget, level, no_inline, module):
             check(("internal" in match[1]) == (name not in claims), (name, match[1]))
             targets = re.findall(r"\bcall\b[^\n@]*@(ebi_\w+)\(", match[3])
             check(Counter(targets) == Counter(callees), (name, targets, callees))
+            if suffix == "ll":
+                required = re.findall(r"\bmusttail call\b[^\n@]*@(ebi_\w+)\(", match[3])
+                for target, count in Counter(required).items():
+                    check(jumps[name, target] >= count, (name, target, count, jumps))
     return max(bounds[name] for name in claims if "no_gc" in claims[name])
 
 

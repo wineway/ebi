@@ -85,9 +85,16 @@ class Lowering {
         if (x->op == Op::Call && x->target) {
             for (size_t i = 0; i < x->args.size(); ++i)
                 if (!ghost(x->target->sig->inputs[i])) out->args.push_back(expression(x->args[i]));
-        } else if (x->op == Op::Receive && !x->args.empty()) {
+        } else if ((x->op == Op::Receive && !x->args.empty()) ||
+                   (x->op == Op::BinaryOp && (x->text == "andalso" || x->text == "orelse"))) {
             out->args.push_back(expression(x->args[0]));
             out->args.push_back(expression(x->args[1], tail));
+        } else if (x->op == Op::Try) {
+            // Only the protected body must return to this handler. A selected
+            // catch or of arm is outside it, but still owes any explicit after.
+            out->args.push_back(expression(x->args[0]));
+            out->args.push_back(expression(x->args[1], tail && x->args.size() == 2));
+            if (x->args.size() == 3) out->args.push_back(expression(x->args[2]));
         } else if (x->op == Op::Comprehension) {
             // The element occupies slot zero in the IR but is evaluated
             // after its qualifiers. A lambda there may capture a generator.
@@ -104,9 +111,9 @@ class Lowering {
         } else {
             out->args = expressions(x->args, x->op == Op::Block, tail && x->op == Op::Block);
         }
-        // A protected body cannot discard its exception handler or a pending after.
         bool branchTail = x->op == Op::Lambda ||
-                          (tail && (x->op == Op::If || x->op == Op::Case || x->op == Op::Receive));
+                          (tail && (x->op == Op::If || x->op == Op::Case || x->op == Op::Receive ||
+                                    x->op == Op::Catch || (x->op == Op::Try && x->args.size() == 2)));
         out->clauses = clauses(x->clauses, branchTail);
         if (x->op == Op::Lambda) {
             auto& scope = lambdas.back();

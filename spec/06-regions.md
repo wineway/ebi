@@ -131,6 +131,28 @@ A result slot is required only for actual allocation in the caller's region. Sou
 
 A result slot eliminates GC heap allocation only for the corresponding object. A function-level `zero_alloc` check must also cover slot reservation, wrappers, temporary values, reachable calls, and exception cleanup. Preserve active regions and their origins across message waits, GC, resumption on the owning fiber, and fallback. Reacquire addresses when necessary. Resumption must never repeat side effects.
 
+### Bounded tail calls
+
+A chain of true tail calls must have a bound on native stack space, process stack space and simultaneously live temporary resources that is independent of the number of transfers. This applies to self calls and mutual calls, including programs without explicit stack allocation. Work, cumulative allocation counts and values deliberately retained by the program may still grow.
+
+Tail position passes through the final expression of a block and the selected bodies of a terminal `case`, `if` or `receive`. In a terminal `andalso` or `orelse`, the selected right operand supplies the result directly. The left operand must return for the short-circuit decision. In a terminal `try` without `after`, a selected `of` body or a selected handler runs outside its own catch scope. It can transfer directly when it has no other pending continuation. An argument, a guard, a protected call with an active handler and a call whose result is still needed for cleanup retain their continuations.
+
+Evaluate the arguments once in source order. On a loop backedge the new parameters take effect together. In `f(N-1, R, flip(L))`, reusing storage for the next tuple must preserve the old values of both `L` and `R` through argument evaluation and transfer.
+
+For example, the recursive calls below reuse the same result destination. A failed argument evaluation must unwind the current call without entering the next one.
+
+```erlang
+-spec even(u32()) -> boolean().
+even(0) -> true;
+even(N) when N > 0 -> odd(N - 1).
+
+-spec odd(u32()) -> boolean().
+odd(0) -> false;
+odd(N) when N > 0 -> even(N - 1).
+```
+
+The [native transfer checks](11-runtime-interop.md#native-tail-transfers) apply even at O0. A program that requires a returning adapter on a synchronous tail cycle must be diagnosed if the target cannot implement the cycle in bounded space. Ordinary non-tail recursion can retain a caller at each level.
+
 ## Arenas
 
 ```erlang

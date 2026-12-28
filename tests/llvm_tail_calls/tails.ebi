@@ -1,0 +1,131 @@
+-module(tails).
+-export([even/1, odd/1, swap/3, left/1, right/1, via/1, relay/1,
+         handler/1, matched/1, turn/7, spin/7, first/2, last/2, lookup/2,
+         rotate/3, exchange/3, tagged/1, other/1, negate/2, resume/2,
+         wide/1, narrow/1,
+         step/2, next/2, protected/2, cleanup/2, decision/2]).
+
+%% No stack primitive, runtime context or extra result slot.
+-spec even(u32()) -> boolean().
+even(0) -> true;
+even(N) when N > 0 -> odd(N - 1).
+
+-spec odd(u32()) -> boolean().
+odd(0) -> false;
+odd(N) when N > 0 -> even(N - 1).
+
+-spec swap(u32(), u8(), u8()) -> u8().
+swap(0,X,_) -> X;
+swap(N,X,Y) -> F = fun swap/3, F(N-1,Y,X).
+
+-spec left(u32()) -> boolean().
+left(N) -> N == 0 orelse right(N-1).
+
+-spec right(u32()) -> boolean().
+right(N) -> N > 0 andalso left(N-1).
+
+-spec via(u32()) -> u8().
+via(0) -> 11;
+via(N) -> F = fun relay/1, F(N-1).
+
+-spec relay(u32()) -> u8().
+relay(0) -> 29;
+relay(N) -> (fun via/1)(N-1).
+
+-spec handler(u32()) -> u8().
+handler(0) -> erlang:error(badarg);
+handler(N) ->
+    try erlang:error(retry)
+    catch error:retry -> matched(N-1) end.
+
+-spec matched(u32()) -> u8().
+matched(0) -> 42;
+matched(N) ->
+    try N of M -> handler(M-1)
+    catch error:badarg -> 99 end.
+
+%% Rotate both register and stack arguments. The final two bytes go directly
+%% to the original caller's output pointer.
+-spec turn(u32(),u8(),u8(),u8(),u8(),u8(),u8()) -> {u8(),u8()}.
+turn(0,A,_,_,_,_,F) -> {A,F};
+turn(N,A,B,C,D,E,F) ->
+    case N of K -> spin(K-1,B,C,D,E,F,A) end.
+
+-spec spin(u32(),u8(),u8(),u8(),u8(),u8(),u8()) -> {u8(),u8()}.
+spin(0,A,_,_,_,_,F) -> {F,A};
+spin(N,A,B,C,D,E,F) ->
+    if N > 0 -> turn(N-1,B,C,D,E,F,A) end.
+
+-spec first(u32(), {u8(),u8()}) -> u8().
+first(0,{X,_}) -> X;
+first(N,P) -> last(N-1,P).
+
+-spec last(u32(), {u8(),u8()}) -> u8().
+last(0,{_,X}) -> X;
+last(N,P) -> first(N-1,P).
+
+%% flip returns through local storage. Only this acyclic call must keep
+%% the storage alive while first and last exchange the pointer.
+-spec flip({u8(),u8()}) -> {u8(),u8()}.
+flip({X,Y}) -> {Y,X}.
+
+-spec lookup(u32(), {u8(),u8()}) -> u8().
+lookup(N,P) -> first(N,flip(P)).
+
+%% The next flip reuses its temporary while an older result is still live.
+-spec rotate(u32(), {u8(),u8()}, {u8(),u8()}) -> u8().
+rotate(0,{A,_},_) -> A;
+rotate(N,L,R) when N > 4 -> rotate(N-1,R,flip(L));
+rotate(N,{X,Y},R) -> rotate(N-1,R,{Y,X}).
+
+%% Plain pointer exchange needs no local tuple storage.
+-spec exchange(u32(), {u8(),u8()}, {u8(),u8()}) -> u8().
+exchange(0,{A,_},_) -> A;
+exchange(N,L,R) -> exchange(N-1,R,L).
+
+-spec tagged(u32()) -> {ok,u8()} | {error,zero}.
+tagged(0) -> {ok,4};
+tagged(N) -> other(N-1).
+
+-spec other(u32()) -> {ok,u8()} | {error,zero}.
+other(0) -> {error,zero};
+other(N) -> tagged(N-1).
+
+-spec negate(u32(), f64()) -> f64().
+negate(0,V) -> V;
+negate(N,V) -> resume(N-1,-V).
+
+-spec resume(u32(), f64()) -> f64().
+resume(0,V) -> V;
+resume(N,V) -> negate(N-1,-V).
+
+%% The LLVM function types agree, but the result destinations differ in size.
+-spec wide(u8()) -> 0..65535.
+wide(X) -> narrow(X).
+
+-spec narrow(u8()) -> u8().
+narrow(X) -> X.
+
+-spec step(u32(), i32()) -> i32().
+step(0,D) -> D;
+step(N,D) -> next(N-1,42 div D).
+
+-spec next(u32(), i32()) -> i32().
+next(0,_) -> erlang:error(badarg);
+next(N,D) -> step(N-1,D).
+
+%% A live handler and a pending after each require a returning call.
+-spec protected(u32(), i32()) -> i32().
+protected(N,D) -> try step(N,D) catch error:badarg -> 8 end.
+
+-spec cleanup(u32(), i32()) -> i32().
+cleanup(N,D) ->
+    try erlang:error(retry)
+    catch error:retry -> next(N,D)
+    after _ = 1 div D end.
+
+-spec decision(u32(), i32()) -> i32().
+decision(N,D) ->
+    try N of M -> next(M,D)
+    catch error:badarg -> 99
+    after _ = 1 div D end.

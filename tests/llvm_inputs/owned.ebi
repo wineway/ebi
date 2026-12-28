@@ -1,6 +1,6 @@
 -module(owned).
 -export_ebi([pass/1, choose/2]).
--export([copy/1, fail/1, early/0, held/0, loop/1, prepare/1, bounds/1, huge/0]).
+-export([copy/1, fail/1, early/0, held/0, loop/1, drop/2, prepare/1, bounds/1, huge/0]).
 
 -spec pass(unique(buffer())) -> buffer().
 pass(B) -> B.
@@ -40,6 +40,21 @@ loop(N) when N > 0 ->
     {ok, B} = ebi_mem:alloc(1),
     ok = ebi_mem:write(B, 0, <<1>>),
     loop(N - 1).
+
+%% Each owner must be released before the next turn can use the one-byte quota.
+-spec drop(u32(), i32()) -> i32().
+drop(0,D) -> D;
+drop(N,D) ->
+    {ok, A} = ebi_mem:alloc(1),
+    ok = ebi_mem:write(A,0,<<1>>),
+    release(N-1, 12 div D).
+
+-spec release(u32(), i32()) -> i32().
+release(0,D) -> D;
+release(N,D) ->
+    {ok, B} = ebi_mem:alloc(1),
+    ok = ebi_mem:write(B,0,<<2>>),
+    drop(N-1,D).
 
 -spec consume(unique(buffer()), non_neg_integer()) -> ok.
 consume(B, _) -> ebi_mem:free(B).

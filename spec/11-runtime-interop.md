@@ -389,6 +389,14 @@ For a [tuple law request](09-proof-erasure.md#tuple-laws), bind the source funct
 
 For synchronous code, the LLVM target may raise a literal atom in a terminal `error(Atom)` or `erlang:error(Atom)` call. Match a supported `catch error:Atom` by the actual reason. Preserve protected cleanup and leave the result slot unread on failure. Keep the existing status values for recognized built-in exceptions. Allocate distinct negative signed 32-bit codes for additional error atoms across the complete source batch and publish their mapping in `error_atoms`. The same atom may also occur in a returned `{error,Atom}`. Such a value uses the ordinary positive result tag and must never be caught as an exception.
 
+### Native tail transfers
+
+For a [bounded tail call](06-regions.md#bounded-tail-calls), use a loop backedge or a guaranteed transfer such as LLVM `musttail`. A removable optimization hint alone cannot establish a space bound. Check the actual calling convention and argument representation, including the presence or absence of a runtime context. Forward an incoming result pointer only when the callee can deliver the same result representation, status convention and ownership contract. An identical LLVM pointer type alone gives no such guarantee. A call through a known capture-free function reference must satisfy the same transfer checks as a call by name, in addition to the restrictions on the reference itself.
+
+Finish fallible preparation and cleanup in the order required by the [result slot rules](06-regions.md#result-slots-and-tail-calls). No argument may rely on native scratch storage or a process region reclaimed by the transfer. A failure propagates its original status and leaves the outer destination undelivered. A suspension must still obey the existing wait-cycle, frame release and process affinity rules.
+
+Check the generated paths with optimization disabled as well as enabled. Compare stack peaks under a fixed budget at increasing iteration counts. Include a control that must resume a pending `after`, and check that rejected cycles publish no partial artifacts.
+
 ### Native match failures
 
 The LLVM [match failure](02-types.md#ordered-pattern-coverage) statuses distinguish function entry, `if`, `case` and `try … of`. Publish them in the ABI report as `function_clause`, `if_clause`, `case_clause` and `try_clause`. Preserve `match` for a failed ordinary `=`. Keep failures disjoint from successful tagged results and from a literal atom used in place of a tuple reason. A failed call leaves its caller's result slot untouched.

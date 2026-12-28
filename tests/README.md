@@ -20,6 +20,16 @@ The [initialization tests](initialization.py) check which handler sees a failed 
 ctest --preset clang --output-on-failure -R '^(pattern_coverage|llvm_patterns|initialization|llvm_cells|llvm_catch)$'
 ```
 
+## Bounded tail calls
+
+The [native tail call test](llvm_tail_calls.py) checks self loops, mutual jumps and result delivery without a runtime context. At O0 through O3 it compares LLVM transfers to ELF relocations and runs up to 1,000,001 transfers on a guarded 256 KiB pthread stack. The high-water mark includes thread startup. It also checks calls across modules, known function references, pending handlers, explicit cleanup and parallel tuple updates when a later iteration reuses a native temporary.
+
+The [caller slot test](llvm_slots.py) compares process stack peaks and release counts through one million synchronous transfers in both scheduling modes. [Resource cleanup](llvm_resources.py) runs mutual calls under a one-byte allocation quota and checks failures during argument preparation. [Rescheduling](llvm_reschedule.py) compares suspended frames and result slots across optimization levels.
+
+```sh
+ctest --preset clang --output-on-failure -R '^(llvm_tail_calls|llvm_slots|llvm_resources|llvm_reschedule)$'
+```
+
 ## Core numeric semantics
 
 [`numeric_comparisons`](numeric_comparisons.py) checks type errors, contextual literals, guard refinements, checked interfaces and preservation of existing outputs after rejection. [`llvm_numeric_comparisons`](llvm_numeric_comparisons.py) exercises same-type comparisons, contextual literals, exact equality across types and explicit conversion at O0–O3. Cases include both operand orders, integer limits, adjacent floats, signed zero, nested tuples, guard failure and operand evaluation order. Invalid nonfinite inputs must leave the result slot untouched.

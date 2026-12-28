@@ -38,6 +38,7 @@ endif()
 
 set(aot_tools "${EBI_BENCH_CLANG}" "$<TARGET_FILE:test_llvm_probe>" "${EBI_OBJDUMP}")
 ebi_test(llvm_aot llvm_aot.py ${aot_tools})
+ebi_test(llvm_tail_calls llvm_tail_calls.py "${EBI_OBJDUMP}")
 ebi_test(llvm_lto llvm_lto.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}" "${EBI_LLVM_DIS}")
 ebi_test(llvm_lto_dispatch llvm_lto_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}" "${EBI_LLVM_DIS}")
 # Preserve the empty last argument on hosts without the optional training runtime.

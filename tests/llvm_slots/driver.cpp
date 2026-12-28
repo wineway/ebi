@@ -121,7 +121,7 @@ void scalar(uint64_t mode) {
             int read = pthread_attr_getstacksize(&current, &actual);
             pthread_attr_destroy(&current);
             check(!read && actual && actual <= scalarStackBytes, "unexpected scalar thread stack");
-            for (uint32_t n : {0, 1, 10'000, 100'000}) {
+            for (uint32_t n : {0, 1, 10'000, 100'000, 1'000'000}) {
                 Trial trial("scalar" + std::to_string(n), task.mode, 2);
                 uint16_t result = sentinel;
                 auto status = ebi_6_scalar_run_3(&result, trial.ctx.get(), n, x, y);
@@ -170,7 +170,7 @@ void exercise(uint64_t mode) {
     run("fault", 4, ebi_5_slots_fault_3, x, y, 1);
     run("fault_error", 4, ebi_5_slots_fault_3, x, y, 0);
     run("fault_override", 3, ebi_5_slots_fault_3, x, y, 0);
-    for (uint32_t n : {1, 10'000, 100'000}) {
+    for (uint32_t n : {1, 10'000, 100'000, 1'000'000}) {
         run("spin" + std::to_string(n), 2, ebi_5_slots_spin_3, n, x, y);
         run("exchange" + std::to_string(n), 4, ebi_5_slots_exchange_3, n, x, y);
         run("mutual" + std::to_string(n), 4, ebi_5_slots_sum_3, n, x, y);

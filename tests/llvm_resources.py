@@ -91,6 +91,9 @@ def execute(level):
         data = (out / "owned" / stem).read_text()
         identity = re.search(r"define [^\n]+@ebi_5_owned_pass_1\(.*?^}", data, re.S | re.M)
         assert identity and "call " not in identity.group(), "direct owner transfer called a helper"
+    ir = (out / "owned/owned.before.ll").read_text()
+    for target in ("release", "drop"):
+        assert f"musttail call i32 @ebi_5_owned_{target}_2(ptr %out, ptr %context," in ir
     code = run(OBJDUMP, "-d", owned)
     (out / "owned/object.asm").write_text(code)
     check_transfer(code, level)
@@ -120,7 +123,7 @@ def execute(level):
     link_driver(production, PRODUCTION)
     assert "ebi_rt_test_fail_next" not in run(OBJDUMP, "-t", production)
     ordinary = run(production, *labels).splitlines()
-    assert len(ordinary) == 42 and set(ordinary).issubset(rows.splitlines())
+    assert len(ordinary) == 44 and set(ordinary).issubset(rows.splitlines())
     costs = {}
     fields = ("allocations", "releases", "implicit_drops", "explicit_frees", "freezes",
               "snapshots", "zeroed_bytes", "copied_bytes", "chunks", "arena_closes")
@@ -128,7 +131,7 @@ def execute(level):
         name, *values = line.split()
         assert name not in costs
         costs[name] = dict(zip(fields, map(int, values), strict=True))
-    assert len(costs) == 50, sorted(costs)
+    assert len(costs) == 52, sorted(costs)
     return {"costs": costs, "production_cases": [line.split()[0] for line in ordinary],
             "sha256": {p.name: file_hash(p) for p in
                        (packet, owned, deferred, arena, certified, executable, production)},

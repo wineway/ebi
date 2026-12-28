@@ -52,7 +52,7 @@ narrow(N) -> _ = go(N), 1.""", "recursive waiting tail transfer requires a compa
 
 host.compile(src / "driver.cpp", out / "driver.o")
 reports = {}
-for opt in ("O0", "O3"):
+for opt in ("O0", "O1", "O2", "O3"):
     dest = out / opt
     run(ebi, "build", src / "rounds.ebi", "--backend", "llvm", "-" + opt, "--emit-llvm",
         "--opt-report", "--allocation-report", "-o", dest)
@@ -106,5 +106,5 @@ for opt in ("O0", "O3"):
                 # At 100,000 turns the process still reuses its initial segment.
                 assert len({r["frame_allocations"] for r in group}) == 1, group
     reports[opt] = rows
-assert reports["O0"] == reports["O3"]
+assert all(rows == reports["O0"] for rows in reports.values())
 (out / "reschedule.json").write_text(json.dumps(reports, indent=2) + "\n")

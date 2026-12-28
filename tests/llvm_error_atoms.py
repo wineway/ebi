@@ -39,7 +39,15 @@ def inspect(out, module, level, inline):
         for entry in (relay, public["error_atoms:tagged/1"], public["error_atoms:command/1"]):
             symbol = re.escape(entry["symbol"])
             body, = re.findall(rf"^define [^\n]+@{symbol}\(.*?^\}}", before, re.M | re.S)
-            check(re.search(r"icmp sge i32 %[-\w.]+, 16\b", body), entry["symbol"])
+            # Only an active catch has to distinguish an exception from
+            # a returned error. The relay must preserve the status verbatim.
+            if entry is relay:
+                check(re.search(r"(%[-\w.]+) = musttail call i32 @ebi_16_error_atoms_peer_tagged_1"
+                                r"\(ptr %out, ptr %context, i8 [^\n]+\)\n\s*ret i32 \1\b", body),
+                      entry["symbol"])
+            else:
+                check("musttail" not in body and re.search(r"icmp sge i32 %[-\w.]+, 16\b", body),
+                      entry["symbol"])
     else:
         names += ["signal/1"]
     check(public.keys() == {module + ":" + name for name in names}, public)

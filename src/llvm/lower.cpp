@@ -754,6 +754,7 @@ void Emitter::loop(const Reduction* proof) {
             acquire(inputs[i], b.getTrue());
     if (!indexedFold(inputs))
         clauses(fn.clauses, inputs, {});
+    preserveLoopInputs(inputs);
     owners.clear();
     active = nullptr;
 }
@@ -778,7 +779,7 @@ llvm::json::Object Emitter::generate() {
     for (const auto& [function, bytes] : sequenceScratch)
         if (bytes)
             function->addFnAttr(llvm::Attribute::NoInline);
-    checkTailCycles();
+    finalizeTailCalls();
     for (const auto& read : resultReads)
         auditResultRead(read);
     llvm::json::Object reasons;

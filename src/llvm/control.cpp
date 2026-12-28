@@ -277,7 +277,7 @@ const Definition& Emitter::target(const RuntimeNode& node, bool resumable) const
 }
 
 std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& callee, Env& env,
-                                   V** resultSlot, bool mustTail) {
+                                   V** resultSlot) {
     std::vector<V*> values;
     Values consumed;
     std::vector<V*> complete;
@@ -319,7 +319,7 @@ std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& ca
             else
                 borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
         } else if (view(type) && value.kind == Value::View) {
-            if (value.localSequence && (!resultSlot || mustTail))
+            if (value.localSequence && !resultSlot)
                 reject(x->loc, "a numeric sequence temporary cannot outlive a tail transfer");
             if (!equal(value.type->args.back(), type->args.back()) &&
                 !arraySubtype(value.type, type))
@@ -415,10 +415,23 @@ std::pair<Value, V*> Emitter::readPayload(const Ty& payload, T* type, V* dest, V
     return {std::move(result), success};
 }
 
-Value Emitter::directCall(const RuntimeNode& node, const Definition& callee, Env& env) {
+std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definition& callee,
+                                         Env& env, bool terminal) {
     const auto& loc = node->loc;
+    if (terminal && &callee == current) {
+        loopBack(node, env);
+        return {};
+    }
     V* dest{};
     auto args = arguments(node, callee, env, &dest);
+    if (terminal) {
+        if (forwardTail(node, callee, args, dest))
+            return {};
+        tailEdges[current->function].push_back({callee.function, loc});
+        // Keep the original argument values. A returning adapter must
+        // never repeat argument effects or reserve the result slot twice.
+        reportOperation(node, false);
+    }
     auto* type = callee.callerSlot() ? nullptr
                  : callee.variantOutput ? callee.variantOutput->storage
                                         : storage(callee.payload, loc);
@@ -432,7 +445,7 @@ Value Emitter::directCall(const RuntimeNode& node, const Definition& callee, Env
     if (callee.callerSlot())
         return stackValue(callee.payload, dest, loc);
     if (callee.command)
-        return {Value::Command, status};
+        return Value{Value::Command, status};
     if (callee.variantOutput)
         return unpackVariant(b.CreateLoad(type, dest), *callee.variantOutput, loc);
 
@@ -455,15 +468,11 @@ Value Emitter::call(const RuntimeNode& node, Env& env) {
         if (inlineBodies.contains({node->target->module, node->target->key}))
             return callback(node, env);
         const auto& callee = target(node);
-        // Include ordinary edges when checking cycles through an Apply
-        // adapter. Calls already analyzed by sequence() have a separate
-        // stack-transfer proof and need no duplicate edge here.
-        if (node->tail && callbackTail && (stackPlans.empty() || specialized())) {
-            const bool cleanup =
-                !owners.empty() && std::ranges::any_of(callee.source.inputs, exclusiveBytes);
-            stackTails[current->function].push_back({callee.function, node->loc, !cleanup});
-        }
-        return directCall(node, callee, env);
+        // An expanded callback that returns a value here still has a
+        // continuation, even when there are no pending owner cleanups.
+        if (node->tail && callbackTail)
+            tailEdges[current->function].push_back({callee.function, node->loc});
+        return directCall(node, callee, env).value();
     }
     if (processes && spawnPrimitive(*node))
         return spawnProcess(node, env);
@@ -565,9 +574,8 @@ Value Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
     return value;
 }
 
-Value Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed) {
+void Emitter::reportOperation(const RuntimeNode& node, bool tail) {
     const auto& loc = node->loc;
-    auto& args = node->args;
     if (node->op == Op::Call || node->op == Op::BinaryOp || node->op == Op::Unary) {
         auto name = node->module.empty() ? node->text : node->module + ":" + node->text;
         operations.push_back(
@@ -575,10 +583,16 @@ Value Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed
                                {"source", loc.str()},
                                {"value_id", node->valueId},
                                {"operation", name},
-                               {"tail", node->tail},
+                               {"tail", tail},
                                {"loop", active ? "bounded" : "checked"},
                                {"type", node->type ? show(node->type) : "unknown"}});
     }
+}
+
+Value Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed) {
+    const auto& loc = node->loc;
+    auto& args = node->args;
+    reportOperation(node, node->tail);
     switch (node->op) {
     case Op::Binary:
         return bytes(node);
@@ -730,6 +744,27 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
         return receive(tail, env);
     if (tail->op == Op::Try)
         return protectedSequence(tail, env);
+    if (tail->op == Op::BinaryOp && (tail->text == "andalso" || tail->text == "orelse")) {
+        // Only the left side needs to return to the decision. The selected
+        // right side can use the enclosing result and exception paths.
+        reportOperation(tail, false);
+        const auto& left = tail->args.front();
+        if (literalError(left))
+            return;
+        auto lhs = expression(left, env);
+        if (lhs.kind != Value::Bool)
+            reject(left->loc, "expected a boolean condition");
+        auto* right = block("rhs");
+        auto* skip = block("short.return");
+        bool conjunction = tail->text == "andalso";
+        b.CreateCondBr(lhs.data, conjunction ? right : skip, conjunction ? skip : right);
+        auto incoming = owners;
+        b.SetInsertPoint(skip);
+        finish({Value::Bool, b.getInt1(!conjunction)}, tail->loc);
+        owners = std::move(incoming);
+        b.SetInsertPoint(right);
+        return sequence({tail->args.back()}, env);
+    }
     if (tail->op == Op::Case) {
         auto scrutinee = expression(tail->args.at(0), env);
         if (auto bind = recognizeBind(tail, env)) {
@@ -743,76 +778,16 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
     bool tailCall = tail->op == Op::Call && tail->target && tail->tail && !tail->target->external &&
                     !listLookups.contains({tail->target->module, tail->target->key}) &&
                     !inlineBodies.contains({tail->target->module, tail->target->key});
-    if (tailCall && &target(tail) == current) {
-        auto args = arguments(tail, *current, env);
-        if (args.size() != loopArgs.size())
-            reject(tail->loc, "tail-call ABI mismatch");
-        for (size_t i = 0; i < args.size(); ++i)
-            loopArgs[i]->addIncoming(args[i], b.GetInsertBlock());
-        b.CreateBr(head);
-        operations.push_back(llvm::json::Object{{"function", current->function->getName().str()},
-                                                {"source", tail->loc.str()},
-                                                {"loop", active ? "bounded" : "checked"},
-                                                {"value_id", tail->valueId},
-                                                {"operation", "tail loop"},
-                                                {"tail", true}});
+    if (tailCall || (tail->op == Op::Apply && tail->tail)) {
+        auto result =
+            tailCall ? directCall(tail, target(tail), env, true) : emitCallback(tail, env, true);
+        if (result) {
+            if (!result->logical)
+                result->logical = tail->type;
+            finish(*result, tail->loc);
+        }
         return;
     }
-    if (tailCall && !stackPlans.empty()) {
-        auto& callee = target(tail);
-        bool forward = current->callerSlot() && callee.callerSlot();
-        bool scalar = !current->callerSlot() && !callee.callerSlot() && !current->tagged &&
-                      !callee.tagged &&
-                      (simpleInt(current->payload) || current->payload->kind == K::Float) &&
-                      equal(current->payload, callee.payload);
-        bool cleanup = !owners.empty() && std::ranges::any_of(callee.source.inputs, exclusiveBytes);
-        bool direct = (forward || scalar) && !cleanup &&
-                      callee.function->getFunctionType() == current->function->getFunctionType();
-        stackTails[current->function].push_back({callee.function, tail->loc, direct});
-        if (direct) {
-            // Neither a caller-owned object nor an unchanged scalar ABI
-            // needs a return continuation. A tail hint is insufficient at -O0.
-            V* dest = current->function->getArg(0);
-            auto args = arguments(tail, callee, env, &dest, true);
-            if (!owners.empty() || !afterScopes.empty() || dest != current->function->getArg(0))
-                reject(tail->loc, "cannot transfer the result destination before cleanup");
-            args.insert(args.begin(), {dest, runtimeContext});
-            auto* status = b.CreateCall(callee.function, args);
-            status->setTailCallKind(llvm::CallInst::TCK_MustTail);
-            returnStatus(status, status);
-            operations.push_back(llvm::json::Object{
-                {"function", current->function->getName().str()},
-                {"source", tail->loc.str()},
-                {"value_id", tail->valueId},
-                {"operation", forward ? "forward caller slot" : "forward scalar result"},
-                {"tail", true}});
-            return;
-        }
-    }
     finish(expression(tail, env), tail->loc);
-}
-
-// Acyclic calls may adapt the output representation after return. A cycle
-// containing such an adapter would grow the worker stack at every turn.
-void Emitter::checkTailCycles() const {
-    for (const auto& [caller, calls] : stackTails) {
-        for (const auto& edge : calls) {
-            if (edge.direct)
-                continue;
-            std::set<llvm::Function*> visited;
-            std::vector<llvm::Function*> pending{edge.callee};
-            while (!pending.empty()) {
-                auto* fn = pending.back();
-                pending.pop_back();
-                if (fn == caller)
-                    reject(edge.loc, "recursive tail transfer requires a compatible ABI");
-                if (!visited.insert(fn).second)
-                    continue;
-                if (auto it = stackTails.find(fn); it != stackTails.end())
-                    for (const auto& next : it->second)
-                        pending.push_back(next.callee);
-            }
-        }
-    }
 }
 } // namespace ebi::aot

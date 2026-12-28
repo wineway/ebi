@@ -227,7 +227,7 @@ Value Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& node
     return value;
 }
 
-Value Emitter::callback(const RuntimeNode& node, Env& env) {
+std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bool terminal) {
     const auto& loc = node->loc;
     if (node->op == Op::Lambda) {
         if (!functionValue(node->type) || resourceBoundary(node->type) || node->stack || node->gc)
@@ -289,28 +289,25 @@ Value Emitter::callback(const RuntimeNode& node, Env& env) {
         // expanded caller has already performed its own tail cleanup.
         direct->tail = tailCall && !specialized();
         callSite = std::move(direct);
-        operations.push_back(
-            llvm::json::Object{{"function", current->function->getName().str()},
-                               {"source", loc.str()},
-                               {"value_id", node->valueId},
-                               {"operation", callSite->module + ":" + callSite->text},
-                               {"tail", tailCall},
-                               {"loop", active ? "bounded" : "checked"},
-                               {"type", node->type ? show(node->type) : "unknown"}});
     }
     if (callSite->op != Op::Call || !callSite->target || callSite->target->external ||
         callSite->target->key.second != static_cast<int>(callSite->args.size()))
         reject(loc, "invalid direct callback target or arity");
     KeyedFunction key{callSite->target->module, callSite->target->key};
     auto body = inlineBodies.find(key);
+    const bool direct = terminal && callSite->tail && body == inlineBodies.end();
+    if (node->op == Op::Apply && !direct)
+        reportOperation(callSite, tailCall);
     if (body == inlineBodies.end()) {
         const auto& callee = target(callSite);
         if (hasResourceBoundary(callee.source) || callee.callerSlot())
             reject(loc, "callback requires a resource or caller-slot handoff");
-        // This call returns through a result adapter. A tail cycle through
-        // that adapter cannot maintain the caller's stack bound.
+        // A resolved top-level reference can use the named call path. An
+        // expanded callback still has to return to the specialization.
+        if (direct)
+            return directCall(callSite, callee, env, true);
         if (node->op == Op::Apply && tailCall)
-            stackTails[current->function].push_back({callee.function, loc, false});
+            tailEdges[current->function].push_back({callee.function, loc});
         return directCall(callSite, callee, env);
     }
 

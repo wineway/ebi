@@ -29,6 +29,7 @@ Status ebi_5_owned_fail_1(void*, Ctx*, uint32_t);
 Status ebi_5_owned_early_0(void*, Ctx*);
 Status ebi_5_owned_held_0(void*, Ctx*);
 Status ebi_5_owned_loop_1(void*, Ctx*, uint32_t);
+Status ebi_5_owned_drop_2(int32_t*, Ctx*, uint32_t, int32_t);
 Status ebi_5_owned_prepare_1(void*, Ctx*, uint32_t);
 Status ebi_5_owned_bounds_1(void*, Ctx*, const uint8_t*, uint64_t);
 Status ebi_5_owned_huge_0(void*, Ctx*);
@@ -225,6 +226,15 @@ void scopes() {
         Execution run;
         check(ebi_5_owned_fail_1(&out, run, 0) == 1, "division");
         run.finish("arithmetic", 1, 1, 0, 0);
+    }
+    for (int32_t divisor : {0, 3}) {
+        Execution run(1);
+        int32_t result = -1;
+        auto status = ebi_5_owned_drop_2(&result, run, 100'000, divisor);
+        check(divisor ? !status && result == 3 : status == 1 && result == -1,
+              "mutual tail transfer or argument failure");
+        unsigned count = divisor ? 100'000 : 1;
+        run.finish("tail-drop-" + std::to_string(divisor), count, count, 0, 0);
     }
     for (uint32_t divisor : {0, 1}) {
         Execution run;

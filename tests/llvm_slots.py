@@ -326,7 +326,7 @@ def observed(raw):
     expected["recover"] = (0, flipped, 6, 4, 6)
     expected["wide"] = (0, 1, 2, 1, 2)
     expected["points"] = (0, 218, 2, 1, 2)
-    for n in (1, 10_000, 100_000):
+    for n in (1, 10_000, 100_000, 1_000_000):
         result = flipped if n % 2 else straight
         expected[f"spin{n}"] = (0, result, 2, 1, 2)
         expected[f"exchange{n}"] = (0, result, 4, n + 1, 4)
@@ -397,12 +397,13 @@ def main():
         work = Path(folder)
         rejected(work)
         host.compile(SOURCE / "driver.cpp", work / "driver.o")
-        results = [exercise(work, level) for level in (0, 3)]
-    check(results[0]["observed"] == results[1]["observed"], "O0/O3 counters disagree")
+        results = [exercise(work, level) for level in range(4)]
+    check(all(r["observed"] == results[0]["observed"] for r in results[1:]),
+          "stack counters disagree across optimization levels")
     data = {"schema": "ebi.llvm-slots.v1", "results": results,
             "source_sha256": {p.name: digest(p) for p in sorted(SOURCE.glob("*.ebi"))}}
     report.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-    print("checked caller slots, stack cleanup, zero_alloc and 100000 tail transfers")
+    print("checked caller slots, stack cleanup, zero_alloc and 1000000 tail transfers")
 
 
 if __name__ == "__main__":
