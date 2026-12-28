@@ -960,7 +960,12 @@ Ty Checker::lambda(const Node& e,Env& env,Ty hint) {
     if (hint && hint->kind==K::Fun && !hint->args.empty()) {
         if (hint->args.size()!=arity+1) fail(e->loc,"callback arity mismatch");
         inputs.assign(hint->args.begin(),hint->args.end()-1);
-        if (!contains(hint->args.back(),K::Var)) result=hint->args.back();
+        // A named constructor can retain an open payload even after its
+        // structural context was widened. In particular, a payload-free
+        // fail/1 must not fix the successful result of bind/2 to term().
+        const auto& output = hint->args.back();
+        if (output && !contains(output, K::Var) && !contains(output->application, K::Var))
+            result = output;
     } else
         for (size_t i=0;i<arity;++i) inputs.push_back(domain(e->clauses,i));
     Env scope=env;

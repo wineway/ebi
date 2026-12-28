@@ -289,6 +289,13 @@ def failure():
 
 
 def generic():
+    # The assignment leaves the continuation result open. A failed branch
+    # contributes no successful payload, whichever row is visited first.
+    failure = "false -> result:fail(pattern_mismatch)"
+    success = "true -> save(X)"
+    for arms in (f"{failure}; {success}", f"{success}; {failure}"):
+        step(f"R = result:bind(fetch(I), fun(X) -> case valid(X) of {arms} end end), R")
+    step("R = maybe X <- fetch(I), true ?= valid(X), save(X) end, R")
     # A template with an unconstrained T has already chosen local matching.
     plain = """-spec whole(T) -> T.
 whole(X) -> maybe V ?= X, V end.
