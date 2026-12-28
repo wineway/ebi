@@ -103,8 +103,8 @@ wrap({pair,A,B}) -> {saved,make(A)}.
 """
     ifc = root / "lib" / "reader.ebii"
     check(library, None, "--emit-interface", "-o", ifc.parent)
-    assert b'environment result.tag("saved").field(2) storage=unique invoke=borrow' in ifc.read_bytes()
-    assert b'from "argument 1".tag("pair").field(2)' in ifc.read_bytes()
+    assert b'environment result.2/2[saved] storage=unique invoke=borrow' in ifc.read_bytes()
+    assert b'from "argument 1".2/3[pair]' in ifc.read_bytes()
     check(library.replace("make(A)", "make(B)"), "E_INTERFACE_CONTRACT", "--require-interface", ifc)
     check(library.replace("A", "Left"), None, "--require-interface", ifc)
 

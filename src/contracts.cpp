@@ -239,18 +239,9 @@ std::string closureContract(const Function& f) {
         }
     }
     for (auto& result : c.closureResults) {
-        out << "  environment result";
-        for (const auto& field : result.path) {
-            if (field.tag) out << ".tag(" << std::quoted(*field.tag) << ")";
-            out << ".field(" << field.field + 1 << ")";
-        }
-        out << " storage=unique invoke=" << permissionName(result.invocation)
-            << " from " << std::quoted(result.source);
-        for (const auto& field : result.sourcePath) {
-            if (field.tag) out << ".tag(" << std::quoted(*field.tag) << ")";
-            out << ".field(" << field.field + 1 << ")";
-        }
-        out << '\n';
+        out << "  environment result" << ownerPosition(result.path)
+            << " storage=unique invoke=" << permissionName(result.invocation)
+            << " from " << std::quoted(result.source) << ownerPosition(result.sourcePath) << '\n';
     }
     return out.str();
 }

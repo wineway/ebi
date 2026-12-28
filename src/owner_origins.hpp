@@ -34,5 +34,8 @@ struct OwnerFlow {
 };
 
 using OwnerFlows = std::map<const Function*, OwnerFlow>;
+// Keep owner delivery, closure environments and generic input requirements
+// comparable, including equal field indices on distinct tuple alternatives.
+std::string ownerPosition(const Path& path);
 void inferOwnerOrigins(OwnerFlows& flows);
 } // namespace ebi

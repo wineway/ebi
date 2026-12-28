@@ -1,6 +1,7 @@
 #include "permissions.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/generic_resources.hpp"
+#include "owner_origins.hpp"
 
 #include <algorithm>
 
@@ -81,12 +82,6 @@ std::optional<std::string> tag(const Ty& type) {
     return {};
 }
 
-std::string fieldName(std::string name, const Path& path) {
-    for (auto& part : path)
-        name += ".field(" + std::to_string(part.field + 1) + ")";
-    return name;
-}
-
 Permission at(const Ty& formal, const Path& path, Permission fallback, size_t depth = 0) {
     if (!formal)
         return fallback;
@@ -120,13 +115,15 @@ using Sources = std::set<Source>;
 void merge(Sources& into, const Sources& other) {
     into.insert(other.begin(), other.end());
 }
-Sources field(const Sources& value, unsigned index, std::optional<std::string> expected = {}) {
+Sources field(const Sources& value, unsigned index, std::optional<std::string> expected = {},
+              size_t arity = 0) {
     Sources result;
     for (auto item : value) {
         if (item.path.empty())
             continue;
         auto& step = item.path.front();
-        if (step.field != index || (step.tag && expected && step.tag != expected))
+        if (step.field != index || (arity && step.arity != arity) ||
+            (step.tag && expected && step.tag != expected))
             continue;
         item.path.erase(item.path.begin());
         result.insert(std::move(item));
@@ -155,7 +152,7 @@ struct Requirements {
             return;
         }
         if (resourceType(type) || (symbolic && (genericData(type) || type->kind == K::Fun))) {
-            auto name = fieldName("arg" + std::to_string(i + 1), path);
+            auto name = "arg" + std::to_string(i + 1) + ownerPosition(path);
             result.insert({i, std::move(name), std::move(path), type->kind == K::Fun});
         }
     }
@@ -171,7 +168,7 @@ struct Requirements {
             if (!pattern->args.empty() && pattern->args[0]->op == Op::Atom)
                 expected = pattern->args[0]->text;
             for (unsigned i = 0; i < pattern->args.size(); ++i)
-                bind(pattern->args[i], field(value, i, expected));
+                bind(pattern->args[i], field(value, i, expected, pattern->args.size()));
         }
     }
 
@@ -182,7 +179,7 @@ struct Requirements {
             auto mode = at(formal, source.path, result ? Own : Read);
             needs[source.parameter] = std::max(needs[source.parameter], mode);
             if (symbolic && mode != Value)
-                relations.insert(source.origin + " -> " + fieldName(dest, source.path) + " " +
+                relations.insert(source.origin + " -> " + dest + ownerPosition(source.path) + " " +
                                  (!result && !modeType(formal) && genericData(formal)
                                       ? "dependent"
                                       : std::string(permissionName(mode))));
@@ -268,11 +265,13 @@ struct Requirements {
             return result;
         }
         Sources input;
-        for (auto& arg : args) {
-            auto value = eval(arg);
-            if (&arg == &args.front())
+        for (size_t i = 0; i < args.size(); ++i) {
+            auto value = eval(args[i]);
+            if (!i)
                 input = value;
-            if (e->op == Op::Try && (&arg != &args.front() || e->clauses.empty()))
+            // A try returns the protected expression (or an of clause)
+            // and catch results. The after block contributes effects only.
+            if (e->op == Op::Try && (i == 1 || (!i && e->clauses.empty())))
                 merge(result, value);
         }
         for (auto& row : e->clauses) {

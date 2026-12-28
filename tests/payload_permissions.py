@@ -46,8 +46,8 @@ def modes():
     for flags in ((), ("--no-partial-specialization",)):
         dump = check("permissions", CLIENT, *flags)
         assert dump.count("instance bind_result:bind/2") == 3, dump
-        assert "permission arg1.field(2) -> arg2.call.arg1 dependent" in dump, dump
-        assert "permission arg1 -> result.field(2) unique" in dump, dump
+        assert "permission arg1.2/2[ok] -> arg2.call.arg1 dependent" in dump, dump
+        assert "permission arg1 -> result.2/2[ok] unique" in dump, dump
         assert "parameter 1 inferred borrow_mut" in dump, dump
         assert "parameter 1 inferred unique" in dump, dump
         check("permissions", CLIENT.replace("unique(input())", "input()"), *flags,
@@ -108,6 +108,44 @@ test(R) ->
     impl.write_text(RESULT)
 
 
+def paths():
+    # A parameter may feed the same callback argument through the same
+    # field index on different alternatives. The contract records which.
+    send = """-module(reader).
+-export_ebi([send_to/2]).
+-type choice(A) :: {left,A} | {right,A}.
+-spec send_to(choice(A), fun((A) -> ok)) -> ok.
+send_to({left,X}, F) -> F(X);
+send_to({right,_}, _) -> ok.
+"""
+    archive = root / "choices/reader.ebii"
+    for other in ("right,A", "left,A,boolean()"):
+        extra = ",_" if "boolean" in other else ""
+        right = other.split(",")[0]
+        source = send.replace("right,A", other).replace("{right,_}", f"{{{right},_{extra}}}")
+        check("reader", source, "--emit-interface", "-o", archive.parent)
+        assert b'permission "arg1.2/2[left] -> arg2.call.arg1 dependent"' in archive.read_bytes()
+        check("reader", source.replace("X", "Value"), "--require-interface", archive)
+        changed = source.split("send_to({left,X}")[0] + f"""send_to({{left,_}}, _) -> ok;
+send_to({{{right},X{extra}}}, F) -> F(X).
+"""
+        check("reader", changed, "--require-interface", archive, error="E_INTERFACE_CONTRACT")
+
+    # The value of after is discarded even when it aliases an argument.
+    # A consuming operation in after still requires ownership.
+    cleanup = """-module(reader).
+-type cell() :: ebi_heap:cell(u32()).
+-spec read(A, fun((A) -> u32())) -> u32().
+read(C,F) -> try F(C) after C end.
+-spec use(cell()) -> u32().
+use(C) -> read(C, fun(X) -> ebi_heap:load(X) end).
+"""
+    check("reader", cleanup)
+    consume = cleanup.replace("try F(C) after C", "try 0 after F(C)")
+    check("reader", consume.replace("ebi_heap:load(X)", "ebi_heap:take(X)"),
+          error="E_PERMISSION")
+
+
 def forwarding():
     check("forward", FORWARD, "--emit-interface", "-o", "lib")
     archive = root / "lib/forward.ebii"
@@ -136,4 +174,5 @@ with TemporaryDirectory(prefix="ebi-payload-") as folder:
     root = Path(folder)
     modes()
     fields()
+    paths()
     forwarding()

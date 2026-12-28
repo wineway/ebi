@@ -6,15 +6,7 @@
 #include <deque>
 
 namespace ebi {
-namespace {
-// The actual argument may have a more precise tag than the declaration.
-bool overlaps(const Path& left, const Path& right) {
-    return std::ranges::equal(left, right, [](const Projection& a, const Projection& b) {
-        return a.field == b.field && a.arity == b.arity && (!a.tag || !b.tag || a.tag == b.tag);
-    });
-}
-
-std::string position(const Path& path) {
+std::string ownerPosition(const Path& path) {
     std::string text;
     for (const auto& step : path) {
         text += "." + std::to_string(step.field + 1) + "/" + std::to_string(step.arity);
@@ -22,6 +14,14 @@ std::string position(const Path& path) {
             text += "[" + contractAtom(*step.tag) + "]";
     }
     return text;
+}
+
+namespace {
+// The actual argument may have a more precise tag than the declaration.
+bool overlaps(const Path& left, const Path& right) {
+    return std::ranges::equal(left, right, [](const Projection& a, const Projection& b) {
+        return a.field == b.field && a.arity == b.arity && (!a.tag || !b.tag || a.tag == b.tag);
+    });
 }
 
 bool propagate(OwnerFlow& caller, const OwnerFlow::Call& call, const OwnerFlow& callee) {
@@ -95,9 +95,9 @@ void inferOwnerOrigins(OwnerFlows& flows) {
                 continue;
             for (const auto& source : found->second) {
                 auto origin = source.parameter ? "argument " + std::to_string(source.parameter) +
-                                                     position(source.path)
+                                                     ownerPosition(source.path)
                                                : source.operation;
-                flow.contract->ownerOrigins.insert("result" + position(result.path) + " from " +
+                flow.contract->ownerOrigins.insert("result" + ownerPosition(result.path) + " from " +
                                                    origin);
             }
         }
