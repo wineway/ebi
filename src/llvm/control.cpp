@@ -20,10 +20,51 @@ bool exclusiveBytes(const Ty& input) {
     return value->kind == K::Name && value->name == "buffer" &&
            (value->module == "ebi_mem" || value->module == "ebi");
 }
+
+// Two disjoint, exhaustive status rows can use one test. The failure
+// row must simply forward the error, so a known success can omit it
+// without losing an operation from the checked resource trace.
+std::optional<size_t> forwardingStatus(const RuntimeClauses& rows, const Env& outer) {
+    if (rows.size() != 2)
+        return {};
+    std::optional<size_t> ok, error;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        if (!row.guards.empty() || row.patterns.empty())
+            return {};
+        const auto& pat = row.patterns.front();
+        if (pat->op != Op::Tuple || pat->args.size() != 2 || pat->args[0]->op != Op::Atom)
+            return {};
+        std::set<unsigned> seen;
+        for (size_t j = 0; j < row.patterns.size(); ++j) {
+            const auto& p = j ? row.patterns[j] : pat->args[1];
+            if (p->op != Op::Var || (p->text != "_" && (outer.names.contains(p->binding) ||
+                                                        !seen.insert(p->binding).second)))
+                return {};
+        }
+        if (pat->args[0]->text == "ok") {
+            ok = i;
+        } else if (pat->args[0]->text == "error" && row.body.size() == 1) {
+            const auto& body = row.body.front();
+            if (body->op != Op::Tuple || body->stack || body->gc || body->args.size() != 2 ||
+                body->args[0]->op != Op::Atom || body->args[0]->text != "error" ||
+                body->args[1]->op != Op::Var || !pat->args[1]->binding ||
+                pat->args[1]->binding != body->args[1]->binding)
+                return {};
+            error = i;
+        }
+    }
+    return error ? ok : std::nullopt;
+}
 } // namespace
 
-void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure) {
+void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure,
+                      bool soleClause) {
     auto check = [&](V* matched) {
+        // The only alternative is the implicit clause error. Do not
+        // prune a later checked row that can contain audited operations.
+        if (soleClause && matched == b.getTrue())
+            return;
         if (failure)
             branch(matched, failure);
         else
@@ -71,7 +112,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
     }
     if (pat->op == Op::Match) {
         for (const auto& p : pat->args)
-            pattern(p, value, env, failure);
+            pattern(p, value, env, failure, soleClause);
         return;
     }
     if (value.kind == Value::Variant && (pat->op == Op::Tuple || pat->op == Op::Atom)) {
@@ -102,7 +143,8 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         check(b.CreateICmpEQ(value.data, b.getInt32(*selected)));
         if (tuple)
             for (size_t i = 1; i < pat->args.size(); ++i)
-                pattern(pat->args[i], value.fields.at(*selected).fields.at(i), env, failure);
+                pattern(pat->args[i], value.fields.at(*selected).fields.at(i), env, failure,
+                        soleClause);
         return;
     }
     if (pat->op == Op::Atom && value.kind == Value::Command && pat->text == "ok") {
@@ -115,10 +157,10 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         auto& tag = pat->args[0]->text;
         if (tag == "ok" && !value.fields.empty()) {
             check(b.CreateIsNull(value.data));
-            pattern(pat->args[1], value.fields.front(), env, failure);
+            pattern(pat->args[1], value.fields.front(), env, failure, soleClause);
         } else if (tag == "error") {
             check(b.CreateIsNotNull(value.data));
-            pattern(pat->args[1], {Value::Atom, value.data}, env, failure);
+            pattern(pat->args[1], {Value::Atom, value.data}, env, failure, soleClause);
         } else
             reject(pat->loc, "cannot match this Result pattern");
         return;
@@ -127,7 +169,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         if (pat->args.size() != value.fields.size())
             reject(pat->loc, "tuple arity mismatch");
         for (size_t i = 0; i < value.fields.size(); ++i)
-            pattern(pat->args[i], value.fields[i], env, failure);
+            pattern(pat->args[i], value.fields[i], env, failure, soleClause);
         return;
     }
     if (pat->op == Op::Atom || pat->op == Op::Int || pat->op == Op::Float) {
@@ -179,17 +221,44 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
         if (clause.patterns.size() != inputs.size())
             reject(clause.loc, "inconsistent clause arity");
         auto local = outer;
+        bool soleClause = specialized() && choices.size() == 1;
+        if (keyed && !tuple && column->kind == Value::Result) {
+            const auto& pat = clause.patterns.front();
+            if (pat->args[0]->text == "ok")
+                pattern(pat->args[1], column->fields.front(), local, failure, soleClause);
+            else
+                pattern(pat->args[1], {Value::Atom, column->data}, local, failure, soleClause);
+        }
         if (keyed && tuple) {
             const auto& fields = inputs.front().fields;
             for (size_t i = 1; i < fields.size(); ++i)
-                pattern(clause.patterns.front()->args[i], fields[i], local, failure);
+                pattern(clause.patterns.front()->args[i], fields[i], local, failure, soleClause);
         }
         for (size_t i = keyed ? 1 : 0; i < inputs.size(); ++i)
-            pattern(clause.patterns[i], inputs[i], local, failure);
+            pattern(clause.patterns[i], inputs[i], local, failure, soleClause);
         guards(clause, local, failure);
         emit(index, local);
         owners = incoming;
     };
+
+    if (normalizeMonads && !tuple && column && column->kind == Value::Result &&
+        !column->fields.empty()) {
+        if (auto ok = forwardingStatus(choices, outer)) {
+            auto* success = b.CreateIsNull(column->data);
+            if (success == b.getTrue()) {
+                row(*ok, true, nullptr);
+                return;
+            }
+            // The caller still performs its usual per-arm releases and
+            // joins. Only the second (complementary) tag test disappears.
+            auto* other = block("status.error");
+            branch(success, other);
+            row(*ok, true, nullptr);
+            b.SetInsertPoint(other);
+            row(1 - *ok, true, nullptr);
+            return;
+        }
+    }
 
     auto literalHead = [&](size_t i) -> const RuntimeExpr* {
         if (!column || choices[i].patterns.empty())
@@ -254,6 +323,10 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
                 row(i + j, true, failures[j]);
             }
             i += heads.size();
+        }
+        if (specialized() && llvm::pred_empty(next)) {
+            next->eraseFromParent();
+            return;
         }
         b.SetInsertPoint(next);
         if (llvm::pred_empty(next)) {

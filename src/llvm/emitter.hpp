@@ -385,7 +385,8 @@ class Emitter {
     Value bufferSlice(const RuntimeNode& node, const Value& data, V* valid, V* index, V* size,
                       V* storedByte);
 
-    void pattern(const RuntimeNode& pattern, const Value& value, Env& env, Block* failure);
+    void pattern(const RuntimeNode& pattern, const Value& value, Env& env, Block* failure,
+                 bool soleClause = false);
     void guards(const RuntimeClause& clause, Env& env, Block* failure);
     void dispatchClauses(const RuntimeClauses& choices, const Values& inputs, const Env& outer,
                          Status miss, llvm::function_ref<void(size_t, Env&)> emit);

@@ -6,7 +6,7 @@ from llvm_host import check
 from variant_local import excess, ir_cost, machine_code
 
 
-def compare(tools, out, module, pairs, level, *, arity=2):
+def compare(tools, out, module, pairs, level, *, arity=2, check_lowering=False):
     opt = json.loads((out / f"{module}.opt.json").read_bytes())
     machine = machine_code(tools, out / f"{module}.o")
     costs = {}
@@ -27,8 +27,12 @@ def compare(tools, out, module, pairs, level, *, arity=2):
         for stage in ("before_targets", "after_targets"):
             extra = set(test[stage]) - set(control[stage])
             check(not extra, (out, name, direct, stage, extra, test, control))
-        if level >= 2:
-            for stage in ("after", "machine"):
-                over = excess(test[stage], control[stage])
-                check(not over, (out, name, direct, stage, over, test, control))
+        # Single constructors, owned payloads and retry already match
+        # their controls in the emitted IR. No optimizer is required.
+        stages = ["before"] if check_lowering else []
+        if check_lowering or level >= 1:
+            stages += ["after", "machine"]
+        for stage in stages:
+            over = excess(test[stage], control[stage])
+            check(not over, (out, name, direct, stage, over, test, control))
     return costs

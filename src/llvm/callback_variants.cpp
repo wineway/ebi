@@ -526,8 +526,15 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     // Preserve the actual return edge through every static forwarding
     // layer. Otherwise a final call in the callback gets an unnecessary
     // result slot, load, tag test and store back to the caller's slot.
-    bool finishHere =
-        terminal && tailCall && !resources && !specialization.tupleScope && owners.empty();
+    // A terminal, specialized Monad may have captured owners but return
+    // only a status and an independent payload. Finish each checked row
+    // directly. finish() and stop() unwind its own remaining owners before
+    // the caller's. Do not enable a tail jump past that cleanup.
+    bool finishStatus = normalizeMonads && resources && fn.monadOperation && !bind && node->tail &&
+                        afterScopes.empty() && current->tagged && statusUnion(outputType) &&
+                        !resourceType(outputType);
+    bool finishHere = terminal && !specialization.tupleScope &&
+                      ((tailCall && !resources && owners.empty()) || finishStatus);
     Normal result;
     if (bind)
         result = lowerBind(*bind, inputs, {}, finishHere);

@@ -50,7 +50,7 @@ def run():
         atoms = [abi["atoms"][name] for name in ("exhausted", "save_failed")]
         host.run(root / "run", *map(str, status + atoms))
         tools = SimpleNamespace(objdump=sys.argv[5])
-        costs = compare(tools, out, "retry_field", PAIRS | PLAIN, level)
+        costs = compare(tools, out, "retry_field", PAIRS | PLAIN, level, check_lowering=True)
         check(costs["field"]["before"] == costs["statement"]["before"], costs)
         # A plain handback before or after a true field bind adds no
         # continuation, even before optimization or with inlining disabled.

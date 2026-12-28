@@ -173,7 +173,7 @@ def journal(host, root, tools):
         host.link(root / "run", root / "journal.o", *sorted(out.glob("*.o")),
                   flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
         host.run(root / "run")
-        compare(tools, out, "ledger", pairs, level)
+        compare(tools, out, "ledger", pairs, level, check_lowering=True)
 
 
 def run(root):

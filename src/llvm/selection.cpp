@@ -230,6 +230,14 @@ Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& input
             outgoing.fields.push_back(env.names.at(joined.binding));
         joinOwners(incoming, paths, exits, outgoing, loc);
     }
+    // A specialized operation with a single normal exit needs no result
+    // block. Run conversion and cleanup checks first, while every edge
+    // still has a terminator for inserting any required conversions.
+    if (specialized() && exits.size() == 1 && join->empty()) {
+        exits.front()->getTerminator()->eraseFromParent();
+        b.SetInsertPoint(exits.front());
+        join->eraseFromParent();
+    }
     return result;
 }
 } // namespace ebi::aot
