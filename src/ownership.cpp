@@ -2,6 +2,7 @@
 #include "ebi/heap.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/generic_resources.hpp"
+#include "ebi/records.hpp"
 #include "guard_effects.hpp"
 #include "owner_origins.hpp"
 
@@ -63,6 +64,9 @@ bool isHandle(const Ty& t) {
 bool containsHandle(const Ty& t) {
     if (!t) return false;
     return isHandle(t) || std::ranges::any_of(t->args, containsHandle);
+}
+bool plainField(const Ty& t) {
+    return t && !resourceType(t) && !containsSlice(t) && !containsLocalValue(t);
 }
 Permission use(const Ty& t, Permission fallback) {
     if (!modeType(t)) return fallback;
@@ -695,6 +699,22 @@ class Ownership {
         return result;
     }
 
+    Value variable(const Node& e, const State& state, const RecordFieldAccess* field = nullptr) const {
+        auto it = state.vars.find(e->text);
+        if (it == state.vars.end()) return {};
+        for (auto& ref : it->second) {
+            // A static read of a plain field does not use an owner moved
+            // out of a different field. Unknown paths still need the root.
+            if (field && state.moved.contains(ref.id) && !ref.path.empty()) {
+                auto& first = ref.path.front();
+                if (first.tag == field->record && first.arity == field->arity &&
+                    first.field != field->slot) continue;
+            }
+            live(ref, state, e);
+        }
+        return it->second;
+    }
+
     Value call(const Node& e, State& state, const Value& replacing = {}) {
         auto sig = memorySignature(e);
         if (e->target) sig = e->target->sig;
@@ -744,12 +764,15 @@ class Ownership {
         for (size_t i = offset; i < e->args.size(); ++i) {
             auto& arg = e->args[i];
             auto start = resources.size();
-            auto refs = eval(arg, state);
+            bool element = i == 1 && e->op == Op::Call && !e->target && e->text == "element" &&
+                           (e->module.empty() || e->module == "erlang") && e->args.size() == 2 &&
+                           e->args[0]->type->kind == K::Integer;
+            auto field = element ? lower(e->args[0]->type)->get_ui() : 0;
+            bool plain = element && e->recordField && field == e->recordField->slot + 1 &&
+                         arg->op == Op::Var && plainField(e->type);
+            auto refs = plain ? variable(arg, state, e->recordField.get()) : eval(arg, state);
             if (refs.empty()) continue;
-            if (e->op == Op::Call && !e->target && (e->module.empty() || e->module == "erlang") &&
-                e->text == "element" && e->args.size() == 2 && i == 1 &&
-                e->args[0]->type->kind == K::Integer) {
-                auto field = lower(e->args[0]->type)->get_ui();
+            if (element) {
                 if (start < resources.size())
                     reject(arg, refs.front().id, "E_RESOURCE_ESCAPE: bind an owning result before projection");
                 return project(refs, field - 1);
@@ -886,16 +909,67 @@ class Ownership {
         return result;
     }
 
+    Value recordVersion(const Node& e, const Value& previous, State& state) {
+        const auto& block = e->args[1];
+        const auto& field = *block->recordField;
+        const auto& old = previous.front();
+        auto error = "E_RESOURCE_VERSION: #" + field.record + "." + field.field + " ";
+        // Expansion marks only a single source update. Its first two
+        // bindings save the base and the result of the explicit field call.
+        const auto& source = block->args.at(0)->args.at(1);
+        const auto& step = block->args.at(1)->args.at(1);
+        if (source->op != Op::Var || !source->binding || source->text != e->versionOf)
+            reject(e, old.id, error + "update base must be the previous binding");
+        if (previous.size() != 1 || old.path.size() != 1 || old.path[0].tag != field.record ||
+            old.path[0].arity != field.arity || old.path[0].field != field.slot)
+            reject(e, old.id, error + "must be the only resource field");
+        if (step->op != Op::Call || !step->target || step->target->external || !step->target->sig ||
+            !isHandle(base(step->type)) || containsLocalValue(step->type))
+            reject(e, old.id, error + "requires a checked direct call returning an owner");
+        const auto& tuple = block->args.back();
+        const auto& saved = block->args[0]->args[0];
+        const auto& returned = block->args[1]->args[0];
+        if (tuple->op != Op::Tuple || tuple->args.size() != field.arity ||
+            !returned->binding || tuple->args[field.slot]->binding != returned->binding)
+            reject(e, old.id, error + "must be rebuilt from the call result");
+        for (size_t i = 1; i < tuple->args.size(); ++i) {
+            if (i == field.slot) continue;
+            const auto& value = tuple->args[i];
+            if (!value->recordField || value->recordField->slot != i ||
+                value->args[1]->binding != saved->binding || !plainField(value->type))
+                reject(e, old.id, error + "can only retain plain fields");
+        }
+
+        bool explicitInput = false, alias = false;
+        for (size_t i = 0; i < step->args.size(); ++i) {
+            if (access(step->target->sig->inputs.at(i), {}) != own) continue;
+            const auto& arg = step->args[i];
+            if (arg->op == Op::Var && state.vars.contains(arg->text))
+                alias |= has(state.vars.at(arg->text), old.id);
+            if (arg->op == Op::Call && arg->recordField && *arg->recordField == field &&
+                arg->args[1]->op == Op::Var && arg->args[1]->binding == source->binding)
+                explicitInput = true;
+        }
+        if (!explicitInput)
+            reject(e, old.id, error + (alias ? "must be passed explicitly instead of an alias"
+                                            : "call must consume the previous field directly"));
+
+        // Use ordinary call reservations, failure edges and block cleanups.
+        // The same physical handle can be returned under a fresh holder.
+        auto start = resources.size();
+        auto result = eval(block, state);
+        if (!state.moved.contains(old.id) || result.size() != 1 || result[0].path != old.path ||
+            result[0].id < start || resources[result[0].id].permission != own ||
+            resources[result[0].id].region)
+            reject(e, old.id, error + "must replace the consumed field with an independent owner");
+        return result;
+    }
+
     Value eval(const Node& e, State& state) {
         if (e->erased) return {};
         auto& xs = e->args;
         switch (e->op) {
-        case Op::Var: {
-            auto it = state.vars.find(e->text);
-            if (it == state.vars.end()) return {};
-            for (auto& ref : it->second) live(ref, state, e);
-            return it->second;
-        }
+        case Op::Var: return variable(e, state);
         case Op::Match: {
             Value previous;
             if (!e->versionOf.empty() && state.vars.contains(e->versionOf)) {
@@ -904,16 +978,22 @@ class Ownership {
             }
             auto& rhs = xs[1];
             auto error = "E_RESOURCE_VERSION: a direct call must consume the old owner and return an owner";
-            if (!previous.empty() && (rhs->op != Op::Call || !rhs->target ||
-                                     !isHandle(base(rhs->type)) || containsLocalValue(rhs->type)))
-                fail(e->loc, error);
-            auto refs = previous.empty() ? eval(rhs, state) : call(rhs, state, previous);
-            if (!e->versionOf.empty() && previous.empty() != refs.empty())
-                fail(e->loc, error);
-            if (!previous.empty())
+            Value refs;
+            if (previous.empty()) {
+                refs = eval(rhs, state);
+                if (!e->versionOf.empty() && !refs.empty()) fail(e->loc, error);
+            } else if (rhs->op == Op::Block && rhs->recordField) {
+                refs = recordVersion(e, previous, state);
+            } else {
+                if (rhs->op != Op::Call || !rhs->target ||
+                    !isHandle(base(rhs->type)) || containsLocalValue(rhs->type))
+                    fail(e->loc, error);
+                refs = call(rhs, state, previous);
+                if (refs.empty()) fail(e->loc, error);
                 for (auto& ref : refs)
                     if (!ref.path.empty() || resources[ref.id].permission != own)
                         reject(e, ref.id, error);
+            }
             auto bound = matching(refs, xs[0]);
             if (bound.size() != refs.size())
                 reject(e, refs.front().id, "E_RESOURCE_MATCH: badmatch could expose an owner");

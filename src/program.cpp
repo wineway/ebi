@@ -993,6 +993,13 @@ std::string Program::dump() const {
                 << x->text;
             if (x->binding) out << "#" << x->binding;
             out << " value=" << x->valueId;
+            if (x->recordField) {
+                auto& field = *x->recordField;
+                out << (x->op == Op::Block ? " update=#" : " field=#") << field.record << "."
+                    << field.field << " slot=" << field.slot;
+            }
+            if (!x->versionOf.empty() && x->args[1]->recordField)
+                out << " version-of=" << x->versionOf;
             for (auto& merge : x->merges) {
                 out << " merge #" << merge.binding << " [";
                 for (auto& [branch, id] : merge.inputs) out << " clause" << branch << "=#" << id;

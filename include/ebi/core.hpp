@@ -23,6 +23,7 @@ struct Signature;
 struct CallbackContract;
 struct FunctionContract;
 struct EffectSummary;
+struct RecordFieldAccess;
 using Node = std::shared_ptr<Expr>;
 using Nodes = std::vector<Node>;
 struct Clause {
@@ -84,6 +85,8 @@ struct Expr {
     std::vector<BindingMerge> merges;
     // The previous lexical holder of a checked version statement.
     std::string versionOf;
+    // Source projection or single-field update, kept across template copies.
+    std::shared_ptr<const RecordFieldAccess> recordField;
 };
 inline Node node(Op op, const Loc& loc, std::string text = {}, Nodes args = {}) {
     return std::make_shared<Expr>(op, loc, std::move(text), std::move(args));

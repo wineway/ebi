@@ -12,12 +12,18 @@ class Expansion {
     unsigned serial{};
     std::set<const Expr*> defaults;
 
+    static auto fieldAccess(const RecordDecl& decl, size_t i) {
+        return std::make_shared<RecordFieldAccess>(decl.name, decl.fields[i].name,
+                                                   static_cast<unsigned>(i + 1),
+                                                   static_cast<unsigned>(decl.fields.size() + 1));
+    }
     // A projection always uses the intrinsic, even if the module defines a
     // local element/2. Field positions include the tag in slot one.
-    Node select(const Node& source, size_t i, const Loc& loc) {
-        auto result =
-            node(Op::Call, loc, "element", {node(Op::Int, loc, std::to_string(i + 2)), source});
+    Node select(const Node& source, const RecordDecl& decl, size_t i, const Loc& loc) {
+        auto result = node(Op::Call, loc, "element",
+                           {node(Op::Int, loc, std::to_string(i + 2)), source});
         result->module = "erlang";
+        result->recordField = fieldAccess(decl, i);
         return result;
     }
     Node bindOnce(const Node& value, Nodes& before) {
@@ -28,7 +34,7 @@ class Expansion {
         before.push_back(node(Op::Match, value->loc, "=", {node(Op::Var, value->loc, id), value}));
         return node(Op::Var, value->loc, id);
     }
-    Node record(const Node& raw, const RecordSyntax& syntax, bool pattern) {
+    Node record(const Node& raw, const RecordSyntax& syntax, bool pattern, bool version) {
         auto decl = module.records.find(syntax.name);
         if (decl == module.records.end())
             fail(raw->loc, "E_RECORD: unknown record #" + syntax.name);
@@ -62,7 +68,7 @@ class Expansion {
             size_t i = index(*syntax.projection);
             if (!base)
                 return node(Op::Int, raw->loc, std::to_string(i + 2));
-            return select(base, i, raw->loc);
+            return select(base, decl->second, i, raw->loc);
         }
         std::vector<size_t> positions;
         for (auto& field : syntax.fields)
@@ -71,11 +77,12 @@ class Expansion {
         if (base)
             base = bindOnce(base, before);
         bool reorder = !std::ranges::is_sorted(positions);
+        // A returned owner needs its own binding before tuple construction.
+        // Keep the base and call in source order regardless of field order.
+        bool step = version && base && positions.size() == 1 && raw->args[1]->op == Op::Call;
         for (size_t i = 0; i < positions.size(); ++i) {
             auto value = rewrite(raw->args[i + syntax.hasBase], pattern);
-            // Reordering source expressions is observable. Introduce fresh
-            // bindings only where tuple order differs from source order.
-            if (!pattern && reorder) {
+            if (!pattern && (reorder || step)) {
                 // Keep the same field context that the tuple checker would
                 // have passed to literals and anonymous functions.
                 if (!value->sourceConstraint)
@@ -99,7 +106,7 @@ class Expansion {
                 if (pattern)
                     value = node(Op::Var, raw->loc, "_");
                 else if (base)
-                    value = select(std::make_shared<Expr>(*base), i, raw->loc);
+                    value = select(std::make_shared<Expr>(*base), decl->second, i, raw->loc);
                 else if (auto& init = field.defaultValue) {
                     if (!defaults.insert(init.get()).second)
                         fail(field.loc, "E_RECORD_DEFAULT: cyclic default for " + field.name);
@@ -113,19 +120,23 @@ class Expansion {
         if (before.empty())
             return tuple;
         before.push_back(tuple);
-        return node(Op::Block, raw->loc, {}, std::move(before));
+        auto result = node(Op::Block, raw->loc, {}, std::move(before));
+        if (step)
+            result->recordField = fieldAccess(decl->second, positions.front());
+        return result;
     }
-    Node rewrite(const Node& x, bool pattern) {
+    Node rewrite(const Node& x, bool pattern, bool version = false) {
         if (pattern && x->stack)
             fail(*x->stack, "E_STACK_SITE: stack requires an allocation expression");
         if (pattern && x->gc)
             fail(*x->gc, "E_GC_SITE: gc:hint/1 is not permitted in a pattern");
         if (auto it = uses.find(x.get()); it != uses.end())
-            return record(x, it->second, pattern);
+            return record(x, it->second, pattern, version);
         auto result = std::make_shared<Expr>(*x);
         for (size_t i = 0; i < x->args.size(); ++i) {
             bool binds = i == 0 && (x->op == Op::Match || x->op == Op::Generate);
-            result->args[i] = rewrite(x->args[i], pattern || binds);
+            bool versionRhs = x->op == Op::Match && x->text == ":=" && i == 1;
+            result->args[i] = rewrite(x->args[i], pattern || binds, versionRhs);
         }
         rewrite(result->clauses);
         return result;

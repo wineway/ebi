@@ -1,0 +1,173 @@
+"""Check single-field resource versions and the limits of static projection."""
+
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from frontend_cases import executable
+
+
+EBI = executable(sys.argv[1])
+CELL = "ebi_heap:cell(u32())"
+UPDATE = "R := R#r{t = f(R#r.t)}"
+TAKE = "ebi_heap:take(R#r.t)"
+EXPLICIT = "#r{t = T0, other = Other} = R, T1 = f(T0), S = #r{t = T1, other = Other}"
+PASS = f"-spec f(unique({CELL})) -> {CELL}.\nf(C) -> C."
+UPDATE_CELL = f"""-spec f(unique({CELL})) -> {CELL}.
+f(C) -> N = ebi_heap:load(C), ok = ebi_heap:store(C, N div 2 + 1), C."""
+
+
+def source(body, *, reverse=False, function=UPDATE_CELL):
+    fields = [f"t :: {CELL}", "other :: u32()"]
+    if reverse:
+        fields.reverse()
+    return f"""-module(field_move).
+-export([run/1]).
+-record(r, {{{', '.join(fields)}}}).
+{function}
+-spec run(u32()) -> u32().
+run(N) ->
+    {{ok, C}} = heap:new(N),
+    R = #r{{t = C, other = 7}},
+    {body}.
+"""
+
+
+def check(text, error=None, site=None):
+    path.write_text(text)
+    proc = subprocess.run([EBI, "check", path, "--dump-core", "--dump-runtime"],
+                          text=True, capture_output=True, timeout=30)
+    if error is None:
+        assert proc.returncode == 0, (text, proc.stderr)
+        return proc.stdout
+    assert proc.returncode == 1 and error in proc.stderr, (text, proc.stderr)
+    if site:
+        line = text[:text.rindex(site)].count("\n") + 1
+        assert f"{path.name}:{line}:" in proc.stderr.splitlines()[0], (text, proc.stderr)
+    return proc.stderr
+
+
+def versions():
+    for reverse in (False, True):
+        check(source(f"{EXPLICIT}, 7 = S#r.other, ebi_heap:take(S#r.t)", reverse=reverse))
+        dump = check(source(f"{UPDATE}, 7 = R#r.other, {TAKE}", reverse=reverse))
+        assert "version-of=R" in dump and f"update=#r.t slot={1 + reverse}" in dump
+        assert f"field=#r.other slot={2 - reverse}" in dump
+        assert re.search(r"Move resource=1 value=\d+ field_move:f/1", dump)
+        assert re.search(r"Acquire resource=2 value=\d+ field_move:f/1", dump)
+        assert re.search(r"Move resource=2 value=\d+ ebi_heap:take", dump)
+        check(source(f"Old = R, {EXPLICIT}, 7 = Old#r.other, ebi_heap:take(S#r.t)", reverse=reverse))
+        check(source(f"Old = R, {UPDATE}, 7 = Old#r.other, {TAKE}", reverse=reverse))
+
+    check(source(f"Alias = R#r.t, {UPDATE}, {TAKE}"))
+    check(source(f"_EbiRecord1 = N, {UPDATE}, {UPDATE}, N = _EbiRecord1, {TAKE}"))
+    check(source(f"maybe {UPDATE}, {TAKE} end"))
+    for old in ("Old#r.t", "C", "Alias"):
+        for function in (PASS, UPDATE_CELL):
+            check(source(f"Old = R, Alias = R#r.t, {UPDATE},\n    ebi_heap:load({old})",
+                         function=function), "E_USE_AFTER_MOVE", f"load({old})")
+    for expr in ("Whole = Old", "7 = erlang:element(3, Old)", "#r{other = 7} = Old",
+                 "7 = erlang:element(2 + N rem 2, Old)"):
+        check(source(f"Old = R, {UPDATE},\n    {expr}, {TAKE}"), "E_USE_AFTER_MOVE", expr)
+    check(source(f"Parent = {{outer, R}}, {UPDATE},\n    Copy = Parent, {TAKE}"),
+          "E_USE_AFTER_MOVE", "Copy = Parent")
+    check(source(f"{EXPLICIT}, ebi_heap:take(T1),\n    ebi_heap:take(S#r.t)"),
+          "E_USE_AFTER_MOVE", "take(S#r.t)")
+
+
+def invalid_versions():
+    for prefix, rhs, why in (
+        ("{ok, D} = heap:new(N)", "R#r{t = f(D)}", "consume the previous field"),
+        ("Q = R", "Q#r{t = f(Q#r.t)}", "update base"),
+        ("Q = R", "R#r{t = f(Q#r.t)}", "consume the previous field"),
+        ("Alias = R#r.t", "R#r{t = f(Alias)}", "passed explicitly"),
+        ("Old = R", "R#r{t = f(erlang:element(2, R))}", "consume the previous field"),
+    ):
+        msg = check(source(f"{prefix},\n    R := {rhs}, {TAKE}"), "E_RESOURCE_VERSION: #r.t", ":=")
+        assert why in msg and "resource acquired from ebi_heap:alloc" in msg, msg
+
+    for rhs in ("begin R#r{t = f(R#r.t)} end", "R#r{t = R#r.t}", "R#r{other = 9}",
+                "R#r{t = f(R#r.t), other = 9}", "R#r{t = f(f(R#r.t))}"):
+        check(source(f"R := {rhs}, {TAKE}"), "E_RESOURCE_VERSION", ":=")
+    check(source(f"R := R#r{{t = f(R#r.t), t = C}}, {TAKE}"), "E_RECORD_FIELD: repeated", ":=")
+    for expr in ("ebi_heap:store(R#r.t, N)", "R#r.t + 1"):
+        check(source(f"R := R#r{{t = {expr}}}, {TAKE}"), "type mismatch", expr)
+    mismatch = source(f"R := R#r{{t = f(R#q.t)}}, {TAKE}")
+    mismatch = mismatch.replace("-record(r,", f"-record(q, {{t :: {CELL}, other :: u32()}}).\n-record(r,")
+    check(mismatch, "type mismatch", ":=")
+    pair = source(f"{UPDATE}, {TAKE}").replace("other :: u32()", f"other :: {CELL}")
+    check(pair.replace("other = 7", "other = C"), "E_DUPLICATE_OWNER", "other = C")
+    pair = pair.replace("R = #r", "{ok, D} = heap:new(N), R = #r").replace("other = 7", "other = D")
+    check(pair, "E_RESOURCE_VERSION: #r.t must be the only resource field", ":=")
+
+
+def permissions():
+    check(source(f"{UPDATE}, {TAKE}", function=PASS.replace(f"unique({CELL})", CELL)),
+          "E_PERMISSION", "f(C) -> C")
+    for mode in ("#r{}", "borrow(#r{})", "borrow_mut(#r{})", "unique(#r{})"):
+        text = f"""-module(field_move).
+-export_ebi([run/1]).
+-record(r, {{t :: {CELL}, other :: u32()}}).
+{PASS}
+-spec run({mode}) -> u32().
+run(R) -> {UPDATE}, {TAKE}.
+"""
+        check(text, None if mode == "unique(#r{})" else "E_PERMISSION", ":=")
+    for types, args, expected in (
+        (f"u32(), unique({CELL})", "ebi_heap:load(C), R#r.t", None),
+        (f"unique({CELL}), u32()", "R#r.t, ebi_heap:load(C)", "E_BORROW_CONFLICT"),
+        (f"unique({CELL}), unique({CELL})", "R#r.t, C", "E_BORROW_CONFLICT"),
+    ):
+        params = "_, C" if types.startswith("u32") else "C, _"
+        helper = f"-spec f({types}) -> {CELL}.\nf({params}) -> C."
+        check(source(f"R := R#r{{t = f({args})}}, {TAKE}", function=helper), expected, ":=")
+
+
+def buffers():
+    template = """-module(field_move).
+-ebi([arena]).
+-export([run/0]).
+-record(r, {t :: buffer(), other :: u32()}).
+-spec f(unique(buffer())) -> buffer().
+f(B) -> B.
+-spec run() -> u8().
+run() ->
+    {ok, B} = ebi_mem:alloc(1),
+    R = #r{t = B, other = 7},
+    BODY,
+    {ok, S} = ebi_slice:checked_sub(R#r.t, 0, 1),
+    ebi_slice:get(S, 0).
+"""
+    loan = "{ok, View} = ebi_slice:checked_sub(R#r.t, 0, 1)"
+    use = "0 = ebi_slice:get(View, 0)"
+    check(template.replace("BODY", f"{loan}, {use}, {UPDATE}"))
+    check(template.replace("BODY", f"{loan}, {UPDATE}, {use}"), "E_BORROW_CONFLICT", ":=")
+    text = template.replace("BODY", UPDATE)
+    check(text.replace("ebi_mem:alloc", "heap:alloc"), "E_UNINITIALIZED", "checked_sub")
+    arena = text.replace("run() ->\n", "run() -> arena 1 of A -> maybe\n")
+    arena = arena.replace("ebi_mem:alloc(1)", "arena:zalloc(A, 1)").replace("(S, 0).", "(S, 0) end end.")
+    check(arena.replace("-> u8().", "-> u8() | {error,atom()}."), "E_PERMISSION", ":=")
+
+
+def plain_record():
+    check("""-module(field_move).
+-export([run/0]).
+-record(r, {t :: integer(), other :: u32()}).
+-spec f(integer()) -> integer().
+f(N) -> N - 40.
+-spec run() -> integer().
+run() ->
+    R = #r{t = 82, other = 7}, Old = R,
+    R := R#r{t = f(R#r.t)}, 82 = Old#r.t, 7 = R#r.other, R#r.t.
+""")
+
+
+with TemporaryDirectory(prefix="ebi-field-move-") as tmp:
+    path = Path(tmp) / "field_move.ebi"
+    versions()
+    invalid_versions()
+    permissions()
+    buffers()
+    plain_record()
