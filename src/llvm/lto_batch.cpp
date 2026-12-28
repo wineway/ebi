@@ -1,6 +1,7 @@
 #include "lto_batch.hpp"
 
 #include "binding.hpp"
+#include "integer_division.hpp"
 #include "lto_engine.hpp"
 #include "pgo_engine.hpp"
 
@@ -175,6 +176,7 @@ Names separate(const std::string& name, llvm::Module& module, const Exports& exp
         fn->setLinkage(llvm::GlobalValue::ExternalLinkage);
         fn->setDSOLocal(true);
     }
+    expandLtoDivisions(module);
     require(!llvm::verifyModule(module), "invalid link input for " + name);
     return imports;
 }

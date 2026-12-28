@@ -28,9 +28,26 @@ product(P, Q) -> P * Q.
 ```
 
 - Integer `+`, `-`, and `*` compute the mathematical result at each step. Adding two maximum `u32` values yields `8589934590`. Changing the result of `sum32/2` to `u32()` requires stronger input constraints. Otherwise the compiler must reject it. The maximum result of `product/2` is less than 2^96.
-- Ordinary integer results can grow or become negative. The operators `div` and `rem` follow Erlang integer semantics. For example, `7 div 2` yields `3` and `7 rem 2` yields `1`. A zero divisor raises `badarith`, including in [guards](01-syntax.md#guard-evaluation). Dividing the minimum signed value by −1 yields a positive result that requires widening or a check. No intermediate machine operation may wrap around, even when the final result is representable. See [Floating-point division](#floating-point-division) for `/`.
+- Ordinary integer results can grow or become negative. No intermediate machine operation may wrap around, even when the final result is representable. See [Integer division](#integer-division) for `div` and `rem` and [Floating-point division](#floating-point-division) for `/`.
 - Machine integers can participate in ordinary integer arithmetic. Writing a literal, a value from a range, or another machine integer to a different machine format requires it to fall within the destination domain. For dynamic inputs, first narrow the value with a guard or use a checked conversion specifying the target. The conversion returns `{ok, Value}` on success and `{error, overflow}` outside the range. The main plan leaves the conversion function names open. By default, conversions never truncate, wrap, or saturate.
 - Validate unchecked external values before relying on their format. The type `usize()` alone cannot establish that an access falls within a particular buffer. Subtraction of natural number indices also requires a proof that the result is nonnegative. See [Dependent types](08-dependent-types.md).
+
+### Integer division
+
+Both operands of `div` and `rem` must be integers. For a nonzero divisor `Y`, the quotient `Q = X div Y` truncates toward zero. The remainder `R = X rem Y` satisfies `X = Q * Y + R` and `abs(R) < abs(Y)`. A nonzero remainder has the sign of `X`.
+
+| X | Y | X div Y | X rem Y |
+|---:|---:|---:|---:|
+| 7 | 2 | 3 | 1 |
+| −7 | 2 | −3 | −1 |
+| 7 | −2 | −3 | 1 |
+| −7 | −2 | 3 | −1 |
+| −1 | 2 | 0 | −1 |
+| −6 | 2 | −3 | 0 |
+
+Evaluate both operands once, left to right. An exception in either operand propagates before the division can take place. A zero divisor raises `badarith` for either operation, including in a [guard](01-syntax.md#guard-evaluation) or when the result is discarded. An unselected short-circuit operand is never evaluated.
+
+The quotient of the minimum signed `N`-bit value and −1 is the positive integer `2^(N-1)`. The remainder is zero. Preserve both results exactly, even when the quotient needs a wider representation. The usual range rules still apply to a declared result or a checked conversion. A [native result slot](11-runtime-interop.md#native-integer-division) can have a smaller domain than an intermediate value.
 
 ### Floating-point arithmetic
 

@@ -1,5 +1,6 @@
 #include "../runtime/ebi_runtime.h"
 #include "emitter.hpp"
+#include "integer_division.hpp"
 #include "runtime_visit.hpp"
 
 #include <algorithm>
@@ -47,13 +48,31 @@ Value Emitter::arithmetic(const std::string& op, const Value& lhs, const Value& 
     bool sign = lhs.negative || rhs.negative || op == "-";
     auto common =
         std::max(lhs.width() + (sign && !lhs.negative), rhs.width() + (sign && !rhs.negative));
-    // Exact SSA widths include the carry, sign and full product. Truncation
-    // occurs only after a checked conversion or a proven-safe storage check.
+    // Widen before signed division so that signed minimum / -1 is defined.
     unsigned width = op == "*" ? lhs.width() + rhs.width() : common + 1;
+    bool division = op == "div" || op == "rem";
+    bool wide = division && width > 128;
+    if (wide) {
+        // Both magnitudes are bounded by |lhs|. Only a negative divisor can
+        // make the quotient need an extra bit. A remainder always fits lhs.
+        bool extra = op == "div" && rhs.negative;
+        width = lhs.width() + extra;
+        sign = lhs.negative || extra;
+    }
     if (width > 2048)
         reject(loc, "arithmetic expression exceeds the prototype's SSA limit");
-    auto* left = extend(lhs, width);
-    auto* right = extend(rhs, width);
+    // The direct path uses a common widened type. Wide division instead
+    // computes magnitudes from the original operands, at their own widths.
+    auto* left = wide ? lhs.data : extend(lhs, width);
+    auto* right = wide ? rhs.data : extend(rhs, width);
+    if (division) {
+        require(b.CreateIsNotNull(right), BadArithmetic);
+        // Keep the unreachable continuation of a literal zero free of poison.
+        if (auto* d = llvm::dyn_cast<llvm::ConstantInt>(right); d && d->isZero())
+            return {Value::Int, b.getIntN(width, 0), sign};
+        if (wide)
+            return {Value::Int, wideDivision(b, lhs, rhs, op == "div", width, 128), sign};
+    }
     V* result{};
     if (op == "+")
         result = b.CreateAdd(left, right);
@@ -67,15 +86,11 @@ Value Emitter::arithmetic(const std::string& op, const Value& lhs, const Value& 
         result = b.CreateOr(left, right);
     else if (op == "bxor")
         result = b.CreateXor(left, right);
-    else if (op == "div" || op == "rem") {
-        if (width > 128)
-            reject(loc, "division needs wider than 128 bits");
-        require(b.CreateIsNotNull(right), BadArithmetic);
-        if (op == "div")
-            result = sign ? b.CreateSDiv(left, right) : b.CreateUDiv(left, right);
-        else
-            result = sign ? b.CreateSRem(left, right) : b.CreateURem(left, right);
-    } else
+    else if (op == "div")
+        result = sign ? b.CreateSDiv(left, right) : b.CreateUDiv(left, right);
+    else if (op == "rem")
+        result = sign ? b.CreateSRem(left, right) : b.CreateURem(left, right);
+    else
         reject(loc, "unsupported integer operation " + op);
     return {Value::Int, result, sign};
 }

@@ -28,6 +28,10 @@ void extremes() {
         auto unsignedValues = range(0, limit * 2 - 1);
         exact(integerResult("-", signedValues), range(1 - limit, limit));
         exact(integerResult("div", signedValues, integer(-1)), range(1 - limit, limit));
+        exact(integerResult("rem", signedValues, integer(-1)), integer(0));
+        exact(integerResult("div", integer(-limit), integer(-1)), integer(limit));
+        exact(integerResult("div", unsignedValues, integer(-1)), range(1 - 2 * limit, 0));
+        exact(integerResult("rem", unsignedValues, integer(-limit)), range(0, limit - 1));
         exact(integerResult("abs", signedValues), range(0, limit));
         exact(integerResult("+", unsignedValues, unsignedValues), range(0, limit * 4 - 2));
         exact(integerResult("-", unsignedValues, unsignedValues),
@@ -40,6 +44,19 @@ void extremes() {
     exact(
         integerResult("*", range(0, (mpz_class(1) << 64) - 1), range(0, (mpz_class(1) << 32) - 1)),
         range(0, mpz_class("79228162495817593515539431425")));
+    // Known results independent of host widths and the native storage limit.
+    const mpz_class divisor = (mpz_class(1) << 1023) + 1;
+    const mpz_class quotient = (mpz_class(1) << 1024) - 1;
+    const mpz_class dividend = divisor * quotient + 23;
+    for (int x : {-1, 1}) {
+        for (int y : {-1, 1}) {
+            auto a = integer(x * dividend), b = integer(y * divisor);
+            exact(integerResult("div", a, b), integer(x * y * quotient));
+            exact(integerResult("rem", a, b), integer(x * 23));
+            exact(integerResult("div", b, a), integer(0));
+            exact(integerResult("rem", b, a), b);
+        }
+    }
     exact(integerResult("div", range(-10, 10), integer(0)), ty(K::Bottom));
     exact(integerResult("rem", range({}, {}), integer(0)), ty(K::Bottom));
     exact(integerResult("div", range(1, 7), range(0, {})), range(0, 7));

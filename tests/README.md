@@ -36,6 +36,8 @@ ctest --preset clang --output-on-failure -R '^(llvm_tail_calls|llvm_slots|llvm_r
 
 [`numeric_division`](numeric_division.py) checks the type of `/` in ordinary expressions, guards and imported calls. [`llvm_numeric_division`](llvm_numeric_division.py) compares binary32 and binary64 quotients with an independent integer calculation at O0–O3. It checks signed zeros, gradual underflow, overflow, evaluation order, failed guards, exception handlers, cleanup and unchanged output slots on failure.
 
+[`llvm_integer_division`](llvm_integer_division.py) compares `div` and `rem` against unbounded integer arithmetic at O0–O3. It checks both signs, zero divisors, all machine widths from 8 to 128 bits, the minimum signed integer divided by −1, products up to 2048 bits, checked conversions and unchanged output on failure. It also links scalar calls under ThinLTO and full LTO without compiler-rt and compares ordinary object bytes. [Resource tests](llvm_resources.cpp) count releases on success, `badarith` and `integer_limit`. [Proof obligations](obligations.py) require a positive natural divisor for both operations.
+
 [`llvm_guards`](llvm_guards.py) distinguishes normal false results from exceptions in function clauses, `if`, `case`, `of` and `catch`. It also checks strict and short-circuit operators, nested `after` blocks and unchanged output slots at O0–O3. [Control-flow checks](flow.cpp) follow the corresponding exception edges. [Heap tests](heap_updates/cell_select_native.cpp) count writes and releases on both normal and exceptional exits. [Resumption tests](llvm_catch.py) cover exceptions in guards evaluated after message delivery and a second wait inside the handler.
 
 ## Standalone execution

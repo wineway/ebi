@@ -389,6 +389,14 @@ For a [tuple law request](09-proof-erasure.md#tuple-laws), bind the source funct
 
 For synchronous code, the LLVM target may raise a literal atom in a terminal `error(Atom)` or `erlang:error(Atom)` call. Match a supported `catch error:Atom` by the actual reason. Preserve protected cleanup and leave the result slot unread on failure. Keep the existing status values for recognized built-in exceptions. Allocate distinct negative signed 32-bit codes for additional error atoms across the complete source batch and publish their mapping in `error_atoms`. The same atom may also occur in a returned `{error,Atom}`. Such a value uses the ordinary positive result tag and must never be caught as an exception.
 
+### Native integer division
+
+For [integer division](04-numbers-layout.md#integer-division), check the divisor before an operation that can trap or produce an undefined result. Preserve the sign of the dividend for the remainder. In particular, evaluating the remainder alone must succeed for the minimum signed value and −1, even when the corresponding quotient would not fit in a signed slot.
+
+The controlled integer ABI uses at most 128 bits for each scalar input and output. Intermediate results can be wider. Compute them exactly before checking the delivery range. A quotient outside the controlled result slot returns `integer_limit`, while a zero divisor returns `badarith` unless caught. Neither failure writes the output. An explicit checked conversion retains its ordinary tagged overflow result. Existing resource, machine-code and proof checks also apply to wider operations.
+
+For [link-time optimization](#link-time-optimization-for-ordinary-host-objects), keep the independently linkable objects unchanged. The separate link inputs must preserve division and remainder semantics without introducing undeclared arithmetic helpers. Verify the same set of resolved native references required for other scalar operations.
+
 ### Native tail transfers
 
 For a [bounded tail call](06-regions.md#bounded-tail-calls), use a loop backedge or a guaranteed transfer such as LLVM `musttail`. A removable optimization hint alone cannot establish a space bound. Check the actual calling convention and argument representation, including the presence or absence of a runtime context. Forward an incoming result pointer only when the callee can deliver the same result representation, status convention and ownership contract. An identical LLVM pointer type alone gives no such guarantee. A call through a known capture-free function reference must satisfy the same transfer checks as a call by name, in addition to the restrictions on the reference itself.

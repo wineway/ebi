@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,6 +27,8 @@ Status ebi_5_owned_pass_1(Handle*, Ctx*, Handle);
 Status ebi_5_owned_choose_2(Handle*, Ctx*, Handle, Handle);
 Status ebi_5_owned_copy_1(Binary*, Ctx*, const uint8_t*, uint64_t);
 Status ebi_5_owned_fail_1(void*, Ctx*, uint32_t);
+Status ebi_5_owned_wide_quotient_2(__int128*, Ctx*, __int128, __int128);
+Status ebi_5_owned_wide_remainder_2(__int128*, Ctx*, __int128, __int128);
 Status ebi_5_owned_early_0(void*, Ctx*);
 Status ebi_5_owned_held_0(void*, Ctx*);
 Status ebi_5_owned_loop_1(void*, Ctx*, uint32_t);
@@ -226,6 +229,22 @@ void scopes() {
         Execution run;
         check(ebi_5_owned_fail_1(&out, run, 0) == 1, "division");
         run.finish("arithmetic", 1, 1, 0, 0);
+    }
+    for (int divisor : {0, -1}) {
+        Execution run(1);
+        __int128 result = 97;
+        auto status = ebi_5_owned_wide_quotient_2(&result, run,
+                                                  std::numeric_limits<__int128>::min(), divisor);
+        check(status == (divisor ? 4 : 1) && result == 97, "wide quotient failure");
+        run.finish("quotient-" + std::to_string(divisor), 1, 1, 0, 0);
+    }
+    for (int divisor : {0, -7}) {
+        Execution run(1);
+        __int128 result = 97;
+        auto status = ebi_5_owned_wide_remainder_2(&result, run,
+                                                   std::numeric_limits<__int128>::min(), divisor);
+        check(divisor ? !status && result == 4 : status == 1 && result == 97, "wide remainder");
+        run.finish("remainder-" + std::to_string(divisor), 1, 1, 0, 0);
     }
     for (int32_t divisor : {0, 3}) {
         Execution run(1);

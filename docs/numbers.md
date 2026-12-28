@@ -51,6 +51,22 @@ ratio(X, Y) -> X / Y.
 
 `ratio/2` uses LLVM `fdiv float` and rounds once to binary32. Both `float()` and `f64()` use `fdiv double`, but each requires its own operand type. Division preserves the sign of a zero result. Dividing by either signed zero or overflowing the result raises `badarith` in expressions and guards. A failed native call leaves the result slot unchanged.
 
+### Signed quotients and remainders
+
+[Integer division](../spec/04-numbers-layout.md#integer-division) truncates toward zero. For example, `-7 div 2` and `7 div -2` both give `-3`. Their remainders are `-1` and `1` respectively. The sign of a nonzero remainder follows the dividend. Both operators raise `badarith` on division by zero.
+
+```erlang
+-spec restore(integer(), integer()) -> integer().
+restore(X, Y) -> (X div Y) * Y + X rem Y.
+
+-spec checked(i128(), i128()) -> {ok,u128()} | {error,overflow}.
+checked(X, Y) -> ebi_num:checked(u128, X div Y).
+```
+
+For `X = -2^127` and `Y = -1`, the quotient is `2^127` and the remainder is zero. The intermediate quotient retains its high bit, so `restore/2` returns `X` and `checked/2` returns `{ok, 2^127}`. A function declared to return `i128()` cannot return `X div Y` for arbitrary `i128()` inputs. The type checker rejects it. An `integer()` return type accepts the mathematical result, but the controlled native entry uses a signed 128-bit result slot. Delivering this quotient directly returns `integer_limit` and leaves the slot unchanged.
+
+The LLVM target supports literal magnitudes up to 1024 bits and integer arithmetic results up to 2048 bits in SSA. It can divide wide intermediate values before checking a [native result slot](../spec/11-runtime-interop.md#native-integer-division). An expression requiring a wider representation fails at build time.
+
 ## Protecting a division in a guard
 
 A later clause cannot recover from a guard exception. Write the check before the division if zero should select another branch.
@@ -116,4 +132,4 @@ Each directory contains `numeric.o`, `numeric.abi.json`, and two IR files. Inspe
 
 The host allocates the result slot according to the ABI report from the same build and calls the symbol using the parameter formats listed in `entries`. Expect `byte_value(255)` to return `status.ok` with the single byte `ff`. For `byte_value(256)`, expect `atoms.overflow` and leave the result slot unread. For `multiply_add/3`, nonfinite input gives `status.nonfinite`. Arithmetic overflow with finite inputs gives `status.badarith`.
 
-After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|numeric_comparisons|llvm_numeric_comparisons|numeric_division|llvm_numeric_division|llvm_guards|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [comparison types](../tests/numeric_comparisons.py), [native comparisons](../tests/llvm_numeric_comparisons.py), [division types](../tests/numeric_division.py), [native division](../tests/llvm_numeric_division.py), [guard exceptions](../tests/llvm_guards.py) and [native arithmetic and IR checks](../tests/llvm_aot.py).
+After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|numeric_comparisons|llvm_numeric_comparisons|numeric_division|llvm_numeric_division|llvm_integer_division|llvm_guards|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [comparison types](../tests/numeric_comparisons.py), [native comparisons](../tests/llvm_numeric_comparisons.py), [division types](../tests/numeric_division.py), [native floating-point division](../tests/llvm_numeric_division.py), [native integer division](../tests/llvm_integer_division.py), [guard exceptions](../tests/llvm_guards.py) and [native arithmetic and IR checks](../tests/llvm_aot.py).

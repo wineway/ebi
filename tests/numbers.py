@@ -181,10 +181,8 @@ def arithmetic(s):
             "add/2", "product/2", "signed_product/2", "signs/2", "neg/1", "quotient/2",
             "remainder/2", "mask/1", "guarded_divide/2", "wide_intermediate/1", "unsigned/1",
         ])
-        # Fix the tuple storage and limit guarded division to a machine width
-        # for which the backend can represent the intermediate quotient.
+        # Use fixed-width tuple storage for the scalar probe.
         source = source.replace("{-7..7, -7..3}", "{i8(),i8()}")
-        source = source.replace("guarded_divide(integer(),integer())", "guarded_divide(i32(),i32())")
         s.input("arith.ebi", source)
         s.run(s.ebi, "build", "arith.ebi", "-o", "out")
         run_probe(s, "arith", """
@@ -197,7 +195,7 @@ def arithmetic(s):
                 int ebi_5_arith_quotient_2(int16_t*, int8_t, int8_t);
                 int ebi_5_arith_remainder_2(int8_t*, int16_t, int8_t);
                 int ebi_5_arith_mask_1(uint8_t*, i128);
-                int ebi_5_arith_guarded_divide_2(uint8_t*, int32_t, int32_t);
+                int ebi_5_arith_guarded_divide_2(uint8_t*, i128, i128);
                 int ebi_5_arith_wide_intermediate_1(uint64_t*, uint64_t);
                 int ebi_5_arith_unsigned_1(uint8_t*, i128);
             }
@@ -230,6 +228,8 @@ def arithmetic(s):
                 assert(ebi_5_arith_guarded_divide_2(&byte, 1, 0) == badarith && byte == 255);
                 assert(!ebi_5_arith_guarded_divide_2(&byte, -7, 2) && !byte);
                 assert(!ebi_5_arith_guarded_divide_2(&byte, 7, 2) && byte);
+                assert(!ebi_5_arith_guarded_divide_2(&byte, std::numeric_limits<i128>::min(), -1)
+                       && byte);
             }
         """)
     reject(s, "addition_wrap", "f(u32(),u32()) -> u32()", "f(X,Y) -> X + Y")

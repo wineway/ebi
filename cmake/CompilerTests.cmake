@@ -15,7 +15,7 @@ set_tests_properties(frontend PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env
 foreach(suite backend drops heap_updates maybe_names update_contracts initialization interfaces memory_replay
         callbacks effects effect_resources effect_purity effect_interfaces origins tuples
         frontend_contracts contracts records numbers numeric_comparisons llvm_numeric_comparisons
-        numeric_division llvm_numeric_division llvm_guards pattern_coverage llvm_patterns
+        numeric_division llvm_numeric_division llvm_integer_division llvm_guards pattern_coverage llvm_patterns
         arrays slice_loans slice_intervals mutable_slices
         mutable_slice_interfaces generics
         generic_resources tuple_expansion specialize derive)

@@ -1,5 +1,6 @@
 -module(owned).
 -export_ebi([pass/1, choose/2]).
+-export([wide_quotient/2, wide_remainder/2]).
 -export([copy/1, fail/1, early/0, held/0, loop/1, drop/2, prepare/1, bounds/1, huge/0]).
 
 -spec pass(unique(buffer())) -> buffer().
@@ -20,6 +21,16 @@ copy(Data) ->
 fail(N) ->
     {ok, _B} = ebi_mem:alloc(1),
     1 div N.
+
+-spec wide_quotient(integer(), integer()) -> integer().
+wide_quotient(X, Y) ->
+    {ok, _B} = ebi_mem:alloc(1),
+    X div Y.
+
+-spec wide_remainder(integer(), integer()) -> integer().
+wide_remainder(X, Y) ->
+    {ok, _B} = ebi_mem:alloc(1),
+    (X * X) rem Y.
 
 -spec early() -> ok.
 early() ->

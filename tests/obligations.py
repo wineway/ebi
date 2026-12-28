@@ -277,11 +277,12 @@ def test_goals():
     require("(Z.sub (Z.of_nat p_1) (Z.of_nat p_2))" in code, code)
     for name in ["quotient", "remainder"]:
         require(f"[ebi:le(1, Y)] 0 < Y in definition signed:{name}/3" in dump, dump)
-    reject(case("divide_zero", """
-        -check({bad/1,[total]}).
-        -spec bad(ebi:nat()) -> ebi:nat().
-        bad(N) -> 7 div N.
-    """), "E_DIV_ZERO", "div N")
+    for op in ("div", "rem"):
+        reject(case(f"{op}_zero", f"""
+            -check({{bad/1,[total]}}).
+            -spec bad(ebi:nat()) -> ebi:nat().
+            bad(N) -> 7 {op} N.
+        """), "E_DIV_ZERO", f"{op} N")
     reject(case("runtime_sub", """
         -total([bad/1]).
         -spec bad(ebi:nat()) -> ebi:nat().
