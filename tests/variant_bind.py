@@ -14,6 +14,7 @@ import sys
 from types import SimpleNamespace
 
 from llvm_host import Host, check
+from monad_costs import check_costs, measure
 from monad_fixtures import MONAD
 from variant_local import cases, excess, ir_cost, machine_code
 
@@ -130,6 +131,25 @@ def frozen_controls(host, src):
 
 def recursive_calls(host, src):
     """Keep ordinary recursion valid. Reject incompatible tail adapters on every cycle."""
+    # Identical forwarding of arguments is insufficient for expansion. Two
+    # private status producers in a cycle still require their tail edges.
+    cycle = src / "adapters.ebi"
+    cycle.write_text("""-module(adapters).
+-export([run/1]).
+-spec run(i32()) -> bind_result:result(i32()).
+run(0) -> {ok, 0};
+run(I) -> one(I).
+-spec one(i32()) -> bind_result:result(i32()).
+one(I) -> two(I).
+-spec two(i32()) -> bind_result:result(i32()).
+two(I) -> one(I).
+""")
+    out = host.out / "adapters"
+    host.run(host.ebi, "build", cycle, "-O0", "--emit-llvm", "-o", out)
+    ir = (out / "adapters.before.ll").read_text()
+    for name in ("one", "two"):
+        check(f"musttail call i32 @ebi_8_adapters_{name}_1" in ir, ir)
+
     module = "bind_recursive"
     source = src / f"{module}.ebi"
     text = source.read_text()
@@ -364,6 +384,20 @@ def exercise_events(host, out, abi):
     return {"traces": len(trace.splitlines()), "atoms": abi["atoms"]}
 
 
+def redirect_control(host, tools, out, level):
+    # The alternative instance changes the error, even though the wrappers
+    # above and below bind both forward their values unchanged.
+    ref = out / "first-order"
+    host.run(host.ebi, "build", SOURCE / "bind_reference" / "bind_events.ebi",
+             *FLAGS, f"-O{level}", "-o", ref)
+    abi = json.loads((ref / "bind_events.abi.json").read_text())
+    exercise_events(host, ref, abi)
+    pair = {key: measure(tools, folder, EVENTS, ("redirect",))["redirect"]
+            for key, folder in (("specialized", out), ("direct", ref))}
+    (out / "redirect-costs.json").write_text(json.dumps(pair, indent=2, sort_keys=True) + "\n")
+    check_costs(pair["specialized"], pair["direct"], out)
+
+
 def direct_calls(out, module, abi, symbols, opt):
     """Confirm the targets in optimized IR and in the ELF under --no-inline."""
     rows = {row["symbol"]: row for row in opt["after"]}
@@ -385,6 +419,7 @@ def direct_calls(out, module, abi, symbols, opt):
         verify("chain_2", prefix + step + "_1")
     if module == EVENTS:
         verify("custom_3", prefix + "custom_counted_1", 2)
+        verify("redirect_2", prefix + "redirect_input_2")
         verify("redirect_2", prefix + "redirect_counted_1")
         return
     private = [e for e in abi["entries"] if e["function"].startswith("bind_option:")]
@@ -476,6 +511,8 @@ def execute(host, tools, src, name, level, *options):
             check_fusion(out, module, abi, opt, 3 if name == "native" and module == VALUES else None)
         if not modes["inline"]:
             direct_calls(out, module, abi, symbols, opt)
+        if name == "native" and module == EVENTS:
+            redirect_control(host, tools, out, level)
         results = (exercise_values(host, out, abi, baseline) if module == VALUES
                    else exercise_events(host, out, abi))
         metrics = costs(abi, symbols, opt)

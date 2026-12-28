@@ -270,6 +270,36 @@ void Emitter::planCalls() {
                 return false;
         }
         const auto& test = row.body.back();
+        // A private adapter may expose the same checked status through
+        // another named constructor. Its caller has already selected that
+        // constructor. Expand only the unchanged, ordered value forwarding.
+        if (row.body.size() == 1 && test->op == Op::Call && test->target &&
+            !test->target->external && !test->stack && !test->gc &&
+            std::ranges::equal(row.patterns, test->args, [](const auto& arg, const auto& use) {
+                return arg->binding && use->op == Op::Var && !use->stack && !use->gc &&
+                       use->binding == arg->binding;
+            })) {
+            KeyedFunction target{test->target->module, test->target->key};
+            auto it = functions.find(target);
+            if (it == functions.end() || specializeResource(*it->second) ||
+                specializeOperation(*it->second, true) || !equal(fn.output, it->second->output) ||
+                !std::ranges::equal(fn.inputs, it->second->inputs, equal))
+                return false;
+            // Keep an ordinary ABI boundary for recursive and mutually
+            // recursive forwarders, including cycles through other helpers.
+            std::vector<KeyedFunction> work{target};
+            std::set<KeyedFunction> visited;
+            while (!work.empty()) {
+                auto from = std::move(work.back());
+                work.pop_back();
+                if (from == key)
+                    return false;
+                if (auto next = edges.find(from);
+                    next != edges.end() && visited.insert(from).second)
+                    work.insert(work.end(), next->second.begin(), next->second.end());
+            }
+            return true;
+        }
         if (test->op != Op::Case || test->args.size() != 1 || test->args[0]->op != Op::Var ||
             !params.contains(test->args[0]->binding) || !test->merges.empty() ||
             test->clauses.size() < 2 || test->clauses.size() > 4)
