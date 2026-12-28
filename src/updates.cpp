@@ -71,6 +71,16 @@ void combine(OldPayload& result, OldPayload next) {
         result = next;
 }
 
+bool writeAtInputs(const FunctionContract& contract) {
+    const auto& result = contract.output.type;
+    if (!buffer(result) || !result->args.empty())
+        return false;
+    const auto& inputs = contract.inputs;
+    auto u64 = ty(K::Range, "u64", {integer(0), integer((mpz_class(1) << 64) - 1)}, "ebi");
+    return equal(inputs[0].type, ty(K::Name, "unique", {result}, "ebi")) &&
+           equal(inputs[1].type, u64) && equal(inputs[2].type, ty(K::Binary));
+}
+
 // Match only the checked language subset whose complete behavior is audited
 // below the erasure boundary. Only aliases with distinct binders may intervene.
 // The identity proof is obtained independently from the ownership events.
@@ -79,9 +89,15 @@ std::optional<CheckedWrite> directWrite(const Function& f, const UpdateRelation&
     if (relation.result != Source::Input || relation.steps.size() != 1 ||
         relation.steps.front().source != Source::Input || !relation.writesOnReturn ||
         relation.oldPayload != OldPayload::None || relation.unknownCalls || f.clauses.size() != 1 ||
-        contract.inputs.size() != 2 || relation.input >= 2 || contract.directForward)
+        contract.directForward)
         return {};
-    auto data = 1 - relation.input;
+    const bool dynamic = contract.inputs.size() == 3;
+    if (dynamic) {
+        if (relation.cell || relation.input != 0 || !writeAtInputs(contract))
+            return {};
+    } else if (contract.inputs.size() != 2 || relation.input >= 2)
+        return {};
+    const size_t data = dynamic ? 2 : 1 - relation.input;
     auto& type = contract.inputs[data].type;
     if (relation.cell) {
         auto cell = base(contract.inputs[relation.input].type);
@@ -91,7 +107,7 @@ std::optional<CheckedWrite> directWrite(const Function& f, const UpdateRelation&
     } else if (base(type)->kind != K::Binary)
         return {};
     auto& c = f.clauses.front();
-    if (!c.guards.empty() || c.body.size() < 2 || c.patterns.size() != 2 ||
+    if (!c.guards.empty() || c.body.size() < 2 || c.patterns.size() != contract.inputs.size() ||
         !contract.argumentCleanups.empty() || !contract.pendingCleanups.empty() ||
         !contract.boundCleanups.empty() || contract.cleanups.size() != 1)
         return {};
@@ -104,41 +120,48 @@ std::optional<CheckedWrite> directWrite(const Function& f, const UpdateRelation&
         drop.forwarded != std::vector<Path>{{}} || !drop.binding.empty() || !drop.existing.empty())
         return {};
     std::map<unsigned, size_t> variables;
+    std::map<std::string, unsigned> current;
     for (size_t i = 0; i < c.patterns.size(); ++i) {
         auto& p = c.patterns[i];
-        if (p->op != Op::Var || !p->binding || !variables.emplace(p->binding, i).second)
+        if (p->op != Op::Var || !p->binding || !variables.emplace(p->binding, i).second ||
+            !current.emplace(p->text, p->binding).second)
             return {};
     }
-    auto argument = [&](const Node& term, size_t index) {
-        return term->op == Op::Var && variables.contains(term->binding) &&
-               variables.at(term->binding) == index;
+    auto variable = [&](const Node& term) {
+        auto it = current.find(term->text);
+        return term->op == Op::Var && it != current.end() && it->second == term->binding;
     };
-    std::set<std::string> dataNames{c.patterns[data]->text};
+    auto argument = [&](const Node& term, size_t index) {
+        return variable(term) && variables.at(term->binding) == index;
+    };
     CheckedWrite result{data, 0, c.body.back()->valueId, owner->valueId};
+    if (dynamic)
+        result.offsetInput = 1;
     if (relation.cell) {
         result.identity = heapIdentity(type);
         result.widths = heapWidths(type);
     }
     for (size_t i = 0; i + 1 < c.body.size(); ++i) {
         auto& statement = c.body[i];
-        if (statement->op != Op::Match)
+        if (statement->op != Op::Match || statement->args.size() != 2)
             return {};
         auto& pattern = statement->args[0];
         auto& rhs = statement->args[1];
-        if (rhs->op == Op::Var && variables.contains(rhs->binding) && pattern->op == Op::Var &&
-            pattern->binding) {
-            // A version statement must preserve the new-value origin. Owner
-            // versions involve a handoff and are outside this direct update.
+        if (variable(rhs) && pattern->op == Op::Var && pattern->binding) {
+            // Versions must preserve the exact input. Owner versions involve
+            // a handoff and are outside this direct update.
             const auto input = variables.at(rhs->binding);
             if (statement->text == ":=") {
-                if (input != data || !dataNames.erase(statement->versionOf))
+                auto prior = current.find(statement->versionOf);
+                if (prior == current.end() || input == relation.input ||
+                    variables.at(prior->second) != input)
                     return {};
+                current.erase(prior);
             } else if (!statement->versionOf.empty())
                 return {};
-            if (!variables.emplace(pattern->binding, input).second)
+            if (!variables.emplace(pattern->binding, input).second ||
+                !current.emplace(pattern->text, pattern->binding).second)
                 return {};
-            if (input == data)
-                dataNames.insert(pattern->text);
             continue;
         }
         if (result.write || pattern->op != Op::Atom || pattern->text != "ok" ||
@@ -153,14 +176,19 @@ std::optional<CheckedWrite> directWrite(const Function& f, const UpdateRelation&
             if (rhs->module != "ebi_mem" || rhs->text != "write")
                 return {};
             auto& offset = rhs->args[1];
-            if (offset->op != Op::Int || offset->type->kind != K::Integer ||
-                offset->type->name != offset->text)
-                return {};
-            const auto& text = offset->text;
-            auto end = text.data() + text.size();
-            auto [last, status] = std::from_chars(text.data(), end, result.offset);
-            if (status != std::errc{} || last != end)
-                return {};
+            if (result.offsetInput) {
+                if (!argument(offset, *result.offsetInput))
+                    return {};
+            } else {
+                if (offset->op != Op::Int || offset->type->kind != K::Integer ||
+                    offset->type->name != offset->text)
+                    return {};
+                const auto& text = offset->text;
+                auto end = text.data() + text.size();
+                auto [last, status] = std::from_chars(text.data(), end, result.offset);
+                if (status != std::errc{} || last != end)
+                    return {};
+            }
         }
         result.write = rhs->valueId;
     }
@@ -541,9 +569,14 @@ std::string dumpUpdate(const UpdateRelation& relation) {
                 << " value=arg" << write.data + 1;
             if (write.record())
                 out << " widths=" << write.widths;
-        } else
-            out << "    checked write v" << write.write << " offset=" << write.offset
-                << " length=byte_size(arg" << write.data + 1 << ')';
+        } else {
+            out << "    checked write v" << write.write << " offset=";
+            if (write.offsetInput)
+                out << "arg" << *write.offsetInput + 1;
+            else
+                out << write.offset;
+            out << " length=byte_size(arg" << write.data + 1 << ')';
+        }
         out << " success=return v" << write.result << " failure=drop v" << write.cleanup
             << " target=pending\n";
     }

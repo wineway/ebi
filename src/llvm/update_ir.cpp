@@ -17,9 +17,20 @@ std::vector<Claim> claims(const RuntimeProgram& program) {
             if (!relation.checkedWrite)
                 continue;
             auto& claim = result.emplace_back(module.name, fn, relation, *relation.checkedWrite);
-            claim.require(fn.inputs.size() == 2 && relation.input < 2 &&
-                              claim.write.data == 1 - relation.input &&
-                              relation.result == UpdateSource::Input && relation.writesOnReturn &&
+            if (claim.write.offsetInput) {
+                const auto u64 =
+                    ty(K::Range, "u64", {integer(0), integer((mpz_class(1) << 64) - 1)}, "ebi");
+                claim.require(!relation.cell && fn.inputs.size() == 3 && relation.input == 0 &&
+                                  *claim.write.offsetInput == 1 && claim.write.offset == 0 &&
+                                  claim.write.data == 2 && equal(fn.inputs[1], u64) &&
+                                  fn.inputs[2]->kind == K::Binary,
+                              "inconsistent dynamic write operands");
+            } else {
+                claim.require(fn.inputs.size() == 2 && relation.input < 2 &&
+                                  claim.write.data == 1 - relation.input,
+                              "inconsistent update inputs");
+            }
+            claim.require(relation.result == UpdateSource::Input && relation.writesOnReturn &&
                               !relation.unknownCalls && relation.steps.size() == 1 &&
                               relation.steps.front().source == UpdateSource::Input &&
                               relation.steps.front().valueId == claim.write.write &&
@@ -103,6 +114,18 @@ class Path {
     Word compare(const llvm::ICmpInst& cmp) const {
         auto a = value(cmp.getOperand(0)), b = value(cmp.getOperand(1));
         auto predicate = cmp.getPredicate();
+        if (a.kind == Word::Data && b == number(0) && cmp.isEquality())
+            return number(trace.boundary().null == (predicate == llvm::ICmpInst::ICMP_EQ));
+        if (a.kind == Word::Length) {
+            const auto& range = trace.boundary();
+            if (b == number(0) && cmp.isEquality())
+                return number(range.empty == (predicate == llvm::ICmpInst::ICMP_EQ));
+            if ((predicate == llvm::ICmpInst::ICMP_ULE && b == number(INT64_MAX)) ||
+                (predicate == llvm::ICmpInst::ICMP_SGT && b == number(UINT64_MAX)))
+                return number(!range.oversized);
+            if (predicate == llvm::ICmpInst::ICMP_ULE && b.kind == Word::Remaining)
+                return number(!range.wraps);
+        }
         if ((a.nonnull() && b == number(0)) || (b.nonnull() && a == number(0))) {
             trace.require(cmp.isEquality(), "ordered pointer comparison");
             return number(predicate == llvm::ICmpInst::ICMP_NE);
@@ -123,7 +146,14 @@ class Path {
         }
     }
     Word operation(const llvm::BinaryOperator& op) const {
-        auto a = trace.integer(value(op.getOperand(0))), b = trace.integer(value(op.getOperand(1)));
+        const auto lhs = value(op.getOperand(0)), rhs = value(op.getOperand(1));
+        if (op.getType()->isIntegerTy(64) && op.getOpcode() == llvm::Instruction::Mul &&
+            lhs.kind == Word::Length && rhs == number(1))
+            return lhs;
+        if (op.getType()->isIntegerTy(64) && op.getOpcode() == llvm::Instruction::Xor &&
+            lhs.kind == Word::Address && rhs == number(UINT64_MAX))
+            return {Word::Remaining};
+        auto a = trace.integer(lhs), b = trace.integer(rhs);
         if (op.getOpcode() == llvm::Instruction::Or && op.getType()->isIntegerTy(1))
             return number(a | b);
         if (op.getOpcode() == llvm::Instruction::And && op.getType()->isIntegerTy(1))
@@ -253,7 +283,12 @@ public:
                     values[index] = address(*index);
                 else if (auto* read = llvm::dyn_cast<llvm::LoadInst>(&inst))
                     values[read] = load(*read);
-                else if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(&inst)) {
+                else if (auto* ptr = llvm::dyn_cast<llvm::PtrToIntInst>(&inst)) {
+                    trace.require(trace.range && ptr->getType()->isIntegerTy(64) &&
+                                      value(ptr->getOperand(0)).kind == Word::Data,
+                                  "invalid binary address");
+                    values[ptr] = {Word::Address};
+                } else if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(&inst)) {
                     auto input = value(ext->getOperand(0));
                     trace.require(input.kind == Word::Scalar && input.value == 8 && !ext->hasNonNeg() &&
                                       ext->getSrcTy()->isIntegerTy(8) &&
@@ -298,6 +333,8 @@ void auditUpdates(const RuntimeProgram& program, const llvm::Module& ir) {
     for (auto& claim : update::claims(program)) {
         auto* fn = ir.getFunction(claim.name());
         std::string shape = claim.relation.input ? "pppii" : "ppipi";
+        if (claim.write.offsetInput)
+            shape = "ppiipi";
         if (claim.relation.cell) {
             shape = "ppii";
             shape[2 + claim.write.data] = claim.write.record() ? 'p' :
@@ -306,7 +343,7 @@ void auditUpdates(const RuntimeProgram& program, const llvm::Module& ir) {
         claim.require(fn && !fn->isDeclaration() && update::signature(*fn, shape),
                       "missing IR or invalid parameter ABI");
         std::set<const llvm::BasicBlock*> reached;
-        update::eachExit(claim, [&](update::Trace trace) {
+        update::eachExit(claim, fn->hasExternalLinkage(), [&](update::Trace trace) {
             update::Path(std::move(trace), *fn, reached).run();
         });
         for (auto& block : *fn)

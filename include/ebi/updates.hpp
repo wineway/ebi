@@ -26,6 +26,8 @@ struct CheckedWrite {
     // Empty for a binary write. A cell supplies the declaration and the
     // ordered field widths, independent of the target's physical offsets.
     std::string identity, widths;
+    // A parameter offset has no literal component. Its index is zero-based.
+    std::optional<size_t> offsetInput{};
     bool record() const { return identity.starts_with("record."); }
     unsigned bits(size_t i) const { return 8u * (widths.at(i) - '0'); }
     bool operator==(const CheckedWrite&) const = default;

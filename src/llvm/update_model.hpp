@@ -47,8 +47,11 @@ struct Word {
         Output,
         Context,
         Owner,
+        Offset,
         Data,
         Length,
+        Address,
+        Remaining,
         Saved,
         Scalar,
         Packed,
@@ -65,10 +68,19 @@ inline Word number(uint64_t n) {
     return {Word::Number, n};
 }
 
+// At a checked host boundary, model precisely the predicates used to
+// validate a byte span. Data, length and offset keep their provenance even
+// on the empty path. A numeric zero cannot substitute for any of them.
+struct ByteRange {
+    bool null{}, empty{}, oversized{}, wraps{};
+    bool valid() const { return !oversized && (!null || empty) && !wraps; }
+};
+
 struct Trace {
     const Claim& claim;
     unsigned status;
     bool output, context, record = true;
+    std::optional<ByteRange> range{};
     bool wrote{}, dropped{}, stored{};
     std::string where;
 
@@ -82,7 +94,11 @@ struct Trace {
         return word.value;
     }
 
-    bool accepted() const { return output && context && record; }
+    const ByteRange& boundary() const {
+        require(range.has_value(), "unexpected binary argument check");
+        return *range;
+    }
+    bool accepted() const { return output && context && record && (!range || range->valid()); }
     Word scalar(size_t i) const { return {Word::Scalar, claim.write.bits(i), i}; }
 
     Word load(Word base, uint64_t offset, unsigned bits) const {
@@ -105,14 +121,21 @@ struct Trace {
         return {Word::Packed, bits, index};
     }
 
-    std::array<Word, 5> arguments() const {
-        std::array<Word, 5> args{};
+    std::array<Word, 6> arguments() const {
+        std::array<Word, 6> args{};
         args[0] = output ? Word{Word::Output} : number(0);
         args[1] = context ? Word{Word::Context} : number(0);
         if (claim.relation.cell) {
             args[2 + claim.relation.input] = Word{Word::Owner};
             args[2 + claim.write.data] =
                 claim.write.record() ? (record ? Word{Word::Record} : number(0)) : scalar(0);
+            return args;
+        }
+        if (claim.write.offsetInput) {
+            args[2] = Word{Word::Owner};
+            args[3] = Word{Word::Offset};
+            args[4] = Word{Word::Data};
+            args[5] = Word{Word::Length};
             return args;
         }
         args[claim.relation.input ? 4 : 2] = Word{Word::Owner};
@@ -136,9 +159,9 @@ struct Trace {
             return number(status);
         }
         if (target == "ebi_rt_v1_write") {
-            require(!claim.relation.cell && !wrote && args.size() == 5 &&
-                        args[2] == number(claim.write.offset) && args[3].kind == Word::Data &&
-                        args[4].kind == Word::Length,
+            auto offset = claim.write.offsetInput ? Word{Word::Offset} : number(claim.write.offset);
+            require(!claim.relation.cell && !wrote && args.size() == 5 && args[2] == offset &&
+                        args[3].kind == Word::Data && args[4].kind == Word::Length,
                     "changed write count, byte range or data origin");
             wrote = true;
             return number(status);
@@ -169,12 +192,29 @@ struct Trace {
 };
 
 template <class Run>
-void eachExit(const Claim& claim, Run run) {
-    for (unsigned raw = 0; raw <= EBI_RT_WAITING; ++raw)
-        run(Trace{claim, raw, true, true});
-    // All remaining combinations reject at the ABI, before owner transfer.
-    unsigned valid = claim.write.record() ? 7 : 3;
-    for (unsigned mask = 0; mask < valid; ++mask)
-        run(Trace{claim, 0, bool(mask & 1), bool(mask & 2), valid == 3 || (mask & 4)});
+void eachExit(const Claim& claim, bool boundary, Run run) {
+    auto check = [&](std::optional<ByteRange> range) {
+        const bool record = claim.write.record();
+        for (unsigned mask = 0; mask < (record ? 8u : 4u); ++mask) {
+            Trace entry{claim, 0, bool(mask & 1), bool(mask & 2), !record || bool(mask & 4), range};
+            // The runtime can produce a write status only after owner transfer.
+            const unsigned last = entry.accepted() ? EBI_RT_WAITING : 0;
+            for (entry.status = 0; entry.status <= last; ++entry.status)
+                run(entry);
+        }
+    };
+    if (!boundary || claim.relation.cell) {
+        check(std::nullopt);
+        return;
+    }
+    // Empty spans never wrap. A null base cannot wrap at any length.
+    for (bool null : {false, true}) {
+        check(ByteRange{.null = null, .empty = true});
+        for (bool oversized : {false, true}) {
+            check(ByteRange{.null = null, .oversized = oversized});
+            if (!null)
+                check(ByteRange{.oversized = oversized, .wraps = true});
+        }
+    }
 }
 } // namespace ebi::aot::update

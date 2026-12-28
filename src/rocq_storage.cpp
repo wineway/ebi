@@ -226,6 +226,10 @@ class Recognizer {
         Body body{f.module,   f.key,           f.runtimeKey(), f.loc,
                   f.exported, f.checkedExport, f.sig->inputs,  f.sig->output,
                   {},         contract,        f.requirements};
+        // Freeze the checked operands independently of the contract that
+        // erasure carries into the runtime program.
+        if (contract.update)
+            body.expected.update = std::make_shared<const UpdateRelation>(*contract.update);
         body.model = plan.model;
         body.clause(c);
         std::set<unsigned> ids, bindings;
@@ -539,11 +543,10 @@ class Recognizer {
                       sameMode(contract.inputs[i], expected),
                   c.patterns[i]->loc, "parameter type or permission differs from the signature");
         }
-        // CheckedWrite binds a constant offset to a native artifact. Dynamic
-        // writes use the three actual operand IDs in the source relation.
         const auto& relation = *contract.update;
         proof(relation.input == 0 && relation.returns && !relation.divergentReturn &&
-                  !relation.checkedWrite && sameMode(contract.output, {buffer, Permission::Own}) &&
+                  (!relation.checkedWrite || relation.checkedWrite->offsetInput == 1) &&
+                  sameMode(contract.output, {buffer, Permission::Own}) &&
                   contract.resultSources == std::set<std::string>{"argument 1"},
               f.loc, "wrong owner, result source or constant-offset evidence");
     }
@@ -599,10 +602,13 @@ class Recognizer {
             auto& rhs = step->args[1];
             if (step->text == ":=") {
                 auto prior = current.find(step->versionOf);
-                require(prior != current.end() && aliases.at(prior->second) == data &&
+                auto source = prior == current.end() ? Node{} : aliases.at(prior->second);
+                require((source == data || (dynamic && source == c.patterns[1])) &&
                             rhs->op == Op::Var && aliases.contains(rhs->binding) &&
-                            aliases.at(rhs->binding) == data,
-                        step->loc, "version binding must alias the new-value parameter");
+                            aliases.at(rhs->binding) == source,
+                        step->loc,
+                        dynamic ? "version binding must preserve the input parameter"
+                                : "version binding must alias the new-value parameter");
             } else
                 require(step->versionOf.empty(), step->loc, "unexpected version binding");
             if (rhs->op == Op::Var && aliases.contains(rhs->binding)) {
@@ -646,20 +652,19 @@ class Recognizer {
         plan.success = c.body.back()->valueId;
         plan.failure = b->valueId;
         proof(trace.write, f.loc, "missing write");
+        CheckedWrite expected{dataIndex, trace.write, plan.success, plan.failure,
+                              cell ? 0 : trace.amount};
         if (dynamic) {
+            expected.offsetInput = 1;
             trace.acquire = b->valueId;
             const auto& borrow = contract.events[1];
             proof(borrow.loan && borrow.source == "ebi_mem:write", borrow.loc,
                   "missing exclusive write borrow");
-        } else {
-            CheckedWrite expected{dataIndex, trace.write, plan.success, plan.failure,
-                                  cell ? 0 : trace.amount};
-            if (cell) {
-                expected.identity = trace.identity;
-                expected.widths = heapWidths(f.sig->inputs[dataIndex]);
-            }
-            proof(relation.checkedWrite == expected, f.loc, "wrong write, return or cleanup");
+        } else if (cell) {
+            expected.identity = trace.identity;
+            expected.widths = heapWidths(f.sig->inputs[dataIndex]);
         }
+        proof(relation.checkedWrite == expected, f.loc, "wrong write, return or cleanup");
         cleanup(contract, 2, b, plan.resource, false, true, true);
         event(contract, 3, Action::Return, c.body.back(), plan.resource);
         count(contract, 4, 1);

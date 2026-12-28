@@ -1,0 +1,21 @@
+-module(offset_updates).
+-export_ebi([set/2, set/3, via/3]).
+
+%% Overloads in the same object must retain distinct offset origins.
+-spec set(unique(buffer()), binary()) -> buffer().
+set(B, Data) ->
+    ok = ebi_mem:write(B, 0, Data),
+    B.
+
+-spec set(unique(buffer()), u64(), binary()) -> buffer().
+set(B, Offset, Data) ->
+    ok = ebi_mem:write(B, Offset, Data),
+    B.
+
+-spec via(unique(buffer()), u64(), binary()) -> buffer().
+via(B, Offset, Data) ->
+    Start = Offset,
+    Payload = Data,
+    Position = Start,
+    ok = ebi_mem:write(B, Position, Payload),
+    B.

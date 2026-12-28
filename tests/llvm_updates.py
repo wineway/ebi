@@ -205,6 +205,166 @@ def edit_entry(text, match, pattern, replacement, count=1):
     return text[:match.start()] + body + text[match.end():]
 
 
+def offset_mutations(text, symbol):
+    function = entry(text, symbol)
+    call = re.search(r"^  %\d+ = (?:tail )?call i32 @ebi_rt_v1_write\(([^)\n]+)\)",
+                     function.group(), re.M)
+    assert call, function.group()
+    original = call[1].split(", ")
+    context, owner, offset, data, length = [arg.split()[-1] for arg in original]
+    assert len({context, owner, offset, data, length}) == 5
+
+    def change(pattern, replacement):
+        return edit_entry(text, function, pattern, replacement)
+
+    def write(replacements, prefix=""):
+        args = original.copy()
+        for i, value in replacements.items():
+            args[i] = ("ptr " if i in (0, 3) else "i64 ") + value
+        return change(re.escape(call[0]), prefix + call[0].replace(call[1], ", ".join(args)))
+
+    yield "null data", change(r"icmp ne ptr (%\d+), null", r"icmp eq ptr \1, null")
+    yield "empty data", change(r"icmp eq i64 (%\d+), 0", r"icmp ne i64 \1, 0")
+    yield "length limit", change(r"icmp (?:ule|sgt) i64 (%\d+), (?:9223372036854775807|-1)",
+                                 r"icmp ult i64 \1, 42")
+    yield "address wrap", change(r"icmp ule i64 (%\d+, %\d+)", r"icmp ult i64 \1")
+    yield "literal zero", write({2: "0"})
+    yield "swapped offset and length", write({2: length, 4: offset})
+    yield "owner as offset", write({2: owner})
+    yield "offset as owner", write({1: offset})
+    yield "output as data", write({3: "%out"})
+    yield "data as context", write({0: data})
+    for index, value in ((2, offset), (4, length)):
+        yield "truncated " + value, write({index: "%wide"},
+                                          f"  %low = trunc i64 {value} to i32\n"
+                                          "  %wide = zext i32 %low to i64\n")
+    yield "result owner", change(r"store i64 %\d+, ptr %out", f"store i64 {offset}, ptr %out")
+    yield "result slot", change(r"store i64 (%\d+), ptr %out", r"store i64 \1, ptr %context")
+    yield "drop owner", change(r"(@ebi_rt_v1_drop\([^\n]+?i64 )%\d+", rf"\g<1>{offset}")
+    yield "error status", change("i32 11,", "i32 12,")
+    for name in ("drop", "write"):
+        operation = rf"(?:tail )?call i32 @ebi_rt_v1_{name}\([^\n]+"
+        yield "missing " + name, change(operation, "add i32 0, 0")
+        yield "duplicate " + name, change(operation, r"\g<0>\n  %extra = \g<0>")
+
+
+def offset_evidence(source, dest, dump, package, visibility):
+    module = source.stem
+    rows = records(dest, module)
+    abi = json.loads((dest / f"{module}.abi.json").read_text())
+    entries = {item["function"]: item for item in abi["entries"]}
+    expected = {f"{module}:{key}" for key in ("set/2", "set/3", "via/3")}
+    assert rows.keys() == entries.keys() == expected
+    for key, row in rows.items():
+        dynamic = key.endswith("/3")
+        entry_info = entries[key]
+        assert entry_info["visibility"] == visibility and entry_info["symbol"] == row["symbol"]
+        args = entry_info["parameters"]
+        assert args[0]["ownership"] == "consumed"
+        assert entry_info["payload"]["ownership"] == "transferred"
+        assert len(args) == (3 if dynamic else 2) and args[-1]["passing"] == "byte pointer and count"
+        if dynamic:
+            assert args[1]["type"] == "ebi:u64()" and args[1]["bytes"] == 8
+        assert row["input"] == 1 and row["resource"] == "buffer" and row["result_source"] == "input"
+        assert row["source_write_on_return"] == "established" and "x86-64 ELF" in row["evidence"]
+        assert row["pending"] and row["requirements"] == dict.fromkeys(
+            ("in_place", "no_copy", "no_alloc", "zero_alloc"), "not requested")
+        assert all(row[field] is None for field in (
+            "storage_identity", "generation", "native_allocations", "gc_heap_words",
+            "old_payload_bytes_copied", "new_data_bytes_written"))
+        op, = row["operations"]
+        write = row["write"]
+        assert write["operation"] == "ebi_rt_v1_write" and write["destructor"] == "ebi_rt_v1_drop"
+        assert write["value_id"] == op["value_id"] and write["source"] == op["source"]
+        assert write["length"] == "byte_size(binary_input)" and write["binary_input"] == len(args)
+        if dynamic:
+            assert write["offset_input"] == 2 and "offset" not in write
+        else:
+            assert write["offset"] == 0 and "offset_input" not in write
+        position = "arg2" if dynamic else "0"
+        assert dump.count(f'checked write v{op["value_id"]} offset={position} '
+                          f'length=byte_size(arg{len(args)}) '
+                          f'success=return v{write["success_result"]} '
+                          f'failure=drop v{write["failure_drop"]} target=pending') == 2
+        line, = re.findall(rf'^\s*update "{re.escape(key)}" .*$', package, re.M)
+        assert line.endswith("write-offset-from=2 bytes-from=3" if dynamic
+                             else "write-offset=0 bytes-from=2"), line
+        assert line.count("write-offset") == 1
+    return rows
+
+
+def offsets(level):
+    source = CASES / "offset_updates.ebi"
+    module = source.stem
+    dest = root / ("offset" + level)
+    private = root / ("private-offset" + level)
+    ordinary = run(EBI, "build", source, "--emit-interface", "--dump-core", "--dump-runtime",
+                   "--emit-llvm", "--allocation-report", "--opt-report", level, "-o", private)
+    package = (private / f"{module}.ebii").read_text()
+    original = offset_evidence(source, private, ordinary, package, "internal")
+    dump = run(PROBE, source, dest, level)
+    run(PROBE, source, dest, level, "--verify-only")
+    rows = offset_evidence(source, dest, dump, package, "test-hidden")
+    assert rows == original
+    row = rows[f"{module}:set/3"]
+    diagnosis = f'{row["function"]} write v{row["write"]["value_id"]}'
+    driver = root / f"{module}-driver.o"
+    args = ["-fsanitize=address,undefined"] if SANITIZE else []
+    if not driver.exists():
+        run(CXX, "-std=c++20", "-O2", *args, "-I", RUNTIME_DIR, "-pthread", "-c",
+            CASES / f"{module}_native.cpp", "-o", driver)
+    exe = dest / "run"
+    run(CXX, *args, driver, dest / f"{module}.o", "-Wl,--wrap=ebi_rt_v1_write",
+        "-Wl,--wrap=ebi_rt_v1_drop", RUNTIME, "-pthread", *LINK, "-o", exe)
+    assert run(exe).strip() == "ok"
+
+    # A valid source can still fall outside the precise three-argument contract.
+    # Keep the constant overload and the other dynamic entry intact throughout.
+    other = root / source.name
+    fake = root / ("offset-changed" + level)
+    template = source.read_text()
+    cases = {
+        "constant": template.replace("write(B, Offset,", "write(B, 0,"),
+        "computed": template.replace("write(B, Offset,", "write(B, Offset + 0,"),
+        "different data": template.replace("write(B, Offset, Data)", "write(B, Offset, <<0>>)"),
+        "short": template.replace("u64()", "u32()", 1),
+        "reordered": template.replace("u64(), binary()", "binary(), u64()", 1)
+                             .replace("set(B, Offset, Data)", "set(B, Data, Offset)"),
+    }
+    for label, model in cases.items():
+        assert model != template
+        other.write_text(model)
+        run(PROBE, other, fake, level)
+        outside = records(fake, module)
+        changed = outside[f"{module}:set/3"]
+        assert changed["evidence"] == "checked source only" and "write" not in changed, label
+        assert outside[f"{module}:set/2"]["write"]["offset"] == 0
+        assert outside[f"{module}:via/3"]["write"]["offset_input"] == 2
+        if label == "constant":
+            error = run(PROBE, source, fake, level, "--verify-only", error="E_UPDATE_ARTIFACT")
+            assert diagnosis in error, error
+
+    # Recompile the original and every modified path separately. The update
+    # verifier receives just the ELF and the source behind the original claim.
+    altered = root / ("offset-elf" + level)
+    altered.mkdir()
+    for suffix in ("before.ll", "ll"):
+        ir = (dest / f"{module}.{suffix}").read_text()
+        for label, text in [("original", ir), *offset_mutations(ir, row["symbol"])]:
+            edited = altered / "entry.ll"
+            edited.write_text(text)
+            expected = None if label == "original" else "E_UPDATE_ARTIFACT"
+            reason = run(PROBE, source, edited, level, "--verify-update-ir", error=expected)
+            if expected:
+                assert diagnosis in reason, (label, reason)
+            run(LLC, "-filetype=obj", "-relocation-model=pic", "-O=" + level[-1],
+                edited, "-o", altered / f"{module}.o")
+            reason = run(PROBE, source, altered, level, "--verify-only", error=expected)
+            if expected:
+                assert diagnosis in reason and "ELF" in reason, (label, reason)
+    print(level, "checked dynamic offsets, owner lifetime, argument origins and update failures")
+
+
 def cell_mutations(text):
     def helper(bits):
         return entry(text, f"ebi_12_cell_updates_swap{bits}_2")
@@ -472,6 +632,7 @@ with TemporaryDirectory(prefix="ebi-updates-") as work:
     for n in range(4):
         check_updates(f"-O{n}")
         versioned_aliases(f"-O{n}")
+        offsets(f"-O{n}")
         tamper(f"-O{n}")
         scalar_cells(f"-O{n}")
         record_cells(f"-O{n}")

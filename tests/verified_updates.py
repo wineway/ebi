@@ -16,6 +16,7 @@ from linked_updates import (Binary, CASES, CellStats, CTX, Pair, Stats, U32, U64
 # The default exercises one optimization level per single-module shape.
 CASES_BY_KIND = {
     "bytes": ("move_set", "set", ["in_place", "no_copy"], 0),
+    "offset": ("write_at", "set", ["in_place", "no_copy"], 2),
     "u8": ("cell_updates", "swap8", ["no_copy"], 1),
     "u32": ("cell_updates", "swap32", ["in_place"], 2),
     "record": ("record_replace", "change", ["in_place", "no_copy"], 3),
@@ -95,6 +96,36 @@ def bytes_host(lib):
             else:
                 assert out.size == length and list(out.data[:length]) == expected
                 release(c.byref(out))
+
+
+def offset_host(lib):
+    probe = bind(lib, "ebi_8_write_at_probe_3", c.POINTER(Binary), CTX, U64, c.c_char_p, U64, U64)
+    stats = bind(lib, "ebi_rt_v1_stats", c.POINTER(Stats), CTX)
+    release = bind(lib, "ebi_rt_v1_release_binary", c.POINTER(Binary), result=None)
+    # The caller initializes only the two endpoints. A read after a successful
+    # update must still distinguish unwritten holes from a written zero.
+    for offset in (0, 1, 2, 4, 5, 6, 2**32, 2**64 - 1):
+        for data in (b"", b"\0", b"abc", b"12345", b"123456"):
+            valid = offset <= 5 and len(data) <= 5 - offset
+            expected = [1, None, None, None, 5]
+            if valid:
+                expected[offset:offset + len(data)] = data
+            for pos, value in enumerate(expected):
+                code = 3 if not valid else 2 if value is None else 0
+                out = Binary()
+                with process(lib, 5, 5) as ctx:
+                    result = probe(c.byref(out), ctx, offset, data or None, len(data), pos)
+                    assert result == code, (offset, data, pos, code, result)
+                    s = Stats()
+                    assert stats(c.byref(s), ctx) == 0
+                    assert s.allocations == s.releases == s.implicit_drops == 1
+                    assert not s.zeroed_bytes and s.snapshots == int(code == 0)
+                    assert s.copied_bytes == 2 + (len(data) if valid else 0) + int(code == 0)
+                if code:
+                    assert not out.data and not out.size
+                else:
+                    assert out.size == 1 and out.data[0] == value
+                    release(c.byref(out))
 
 
 class Sample(c.Structure):
@@ -178,9 +209,11 @@ def check_batch(out, link, report):
                    for fn, place in calls)
 
 
-def prepare(kind):
-    module, fn, names, _ = CASES_BY_KIND[kind]
-    text = (CASES / f"{module}.ebi").read_text()
+def prepare(kind, names):
+    module, fn, _, _ = CASES_BY_KIND[kind]
+    arity = 3 if kind == "offset" else 2
+    folder = CASES.parent / "rocq" if kind == "offset" else CASES
+    text = (folder / f"{module}.ebi").read_text()
     if kind == "bytes":
         text = text.replace("ebi_mem:alloc(", "heap:zalloc(").replace(
             "[main/0]", "[main/0, apply/1, probe/3]")
@@ -209,7 +242,7 @@ demo(V) ->
     Next={fn}({args}),
     ebi_heap:take(Next).
 """
-    text = text.replace("\n", f"\n-check({{{fn}/2, [{', '.join(names)}]}}).\n", 1)
+    text = text.replace("\n", f"\n-check({{{fn}/{arity}, [{', '.join(names)}]}}).\n", 1)
     source = work / f"{module}.ebi"
     source.write_text(text)
     sources = [source]
@@ -217,14 +250,14 @@ demo(V) ->
         driver = work / "driver.ebi"
         driver.write_text(DRIVER)
         sources.insert(0, driver)
-    model = "write-v1" if kind == "bytes" else "cell-replace-v1"
+    model = {"bytes": "write-v1", "offset": "write-at-v1"}.get(kind, "cell-replace-v1")
     manifest = work / "proof.memory"
 
     def select(name):
         line = next(i for i, s in enumerate(text.splitlines(), 1) if s.startswith(name + "("))
         op = next(i for i, s in enumerate(text.splitlines(), 1)
                   if i > line and s.startswith("    ok = ebi_"))
-        manifest.write_text(f"{model} {module}:{name}/2 {op}:10\n")
+        manifest.write_text(f"{model} {module}:{name}/{arity} {op}:10\n")
 
     select(fn)
     return sources, model, select
@@ -232,7 +265,9 @@ demo(V) ->
 
 def verify(kind, reviewed, level):
     module, fn, names, default = CASES_BY_KIND[kind]
-    sources, model, select = prepare(kind)
+    if kind == "offset" and level < 2:
+        names = [names[level]]
+    sources, model, select = prepare(kind, names)
     out = work / "out"
     out.mkdir()
     dest = out / sources[0].stem
@@ -255,7 +290,7 @@ def verify(kind, reviewed, level):
     report = json.loads(link.read_bytes())
     if kind == "batch":
         check_batch(out, link, report)
-    expected = f"{module}:{fn}/2"
+    expected = f"{module}:{fn}/{3 if kind == 'offset' else 2}"
     row, = report["updates"]
     assert report["runtime_binding"] == "reviewed-v1" and report["future_loads"] == "unbound"
     assert report["runtime_sha256"] == digest(archive) and report["image_sha256"] == digest(image)
@@ -275,16 +310,23 @@ def verify(kind, reviewed, level):
     assert row["failure"] == {"committed_bytes": 0, "drops_before_acceptance": 0,
                               "drops_after_acceptance": 1}
     assert row["new_data_bytes_written"] == {"record": 5, "u8": 1, "u32": 4, "batch": 4,
-                                            "bytes": "byte_size(binary_input)"}[kind]
+                                            "bytes": "byte_size(binary_input)",
+                                            "offset": "byte_size(binary_input)"}[kind]
     # This load only exercises the ordinary public ABI. The report never
     # vouches for arbitrary future loads, and edited files are never opened.
     lib = c.CDLL(str(image), mode=os.RTLD_NOW | os.RTLD_LOCAL)
-    if kind == "bytes":
+    if kind in ("bytes", "offset"):
         assert row["initialization"] == "written range only, preserving all other slots"
         assert "independent live buffer, including partial initialization" in row["preconditions"]
         assert ("unassigned resource table or unsuspended process on its owning system fiber"
                 in row["preconditions"])
-        bytes_host(lib)
+        if kind == "offset":
+            assert row["write"] == obj["write"] and "offset" not in row["write"]
+            assert row["write"]["offset_input"] == 2 and row["write"]["binary_input"] == 3
+            assert row["proof"]["theorem"] == "ebi_memory_write_at"
+            offset_host(lib)
+        else:
+            bytes_host(lib)
     elif kind == "batch":
         batch_host(lib)
     else:
@@ -299,12 +341,12 @@ def verify(kind, reviewed, level):
         _, detail = invoke(*args, error="E_TARGET_CAPABILITY")
         assert "this exact write" in detail, detail
         assert before == snapshot(out)
-    if kind in ("bytes", "record", "batch"):
+    if kind in ("bytes", "offset", "record", "batch"):
         output, _ = invoke(*args, "--verify-only")
         assert f"verified linked batch {dest.name}" in output
         assert before == snapshot(out)
-    if kind in ("bytes", "record"):
-        artifact = link if kind == "bytes" else image
+    if kind in ("bytes", "offset", "record"):
+        artifact = image if kind == "record" else link
         # Never modify a live mapping. Rename an independent file into place.
         replacement = work / "tampered"
         replacement.write_bytes(artifact.read_bytes() + b"\n")
@@ -317,7 +359,7 @@ def verify(kind, reviewed, level):
 ebi, archive, review_header = [Path(p).resolve() for p in sys.argv[1:4]]
 kind = sys.argv[4]
 reviewed = "bool reviewedUpdates = true;" in review_header.read_text()
-if not reviewed and kind != "bytes":
+if not reviewed and kind not in ("bytes", "offset"):
     sys.exit(77)
 matrix = reviewed and kind != "batch" and os.getenv("EBI_TEST_UPDATE_MATRIX") == "1"
 levels = range(4) if matrix else [CASES_BY_KIND[kind][3]]

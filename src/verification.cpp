@@ -202,7 +202,8 @@ void Verified::checkLowering(RuntimeProgram& runtime) const {
     for (size_t i = 0; i < evidence.memory.size(); ++i) {
         const auto& plan = *evidence.memory[i];
         runtime.memoryRequests.push_back(memoryRequest(plan));
-        if ((plan.model != rocq::MemoryModel::CellReplace && plan.model != rocq::MemoryModel::Write) ||
+        if ((plan.model != rocq::MemoryModel::CellReplace &&
+             plan.model != rocq::MemoryModel::Write && plan.model != rocq::MemoryModel::WriteAt) ||
             !evidence.rocq || !evidence.rocq->checkedMemorySource)
             continue;
         auto name = rocq::memoryDeclaration(evidence.memory, i);

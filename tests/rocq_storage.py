@@ -86,7 +86,7 @@ def verify_output(case, rt, out, source):
             continue
         row, = (r for r in abi[table] if r["function"] == fn and r["source"] == source)
         assert row["value_id"] == value and row["operation"] == name, row
-    if kind in ("write-v1", "cell-replace-v1"):
+    if kind in ("write-v1", "write-at-v1", "cell-replace-v1"):
         write, = (u["write"] for u in abi["updates"] if u["function"] == f"{module}:{entry}")
         assert write["source"] == source and write["operation"] == symbol
         assert (write["value_id"], write["success_result"], write["failure_drop"]) == (
@@ -103,7 +103,11 @@ def verify_output(case, rt, out, source):
             "ebi_mem:alloc", "ebi_mem:write", "ebi_mem:freeze"]
     if kind == "write-at-v1":
         update, = (u for u in abi["updates"] if u["function"] == f"{module}:{entry}")
-        assert "write" not in update and update["evidence"] == "checked source only", update
+        assert update["write"]["offset_input"] == 2 and "offset" not in update["write"], update
+        assert update["write"]["binary_input"] == 3 and update["pending"], update
+        assert all(v == "not requested" for v in update["requirements"].values()), update
+        if rt:
+            assert not report.get("updates"), report
         operation, = update["operations"]
         assert operation["value_id"] == value and operation["source"] == source
         events = [e for e in abi["ownership"] if e["function"] == f"{module}:{entry}"]
@@ -463,11 +467,12 @@ def write_at_cases():
         saved = inventory()
         src = work / "write_at.ebi"
         src.write_text(src.read_text() + "-check({set/3, [in_place, no_copy]}).\n")
-        err = execute(EBI, "build", src, "-o", "out", "--verify-memory", "proof.memory",
-                      "--link-runtime", rt, "--emit-rocq", "out/Model.v",
+        # A source proof alone cannot certify either property. The separate
+        # production test checks the same operation with the reviewed runtime.
+        err = execute(EBI, "build", src, "-o", "unlinked", "--verify-memory", "proof.memory",
                       reject="E_TARGET_CAPABILITY")
-        assert "outside the audited single-write subset" in err and inventory() == saved
-        print("PASS dynamic proof cannot authorize constant-offset guarantees", flush=True)
+        assert "requires --link-runtime" in err and inventory() == saved
+        print("PASS source-only proof cannot authorize linked guarantees", flush=True)
 
 
 def borrowed_mutations(model, rule, position, replacement, image):

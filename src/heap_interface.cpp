@@ -89,6 +89,9 @@ class Summary {
                     << " value-from=" << write->data + 1;
             else if (relation.cell)
                 out << " cell-bits=" << write->bits(0) << " value-from=" << write->data + 1;
+            else if (write->offsetInput)
+                out << " write-offset-from=" << *write->offsetInput + 1
+                    << " bytes-from=" << write->data + 1;
             else
                 out << " write-offset=" << write->offset << " bytes-from=" << write->data + 1;
         }

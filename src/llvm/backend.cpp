@@ -341,7 +341,7 @@ void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, co
     if (!hidden.empty())
         fail(source.loc, "E_LLVM_ARTIFACT: missing test-only entry " + *hidden.begin());
     auditTransfers(program, *object);
-    auditUpdates(program, *object);
+    auditUpdates(program, source, *object, probe);
 }
 
 class AotBackend final : public Backend {

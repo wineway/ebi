@@ -40,7 +40,10 @@ def check_abi(output, level, checked):
           == [0, 2, 3, 7] and abi["atoms"]["bounds"] == 18, abi["status"])
     update, = abi["updates"]
     operation, = update["operations"]
-    check(update["function"] == "write_at:set/3" and update["evidence"] == "checked source only"
+    write = update["write"]
+    check(update["function"] == "write_at:set/3" and update["pending"]
+          and write["offset_input"] == 2 and "offset" not in write and write["binary_input"] == 3
+          and write["value_id"] == operation["value_id"] and write["operation"] == "ebi_rt_v1_write"
           and all(req == "not requested" for req in update["requirements"].values())
           and operation["operation"] == "ebi_mem:write"
           and operation["source"].endswith("write_at.ebi:6:10"), update)

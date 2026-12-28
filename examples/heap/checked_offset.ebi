@@ -1,0 +1,14 @@
+-module(checked_offset).
+-export([patch/2]).
+-check({set/3, [in_place, no_copy]}).
+
+-spec set(unique(buffer()), u64(), binary()) -> buffer().
+set(B, Offset, Data) ->
+    ok = ebi_mem:write(B, Offset, Data),
+    B.
+
+-spec patch(u64(), binary()) -> binary().
+patch(Offset, Data) ->
+    {ok, B} = heap:zalloc(4),
+    B := set(B, Offset, Data),
+    ebi_mem:freeze(B).

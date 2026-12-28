@@ -11,7 +11,8 @@ class ObjectFile;
 
 namespace ebi::aot {
 void auditUpdates(const RuntimeProgram& program, const llvm::Module& ir);
-void auditUpdates(const RuntimeProgram& program, const llvm::object::ObjectFile& object);
+void auditUpdates(const RuntimeProgram& program, const RuntimeModule& source,
+                  const llvm::object::ObjectFile& object, bool probe);
 llvm::json::Array updateReport(const RuntimeProgram& program);
 // Check proof coverage before emission and release the property-specific
 // conclusions only in the controlled, independently reproduced link report.

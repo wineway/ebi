@@ -35,6 +35,7 @@ class Machine {
     int64_t sp{};
     static constexpr std::array preserved{"RBX", "RBP", "R12", "R13", "R14", "R15"};
     bool flags{}, zero{}, carry{};
+    std::optional<bool> nonnegative, withinLimit;
 
     Register reg(const llvm::MCOperand& operand) const {
         path.require(operand.isReg() && operand.getReg(), "expected register");
@@ -111,6 +112,22 @@ class Machine {
     }
     void compare(Word lhs, Word rhs) {
         flags = true;
+        nonnegative.reset();
+        withinLimit.reset();
+        if (lhs.kind == Word::Length && (rhs == number(INT64_MAX) || rhs.kind == Word::Remaining)) {
+            // The span model knows <=, but need not distinguish < from ==.
+            const auto& range = path.boundary();
+            withinLimit = rhs.kind == Word::Remaining ? !range.wraps : !range.oversized;
+            return;
+        }
+        if (rhs == number(0) && (lhs.kind == Word::Data || lhs.kind == Word::Length)) {
+            const auto& range = path.boundary();
+            zero = lhs.kind == Word::Data ? range.null : range.empty;
+            carry = false;
+            if (lhs.kind == Word::Length)
+                nonnegative = !range.oversized;
+            return;
+        }
         if (lhs.nonnull() && rhs == number(0)) {
             zero = carry = false;
             return;
@@ -120,13 +137,19 @@ class Machine {
         carry = x < y;
     }
     void test(Word lhs, Word rhs) {
-        if (lhs.nonnull() && lhs == rhs)
+        if (lhs == rhs && (lhs.nonnull() || lhs.kind == Word::Length || lhs.kind == Word::Data))
             compare(lhs, number(0));
         else
             compare(number(path.integer(lhs) & path.integer(rhs)), number(0));
     }
     bool condition(int64_t cc) const {
         path.require(flags, "conditional operation with unknown flags");
+        if (withinLimit) {
+            path.require(cc == 6 || cc == 7, "invalid binary bound condition");
+            return cc == 6 ? *withinLimit : !*withinLimit;
+        }
+        if (nonnegative && (cc == 8 || cc == 9))
+            return cc == 9 ? *nonnegative : !*nonnegative;
         switch (cc) {
         case 2:
             return carry;
@@ -237,6 +260,13 @@ class Machine {
                          "unexpected arithmetic");
             adjust(op.starts_with("SUB") ? -imm(2) : imm(2));
             flags = false;
+        } else if (op == "SHL64ri" && imm(2) == 0 && val(1).kind == Word::Length) {
+            write(regAt(0), val(1));
+        } else if (op == "NOT64r" || (op == "XOR64ri8" && imm(2) == -1)) {
+            path.require(path.range && val(1).kind == Word::Data, "invalid binary range check");
+            write(regAt(0), {Word::Remaining});
+            if (op != "NOT64r")
+                flags = false;
         } else if (op == "XOR32rr") {
             path.require(regAt(1).name == regAt(2).name, "unverified xor");
             write(regAt(0), number(0));
@@ -265,7 +295,12 @@ class Machine {
         } else if (op == "LEA64_32r") {
             auto r = base(1);
             write(regAt(0), number(path.integer(read({r.name, 32})) + uint64_t(imm(4))));
-        } else if (op == "CMP64ri8" || op == "CMP32ri8" || op == "CMP32ri" || op == "CMP64ri32")
+        } else if (op == "CMP64rr")
+            compare(val(0), val(1));
+        else if (op == "CMP8i8")
+            compare(read({"RAX", 8}), number(uint8_t(imm(0))));
+        else if (op == "CMP64ri8" || op == "CMP32ri8" || op == "CMP32ri" || op == "CMP64ri32" ||
+                 op == "CMP8ri")
             compare(val(0), truncate(number(imm(1)), regAt(0).bits));
         else if (op == "TEST8rr" || op == "TEST32rr" || op == "TEST64rr")
             test(val(0), val(1));
@@ -299,7 +334,8 @@ class Machine {
 public:
     Machine(Trace trace, const llvm::MCRegisterInfo& info) : path(std::move(trace)), names(info) {
         auto args = path.arguments();
-        constexpr std::array params{"RDI", "RSI", "RDX", "RCX", "R8"};
+        constexpr std::array params{"RDI", "RSI", "RDX", "RCX", "R8", "R9"};
+        static_assert(params.size() == std::tuple_size_v<decltype(args)>);
         for (size_t i = 0; i < args.size(); ++i) {
             // The ABI does not specify the high bits of narrow arguments.
             if (args[i].kind == Word::Scalar)
@@ -325,12 +361,16 @@ public:
 } // namespace
 } // namespace update
 
-void auditUpdates(const RuntimeProgram& program, const llvm::object::ObjectFile& object) {
+void auditUpdates(const RuntimeProgram& program, const RuntimeModule& source,
+                  const llvm::object::ObjectFile& object, bool probe) {
     machine::inspect(update::claims(program), object,
-                     [](const update::Claim& claim, const llvm::MCRegisterInfo& registers,
-                        const machine::Code& code) {
+                     [&](const update::Claim& claim, const llvm::MCRegisterInfo& registers,
+                         const machine::Code& code) {
                          std::set<uint64_t> reached;
-                         update::eachExit(claim, [&](update::Trace trace) {
+                         const bool boundary =
+                             source.name == claim.module &&
+                             (claim.fn.exported || (probe && claim.fn.checkedExport));
+                         update::eachExit(claim, boundary, [&](update::Trace trace) {
                              update::Machine(std::move(trace), registers).run(code, reached);
                          });
                          // At -O0 a constant branch can retain the jump to a folded-away

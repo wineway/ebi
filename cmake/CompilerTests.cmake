@@ -252,7 +252,7 @@ if(EBI_ENABLE_RUNTIME)
             ENVIRONMENT "DEBUGINFOD_URLS=")
         ebi_test(runtime_binding runtime_binding.py "$<TARGET_FILE:ebi_runtime>" "$<TARGET_FILE:test_llvm_probe>")
         if(EBI_TEST_IRIS)
-            foreach(case bytes u8 u32 record batch)
+            foreach(case bytes offset u8 u32 record batch)
                 ebi_test(verified_update_${case} verified_updates.py "$<TARGET_FILE:ebi_runtime>"
                     "${PROJECT_BINARY_DIR}/src/llvm/runtime_identity.hpp" "${case}")
                 set_tests_properties(verified_update_${case} PROPERTIES LABELS "iris"

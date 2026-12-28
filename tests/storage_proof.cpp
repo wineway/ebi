@@ -352,10 +352,45 @@ void exercise(const fs::path& root, const Case& test) {
     if (dynamic) {
         expect(readFile(root / (test.module + ".memory")) == readFile(manifest),
                "wrong dynamic write selection");
+        const auto& update = *plan.function->contract->update;
+        const auto& write = update.checkedWrite;
+        expect(update.input == 0 && write && write->offsetInput == 1 && !write->offset &&
+                   write->data == 2 && write->write == plan.valueId &&
+                   write->cleanup == plan.failure && write->result == plan.success &&
+                   dumpUpdate(update).contains(" offset=arg2 length=byte_size(arg3)"),
+               "missing dynamic write candidate or wrong argument origin");
         expect(statement.starts_with("EbiStorage.write_at_contract (EbiStorage.Sites ") &&
                    plan.scope().contains("offset=input-2:u64 binary-input=3") &&
                    plan.scope().ends_with("runtime=unbound"),
                "lost input offset or overstated the proof");
+
+        // Distinct versions can preserve the original parameter. The proof
+        // still identifies each actual use and rejects a stale binding.
+        auto aliases = options;
+        auto path = tmp.path() / "write_at.ebi";
+        aliases.sources = {path};
+        writeFile(path, R"(-module(write_at).
+-export_ebi([set/3]).
+-spec set(unique(buffer()), u64(), binary()) -> buffer().
+set(B, Offset, Data) ->
+    K = Offset, Bytes = Data, Offset := K, Data := Bytes,
+    ok = ebi_mem:write(B, Offset, Data),
+    B.
+)");
+        Program aliased;
+        auto lowered = lower(checkProgram(aliased, aliases));
+        const auto selected = rocq::memoryPlan(aliased, manifest);
+        rocq::checkMemoryLowering(selected, lowered);
+        const auto& clause = selected.function->clauses.front();
+        const auto& op = clause.body.at(clause.body.size() - 2)->args.at(1);
+        for (size_t i : {1, 2}) {
+            auto& operand = op->args.at(i);
+            auto binding = operand->binding;
+            expect(binding != clause.patterns[i]->binding, "missing input version");
+            operand->binding = clause.patterns[i]->binding;
+            reject("E_MEMORY_UNSUPPORTED:", [&] { rocq::memoryPlan(aliased, manifest); });
+            operand->binding = binding;
+        }
     }
     if (slice) {
         auto request = row + test.site;
@@ -431,6 +466,10 @@ void exercise(const fs::path& root, const Case& test) {
     changedSelection([](auto& p) { ++p.dropped; });
     if (borrowed)
         changedSelection([](auto& p) { p.model = rocq::MemoryModel::WriteAt; });
+    if (dynamic)
+        changedSelection([](auto& p) { p.model = rocq::MemoryModel::Write; });
+    if (test.model == "write-v1")
+        changedSelection([](auto& p) { p.model = rocq::MemoryModel::WriteAt; });
     changedSelection([](auto& p) {
         ++p.resource;
         ++p.dropped;
@@ -468,9 +507,16 @@ void exercise(const fs::path& root, const Case& test) {
     if (dynamic) {
         modifyPlan([](auto& c) {
             auto relation = std::make_shared<UpdateRelation>(*c.update);
-            relation->checkedWrite.emplace();
+            relation->checkedWrite.reset();
             c.update = relation;
         });
+        for (auto source :
+             {std::optional<size_t>{}, std::optional<size_t>{0}, std::optional<size_t>{2}})
+            modifyPlan([&](auto& c) {
+                auto relation = std::make_shared<UpdateRelation>(*c.update);
+                relation->checkedWrite->offsetInput = source;
+                c.update = relation;
+            });
     }
     if (dynamic || borrowed || after) {
         modifyPlan([](auto& c) { c.events[1].loan = 0; });
@@ -493,7 +539,15 @@ void exercise(const fs::path& root, const Case& test) {
             });
         }
     }
-    if (test.model == "write-v1" || replace) {
+    if (test.model == "write-v1" || dynamic || replace) {
+        modifyPlan([&](auto& c) {
+            auto relation = std::make_shared<UpdateRelation>(*c.update);
+            if (dynamic)
+                relation->checkedWrite->data = 1;
+            else
+                relation->checkedWrite->offsetInput = 1;
+            c.update = relation;
+        });
         modifyPlan([](auto& c) {
             auto relation = std::make_shared<UpdateRelation>(*c.update);
             relation->checkedWrite->widths += '4';
@@ -680,6 +734,16 @@ void exercise(const fs::path& root, const Case& test) {
             e.args[1] = arg;
         });
         if (dynamic) {
+            operation(test.entry, "ebi_mem", "write", [](auto& e) {
+                auto arg = std::make_shared<RuntimeExpr>(*e.args[1]);
+                arg->op = Op::Int;
+                arg->text = "0";
+                arg->type = integer(0);
+                arg->binding = 0;
+                e.args[1] = arg;
+            });
+            operation(test.entry, "ebi_mem", "write",
+                      [](auto& e) { std::swap(e.args[1], e.args[2]); });
             for (size_t i : {1, 2})
                 operation(test.entry, "ebi_mem", "write", [i](auto& e) {
                     auto arg = std::make_shared<RuntimeExpr>(*e.args[i]);
@@ -702,10 +766,19 @@ void exercise(const fs::path& root, const Case& test) {
     fn.contract = contract;
     if (dynamic) {
         auto original = contract->update;
-        expect(!original->checkedWrite, "unexpected constant-offset evidence");
         auto bad = std::make_shared<UpdateRelation>(*original);
         contract->update = bad;
-        bad->checkedWrite.emplace();
+        bad->checkedWrite.reset();
+        reject("E_MEMORY_PROOF:", [&] { rocq::memoryPlan(program, manifest); });
+        *bad = *original;
+        bad->checkedWrite->offsetInput.reset();
+        reject("E_MEMORY_PROOF:", [&] { rocq::memoryPlan(program, manifest); });
+        bad->checkedWrite->offsetInput = 0;
+        reject("E_MEMORY_PROOF:", [&] { rocq::memoryPlan(program, manifest); });
+        bad->checkedWrite->offsetInput = 2;
+        reject("E_MEMORY_PROOF:", [&] { rocq::memoryPlan(program, manifest); });
+        *bad = *original;
+        bad->checkedWrite->data = 1;
         reject("E_MEMORY_PROOF:", [&] { rocq::memoryPlan(program, manifest); });
         *bad = *original;
         ++bad->steps.front().arguments[1];
@@ -825,11 +898,16 @@ void exercise(const fs::path& root, const Case& test) {
         reject("E_MEMORY_PROOF:", [&] { rocq::memoryPlan(program, manifest); });
         offset->type = type;
     }
-    if (test.model == "write-v1" || replace) {
+    if (test.model == "write-v1" || dynamic || replace) {
         auto original = contract->update;
         auto bad = std::make_shared<UpdateRelation>(*original);
         contract->update = bad;
         expect(bad->checkedWrite.has_value(), "missing checked write");
+        if (!dynamic) {
+            bad->checkedWrite->offsetInput = 1;
+            reject("E_MEMORY_PROOF:", [&] { rocq::memoryPlan(program, manifest); });
+            *bad = *original;
+        }
         bad->checkedWrite->widths += '1';
         reject("E_MEMORY_PROOF:", [&] { rocq::memoryPlan(program, manifest); });
         *bad = *original;
@@ -912,11 +990,12 @@ int main(int argc, char** argv) try {
     auto demo = fs::path(argv[1]).parent_path().parent_path() / "examples" / "heap";
     Options options;
     options.action = "verify";
-    options.sources = {demo / "heap_demo.ebi", demo / "checked_update.ebi"};
+    options.sources = {demo / "heap_demo.ebi", demo / "checked_update.ebi",
+                       demo / "checked_offset.ebi"};
     Program program;
     auto runtime = lower(checkProgram(program, options));
     for (auto name : {"swap.memory", "replace.memory", "write.memory", "encode.memory",
-                      "checked_update.memory"}) {
+                      "checked_update.memory", "checked_offset.memory"}) {
         const auto plan = rocq::memoryPlan(program, demo / name);
         rocq::checkMemoryLowering(plan, runtime);
         std::cout << "PASS examples/heap " << name << '\n';

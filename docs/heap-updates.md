@@ -103,6 +103,7 @@ The `updates` section reports provenance, copying, and machine artifacts separat
 | Checked implementation | Result origin | Old input payload | What the compiler can check |
 |---|---|---|---|
 | [`move_set`](../tests/heap_updates/move_set.ebi) | `input` | No snapshot observed | One write at a constant offset, return on success, and cleanup on failure. Checks data flow in the IR before and after optimization and in x86-64 ELF |
+| [`checked_offset`](../examples/heap/checked_offset.ebi) | `input` | No snapshot observed | One write at the supplied `u64()` offset, return on success, and cleanup on failure |
 | [`cell_updates`](../tests/heap_updates/cell_updates.ebi) | `input` | No snapshot observed | A whole-value `store` of `u8` or `u32`, with either parameter order and simple aliases. Checks the handle, descriptor, new value, width, and cleanup on failure |
 | [`readback`](../tests/heap_updates/readback.ebi) | `input` | `snapshot` | Source checks reject `no_copy` even when the program subsequently ignores the old data |
 | [`renewset`](../tests/heap_updates/renewset.ebi) | `fresh` | No input snapshot observed | A replacement with the same capacity has a separate allocation and cleanup obligation. Source checks reject `in_place` |
@@ -150,9 +151,31 @@ build/native/ebi "${args[@]}" --verify-only
 
 In `build/checked/checked_update.link.json`, inspect `updates` for `requirements`, `proof`, `failure`, and the byte counts for the old and new data. Once the compiler certifies the update, both requirements are individually marked `verified`. The individual object in `.abi.json` remains `pending`. Both `check` and [v3 interfaces](interfaces.md) record only source-level findings. With `--verify-only`, the compiler checks the proof again from the original inputs, rebuilds the target, compares each file, and verifies the sealed load image without rewriting the output directory. The scope for later loads remains `future_loads=unbound`.
 
+### Dynamic offsets
+
+[`checked_offset.ebi`](../examples/heap/checked_offset.ebi) writes a binary into a four-byte buffer. Its [manifest](../examples/heap/checked_offset.memory) selects the write in `set/3`. For example, `patch(1, <<65,66>>)` yields `<<0,65,66,0>>`. An empty write at offset four succeeds. A nonempty write there fails the `ok` match, so the function releases its input once. The guarantees apply to `set/3`. The wrapper still allocates and freezes the buffer.
+
+```bash
+args=(build examples/heap/checked_offset.ebi -O2 -o build/checked-offset
+      --verify-memory examples/heap/checked_offset.memory
+      --emit-rocq build/checked-offset/Offset.v
+      --link-runtime build/native/src/runtime/libebi_runtime.a)
+build/native/ebi "${args[@]}"
+build/native/ebi "${args[@]}" --verify-only
+```
+
+In `checked_offset.abi.json`, `write.offset_input` is 2 and `write.binary_input` is 3. Both identify one-based positions. A constant write uses `write.offset` instead. Existing packages that describe this function without the offset source need to be rebuilt.
+
 ### Current verification scope
 
-- Each manifest selects one operation. Use one `--verify-memory FILE` per entry. The [multi-entry test](../tests/verified_batch.py) checks distinct proofs and update reports for two functions using the same template. The entry point has two parameters, one of type `unique(buffer())` or `unique(ebi_heap:cell(T))` and one carrying the new data. On success, it returns the original owner directly. Both parameter orders and simple aliases are supported. For `write-v1`, the offset must be a nonnegative 64-bit integer constant and the program must match the write result against `ok`. For `cell-replace-v1`, a single `store` replaces a `u8()`, a `u32()`, or a supported flat native record.
+Each manifest selects one operation. Use one `--verify-memory FILE` per entry. The [multi-entry test](../tests/verified_batch.py) checks distinct proofs and update reports for two functions using the same template. All three forms accept simple aliases and return the original owner directly on success.
+
+| Proof request | Parameters | Operation |
+| --- | --- | --- |
+| `write-v1` | `unique(buffer())` and `binary()` in either order | Write at a nonnegative 64-bit integer constant and match the result against `ok`. |
+| `write-at-v1` | `unique(buffer())`, `u64()`, `binary()` in that order | Use the second argument directly as the offset and match the result against `ok`. |
+| `cell-replace-v1` | `unique(ebi_heap:cell(T))` and `T` in either order | A single `store` replaces a `u8()`, a `u32()`, or a supported flat native record. |
+
 - The call requires exclusive access to the process environment and a valid, independently allocated object. An unassigned resource table can be used directly. A process context must be on its owning system fiber with no pending suspension. The new data, old payload, and result slot must be disjoint. A buffer can be partially initialized. Only the range actually written gains read access. Cleanup on error frees only the input whose ownership the call took. For records, the byte count for new data is the sum of the field sizes. A `u8()` and a `u32()` together account for 5 bytes written, while the allocation still costs 8 bytes.
 - The first set of enforceable guarantees requires a [reviewed production configuration](../cmake/RuntimeReview.json). The current configuration uses Linux x86-64, Ubuntu Clang++ 21.1.8 (6ubuntu1) with the default Release flags, LLVM 21 archive tools, GNU ld.bfd, and isolated loading with glibc. The build checks each source file, compilation command, rebuilt object, and archive. Before certifying an update, the compiler checks the actual linked symbols, relocations, loaded bytes, and system library origins. `LD_AUDIT`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `LD_BIND_NOT` must all be empty. See `reviewedUpdates` and `reviewFailure` in `build/native/src/llvm/runtime_identity.hpp`.
 - The build rejects a mandatory guarantee if it lacks a proof for the same operation, a reviewed runtime, or target evidence. Ordinary syntax and builds that omit those requirements remain available. The guarantee excludes multiple writes, arbitrary branches, general allocation costs, and external reloads.
@@ -174,7 +197,7 @@ done
 - [`cell-replace-v1`](../examples/heap/replace.memory) checks `replace/2` directly on a caller-supplied object. It supports whole-value replacement for both scalar types and for naturally aligned flat records. It checks that success returns the original object and that failure performs cleanup with the old value and restores the quota. The input object must be disjoint from any storage retained by the caller.
 - [`write-v1`](../examples/heap/write.memory) checks the designated input, constant offset, unwritten ranges, return on success, and cleanup on failure.
 - [`cell-after-v1`](../tests/rocq/cell_after.ebi) protects a typed load and division with `try/after`. An explicit free precedes return or rethrow.
-- [`write-at-v1`](../tests/rocq/write_at.ebi) accepts a dynamic `u64()` offset and takes ownership of the input. [`write-mut-v1`](../tests/rocq/write_mut.ebi) lends exclusive write access and leaves disposal with the caller. [`read-at-v1`](../tests/rocq/read_at.ebi) checks an independent snapshot from a borrowed input. All three have [source-level proofs](rocq.md#dynamic-ranges). They grant no in-place update or zero-copy guarantee.
+- [`write-at-v1`](../tests/rocq/write_at.ebi) accepts a dynamic `u64()` offset and takes ownership of the input. [`write-mut-v1`](../tests/rocq/write_mut.ebi) lends exclusive write access and leaves disposal with the caller. [`read-at-v1`](../tests/rocq/read_at.ebi) checks an independent snapshot from a borrowed input. All three have [source-level proofs](rocq.md#dynamic-ranges). Only the owned write qualifies for the separate [native update checks](#dynamic-offsets).
 - [`encode-v1`](../examples/heap/encode.memory) checks fixed-size allocation, a write at offset 0, cleanup on mismatch, and ownership transfer on freezing. Both conditional matching and an explicit `case` are supported.
 
 The `iris` configuration with Rocq, Iris, and the native runtime enabled can emit a source model and a link report in the same batch. Using `--emit-interface` with `--verify-memory` produces a [v4 or v5 package that requests fresh verification](interfaces.md#memory-replay).

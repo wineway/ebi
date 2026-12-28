@@ -57,11 +57,14 @@ llvm::json::Array updateReport(const RuntimeProgram& program) {
             if (auto& write = relation.checkedWrite) {
                 entry["evidence"] = "checked handle flow in LLVM IR before/after and x86-64 ELF";
                 Object checked{{"value_id", write->write},
-                               {"offset", write->offset},
                                {"source", relation.steps.front().loc.str()},
                                {"success_result", write->result},
                                {"failure_drop", write->cleanup},
                                {"destructor", "ebi_rt_v1_drop"}};
+                if (write->offsetInput)
+                    checked["offset_input"] = *write->offsetInput + 1;
+                else
+                    checked["offset"] = write->offset;
                 if (relation.cell) {
                     checked["operation"] = "ebi_rt_v1_cell_store";
                     checked["identity"] = write->identity;
@@ -119,10 +122,12 @@ const VerifiedUpdate* updateProof(const RuntimeProgram& program, const std::stri
         return nullptr;
     const auto& proof = *it->second;
     const auto& relation = *fn.contract->update;
+    const auto* model = relation.cell                        ? "cell-replace-v1"
+                        : relation.checkedWrite->offsetInput ? "write-at-v1"
+                                                             : "write-v1";
     if (proof.module != module || proof.key != fn.key || proof.contract != fn.contract ||
         proof.operation != relation.checkedWrite->write || !proof.checkedSource ||
-        proof.checkedSource->empty() || proof.theorem.empty() ||
-        proof.model != (relation.cell ? "cell-replace-v1" : "write-v1"))
+        proof.checkedSource->empty() || proof.theorem.empty() || proof.model != model)
         return nullptr;
     return &proof;
 }

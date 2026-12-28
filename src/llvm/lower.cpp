@@ -269,13 +269,13 @@ V* Emitter::fits(const Value& value, const Ty& type, const Loc& loc) {
     bound <<= bits(type, loc) - signedInt(type);
     auto lo = lower(type).value_or(-bound);
     auto hi = upper(type).value_or(bound - 1);
-    // An exact unsigned ABI input already spans the cell field's complete
-    // domain. Do not introduce impossible rejection paths at either the
-    // checked probe boundary or the store. Refined ranges still need checks.
+    // The ABI already covers an unsigned cell field or write offset of the
+    // same width. Elide only the exact full-domain check. Refined ranges
+    // still need their own validation at the boundary and at the store.
     if (current && current->source.contract) {
         auto& update = current->source.contract->update;
-        if (update && update->cell && update->checkedWrite && !value.negative && lo == 0 &&
-            hi == (mpz_class(1) << value.width()) - 1)
+        if (update && update->checkedWrite && (update->cell || update->checkedWrite->offsetInput) &&
+            !value.negative && lo == 0 && hi == (mpz_class(1) << value.width()) - 1)
             return b.getTrue();
     }
     auto* n = extend(value, width);
