@@ -150,6 +150,8 @@ void summary(std::ostringstream& out, const Function& f) {
         out << "  constraint " << name << " " << contractType(type) << '\n';
     for (auto& [name, behaviour] : sig.interfaces)
         out << "  behaviour " << std::quoted(name) << " " << std::quoted(behaviour) << '\n';
+    for (auto& [name, _] : f.failureRequirements)
+        out << "  operation " << std::quoted(name) << " fail/1\n";
     for (auto& [requirement, _] : f.requirements)
         out << "  requires " << requirement << '\n';
     if (!f.contract) return;

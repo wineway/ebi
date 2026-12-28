@@ -11,6 +11,7 @@ void prepareBehaviours(Program& program);
 void collectKinds(Program& program, Module& module, Signature& sig);
 std::set<std::string> moduleCandidates(const Function& f, const std::string& receiver);
 void resolveOperation(Program& program, Function& f, const Node& e);
+void requireMonadFail(Program& program, const Ty& head, const Loc& loc, const std::string& missing);
 void validateBehaviours(Program& program);
 void checkSelectedHeads(const Node& call, const Subst& heads, const Types& arguments);
 void sortInstances(Program& program);

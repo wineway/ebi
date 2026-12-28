@@ -612,6 +612,11 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
             coveredConditional=true;
             break;
         }
+        // The success edge has now checked the remaining statements of
+        // this layer. Even a later bind selects fail/1 for an earlier miss.
+        if (maybe && maybe->head && scopedMatch(control) && outputs.size()==1)
+            maybeFailure(control,uncertain ? "coverage not proved for "+show(remaining)
+                                           : "uncovered input "+witness(remaining));
         Env start=outer;
         Types raw;
         for (auto& p : c.patterns) raw.push_back(shape(p,start,false));

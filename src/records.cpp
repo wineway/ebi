@@ -35,6 +35,8 @@ class Expansion {
         return node(Op::Var, value->loc, id);
     }
     Node record(const Node& raw, const RecordSyntax& syntax, bool pattern, bool version) {
+        if (syntax.arrow && !syntax.versionBinding)
+            fail(*syntax.arrow, "E_MAYBE_FIELD: a field binding requires a maybe version statement");
         auto decl = module.records.find(syntax.name);
         if (decl == module.records.end())
             fail(raw->loc, "E_RECORD: unknown record #" + syntax.name);
@@ -80,7 +82,7 @@ class Expansion {
         // A returned owner needs its own binding before tuple construction.
         // Keep the base and call in source order regardless of field order.
         bool step = version && base && positions.size() == 1 &&
-                    (raw->args[1]->op == Op::Call || uses.contains(raw->args[1].get()));
+                    (syntax.arrow || raw->args[1]->op == Op::Call || uses.contains(raw->args[1].get()));
         // Save the inherited projections while the base is still intact.
         // This is safe only for the compiler's static, effect-free reads.
         // Their holders are checked again when constructing the new tuple.
@@ -96,9 +98,11 @@ class Expansion {
             if (!pattern && (reorder || step)) {
                 // Keep the same field context that the tuple checker would
                 // have passed to literals and anonymous functions.
-                if (!value->sourceConstraint)
+                if (!syntax.arrow && !value->sourceConstraint)
                     value->sourceConstraint = fields[positions[i]].type;
                 value = bindOnce(value, before);
+                if (syntax.arrow)
+                    value->sourceConstraint = fields[positions[i]].type;
             }
             values[positions[i]] = value;
         }

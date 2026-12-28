@@ -240,7 +240,7 @@ void Emitter::specializeHandoff(const Value& value, const RuntimeNode& site,
 }
 
 Normal Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env,
-                             bool tail) {
+                             bool tail, bool terminal) {
     const auto& fn = closure.source;
     const auto& loc = node->loc;
     if (base(fn->type)->args.size() != node->args.size())
@@ -257,7 +257,11 @@ Normal Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& nod
     llvm::SaveAndRestore site(specializationSite, RuntimeNode{});
     auto incoming = owners;
     Env local{closure.captures};
-    auto value = selectClauses(fn->clauses, inputs, local, {}, node->type, fn->loc);
+    Normal value;
+    if (tail && terminal && owners.empty())
+        clauses(fn->clauses, inputs, local, FunctionClause);
+    else
+        value = selectClauses(fn->clauses, inputs, local, {}, node->type, fn->loc);
     applying.erase(fn.get());
     if (owners != incoming)
         reject(loc, "local callback changed the caller's cleanup obligations");
@@ -275,6 +279,22 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
             if (item->stack || item->gc || resourceBoundary(item->type))
                 reject(item->loc, "local callback requires a resource or placement contract");
         });
+        // A generated fun(X) -> next(X) end can share both the checked
+        // callee and the same normalized switch as a named continuation.
+        if (node->text == "maybe" && node->captures.empty() && node->clauses.size() == 1) {
+            auto& row = node->clauses.front();
+            auto& pat = row.patterns.front();
+            auto& call = row.body.front();
+            if (row.body.size() == 1 && pat->op == Op::Var && pat->binding &&
+                call->op == Op::Call && call->target && !call->target->external &&
+                call->args.size() == 1 && call->args[0]->op == Op::Var &&
+                call->args[0]->binding == pat->binding) {
+                Value ref{Value::Callback};
+                ref.type = node->type;
+                ref.callback = &*call->target;
+                return ref;
+            }
+        }
         auto closure = std::make_shared<LocalClosure>();
         closure->source = node;
         for (auto binding : node->captures) {
@@ -314,7 +334,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
             return {};
         auto& ref = *operand;
         if (ref.kind == Value::Callback && ref.closure)
-            return applyClosure(*ref.closure, node, env, tailCall);
+            return applyClosure(*ref.closure, node, env, tailCall, terminal);
         if (ref.kind != Value::Callback || !ref.callback || ref.callback->external)
             reject(loc, "requires a known, capture-free callback target");
         // This call descriptor is local to emission. The callee expression
@@ -327,7 +347,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         direct->args.erase(direct->args.begin());
         // A top-level Apply uses the ordinary call's transfer checks. An
         // expanded caller has already performed its own tail cleanup.
-        direct->tail = tailCall && !specialized();
+        direct->tail = tailCall && (!specialized() || (terminal && owners.empty()));
         callSite = std::move(direct);
     }
     if (callSite->op != Op::Call || !callSite->target || callSite->target->external ||
@@ -395,7 +415,8 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
             specializeHandoff(inputs[i], callSite->args[i], name, i + 1);
     }
     prepareCallback(inputs, tailCall && !resources, loc);
-    if (!expanding.insert(key).second)
+    auto expansion = std::pair{key, node->valueId};
+    if (!expanding.insert(expansion).second)
         reject(loc, "recursive callback specialization requires a callable ABI");
     ++specializedCalls;
     llvm::SaveAndRestore tail(callbackTail, tailCall && !resources);
@@ -407,7 +428,9 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         inputs[1].callback) {
         if (auto tag = standardBind(fn))
             bind = bindPlan(callSite, fn.clauses, fn.inputs[0], fn.output, *tag,
-                            *inputs[1].callback, "hkt");
+                            *inputs[1].callback,
+                            callSite->args[1]->op == Op::Lambda &&
+                                    callSite->args[1]->text == "maybe" ? "maybe" : "hkt");
     }
 
     // Carry the client site through simple forwarding wrappers only. A bind
@@ -423,10 +446,19 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     auto incoming = owners;
     const auto& outputType = tupleScope && contains(fn.output, K::Var) ? callSite->type : fn.output;
     Env fresh;
-    auto result = bind ? lowerBind(*bind, inputs, {}, false)
-                       : selectClauses(fn.clauses, inputs, fresh, {}, outputType, fn.loc,
-                                       FunctionClause, first);
-    expanding.erase(key);
+    // Preserve the actual return edge through every static forwarding
+    // layer. Otherwise a final call in the callback gets an unnecessary
+    // result slot, load, tag test and store back to the caller's slot.
+    bool finishHere = terminal && tailCall && !resources && !tupleScope && owners.empty();
+    Normal result;
+    if (bind)
+        result = lowerBind(*bind, inputs, {}, finishHere);
+    else if (finishHere)
+        clauses(fn.clauses, inputs, fresh, FunctionClause);
+    else
+        result = selectClauses(fn.clauses, inputs, fresh, {}, outputType, fn.loc, FunctionClause,
+                               first);
+    expanding.erase(expansion);
     if (!resources && owners != incoming)
         reject(loc, "callback specialization changed the caller's cleanup obligations");
     // A callable argument can be substituted at the use site without

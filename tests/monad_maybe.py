@@ -1,0 +1,181 @@
+"""PM25, PM26, PM29. Select one named Monad per lexical maybe layer."""
+
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from frontend_cases import executable
+from monad_fixtures import MONAD, RESULT
+
+
+EBI = executable(sys.argv[1])
+BASE = RESULT.replace("-export(", "-export_ebi(")
+CAPABLE = BASE.replace("bind/2]", "bind/2, fail/1]") + """
+-spec fail(atom()) -> result(A).
+fail(Reason) -> {error, Reason}.
+"""
+HEADER = """-module(step).
+-export([run/1]).
+-record(r, {t :: i32(), other :: i32()}).
+-spec fetch(i32()) -> result:result(i32()).
+fetch(0) -> {error, missing};
+fetch(N) -> {ok, N}.
+-spec save(i32()) -> result:result(boolean()).
+save(X) -> {ok, X > 0}.
+-spec pair(i32()) -> result:result({i32(), i32()}).
+pair(X) -> {ok, {X, X}}.
+-spec other(i32()) -> second:result(i32()).
+other(I) -> {ok, I}.
+-spec valid(i32()) -> boolean().
+valid(I) -> I =/= 0.
+"""
+LIBRARY = """-module(chain).
+-export_ebi([forward/2]).
+-spec choose(M(i32()), fun((i32()) -> M(B))) -> M(B) when M :: monad().
+choose(X, F) ->
+    maybe Y <- X, true ?= Y > 0, F(Y) end.
+-spec forward(N(i32()), fun((i32()) -> N(B))) -> N(B) when N :: monad().
+forward(X, F) -> choose(X, F).
+"""
+
+
+def run(file, *options, error=None):
+    process = subprocess.run([EBI, "check", file, *options], text=True, capture_output=True,
+                             timeout=30)
+    if error is None:
+        assert process.returncode == 0, (file.read_text(), process.stderr)
+        return process.stdout
+    assert process.returncode == 1 and error in process.stderr, (file.read_text(), process.stderr)
+    return process.stderr
+
+
+def step(body, error=None, *, output="result:result(boolean())", extra="", args=()):
+    source = root / "step.ebi"
+    source.write_text(HEADER + extra + f"-spec run(i32()) -> {output}.\nrun(I) ->\n    {body}.\n")
+    result = run(source, "--dump-runtime", *args, error=error)
+    if error:
+        return result
+    return result.split("  function step:run/1 ", 1)[1].split("\n  function ", 1)[0]
+
+
+def selection():
+    for op in ("?=", "<-"):
+        for body in (f"X {op} fetch(I), save(X)",
+                     f"Y <- I, X {op} fetch(Y), save(X)",
+                     f"X {op} fetch(I), Y <- X, save(Y)",
+                     f"X {op} fetch(I), X ?= X, save(X)",
+                     f"{{A, B}} {op} pair(I), save(A)",
+                     f"I {op} fetch(I), save(I)" if op == "<-" else
+                     f"X {op} fetch(I), X := X, save(X)"):
+            dump = step(f"maybe {body} end")
+            assert dump.count(" lambda ") == 1 and "call fail" not in dump, dump
+    for op in ("?=", "<-"):
+        step(f"maybe X {op} fetch(I) end", "E_MONAD_TAIL")
+        step(f"maybe X {op} fetch(I), true ?= valid(X) end", "E_MONAD_TAIL")
+        step(f"maybe X {op} fetch(I), X end", "E_MONAD_RESULT", output="i32()")
+        step(f"maybe X {op} fetch(I), Y <- other(X), save(Y) end", "E_HKT_MISMATCH")
+        step(f"maybe X {op} fetch(I), other(X) end", "E_HKT_MISMATCH")
+        step(f"maybe X {op} fetch(I), save(X) end", "E_HKT_MISMATCH",
+             output="second:result(boolean())")
+    step("maybe {ok, X} ?= fetch(I), save(X) end", "incompatible pattern")
+    step("maybe X <- I, X end", "E_MONAD_CONTEXT", output="i32()")
+    step("maybe X <- I, save(X) end", "E_MONAD_CONTEXT")
+    step("maybe X <- {ok, I}, save(I) end", "E_MONAD_CONTEXT")
+    step("maybe fetch(I), X <- I, save(X) end", "E_MONAD_CONTEXT")
+    step("maybe X <- I, Y = fetch(X), save(I) end", "E_MONAD_CONTEXT")
+    plain = step("maybe true ?= valid(I), save(I) end", output="false | result:result(boolean())")
+    assert "lambda" not in plain and "case maybe" in plain
+    step("maybe {ok, X} ?= {ok, I} end", output="{ok, i32()}")
+    step("maybe X <- fetch(I), Y = maybe Z <- X, Z end, save(Y) end", "E_MONAD_CONTEXT")
+    step("maybe X <- fetch(I), Y = maybe Z ?= X, Z end, save(Y) end")
+    step("maybe X <- fetch(I), save(X) end, X", "unbound variable X")
+    step("maybe X <- fetch(I), F = fun() -> I := X, I end, save(F()) end",
+         "E_VERSION_BINDING")
+    step("maybe X <- fetch(I), I := X, save(I) end")
+    step("maybe X <- fetch(I), [Y || Y <- [X]], save(X) end")
+    step("maybe X <- nested(I), Y <- X, save(Y) end", extra="""
+-spec nested(i32()) -> result:result(result:result(i32())).
+nested(I) -> {ok, fetch(I)}.
+""")
+    step("maybe X <- case I of 0 -> fetch(I); _ -> other(I) end, save(X) end",
+         "E_HKT_MISMATCH")
+
+
+def fields():
+    r = "R = #r{t = I, other = 2}, "
+    bind = "R := R#r{t <- fetch(R#r.t)}"
+    plain = "R := R#r{t <- R#r.t}"
+    for body in (bind, "X <- fetch(I), " + plain, plain + ", X <- fetch(I)",
+                 "X <- I, " + bind):
+        dump = step(r + f"maybe {body}, save(R#r.t) end")
+        assert dump.count(" lambda ") == 1, dump
+    step(r + f"maybe {plain}, save(R#r.t) end", "E_MONAD_CONTEXT")
+    step(r + f"maybe {bind}, X <- other(I), save(X) end", "E_HKT_MISMATCH")
+    step(r + f"maybe true ?= valid(I), {bind}, save(R#r.t) end", "E_MONAD_FAIL")
+    step(r + bind + ", save(I)", "E_MAYBE_FIELD")
+    for bad in ("R#r{t <- I}", "R := #r{t <- I}", "R := R#r{t <- I, other = I}",
+                "S := R#r{t <- I}", "S = R#r{t <- I}"):
+        step(r + f"maybe {bad}, save(I) end", "E_MAYBE_FIELD")
+    step(r + "maybe R := R#r{t ?= I}, save(I) end", "expected '=', found '?='")
+    step(r + "maybe R := R#r{t <- save(I)}, save(I) end", "expected")
+
+
+def failure():
+    for body in ("I ?= fetch(I), save(I)", "{X, X} <- pair(I), save(X)",
+                 "true ?= valid(I), X <- fetch(I), save(X)",
+                 "X <- fetch(I), true <- valid(X), save(X)"):
+        message = step(f"maybe {body} end", "E_MONAD_FAIL")
+        assert "coverage not proved" in message or "uncovered input" in message, message
+        assert f"step.ebi:{HEADER.count(chr(10)) + 3}:" in message, message
+    step("R = fetch(I), maybe true ?= false, X <- R, save(X) end", "E_MONAD_FAIL")
+    result.write_text(CAPABLE)
+    for body in ("true ?= valid(I), X <- fetch(I), save(X)",
+                 "X <- fetch(I), true <- valid(X), save(X)",
+                 "I ?= fetch(I), save(I)", "{I, I} <- pair(I), save(I)",
+                 "true ?= false, X <- fetch(I), save(X)"):
+        dump = step(f"maybe {body} end")
+        assert dump.count("atom pattern_mismatch") == 1, dump
+
+
+def generic():
+    # A template with an unconstrained T has already chosen local matching.
+    plain = """-spec whole(T) -> T.
+whole(X) -> maybe V ?= X, V end.
+"""
+    step("whole(fetch(I))", output="result:result(i32())", extra=plain)
+    # Only the receiver is supplied by the result, never the payload.
+    wrap = """-spec wrap(T) -> M(T) when M :: monad().
+wrap(X) -> M:pure(X).
+"""
+    step("maybe X <- wrap(I), save(X) end", extra=wrap)
+    step("maybe X <- wrap(I), Y <- fetch(X), save(Y) end", extra=wrap)
+    step("maybe X <- wrap(I), X end", "E_HKT_AMBIGUOUS", output="i32()", extra=wrap)
+    library = root / "chain.ebi"
+    library.write_text(LIBRARY)
+    run(library, "--emit-interface", "-o", root / "pkg")
+    package = root / "pkg" / "chain.ebii"
+    data = package.read_bytes()
+    assert b'operation "N" fail/1' in data
+    library.unlink()
+    (root / "monad.ebi").unlink()
+    use = "chain:forward(fetch(I), fun save/1)"
+    include = ("-I", root / "pkg")
+    step(use, args=include)
+    package.write_bytes(data.replace(b'operation "N" fail/1', b'operation "N" void/1'))
+    step(use, "E_INTERFACE_CONTRACT", args=include)
+    package.write_bytes(data)
+    result.write_text(BASE)
+    step(use, "E_MONAD_FAIL", args=include)
+
+
+with TemporaryDirectory(prefix="ebi-monad-maybe-") as tmp:
+    root = Path(tmp)
+    (root / "monad.ebi").write_text(MONAD)
+    (root / "second.ebi").write_text(BASE.replace("-module(result)", "-module(second)"))
+    result = root / "result.ebi"
+    result.write_text(BASE)
+    selection()
+    fields()
+    failure()
+    generic()

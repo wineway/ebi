@@ -373,6 +373,15 @@ void checkImplementation(Program& p, const Module& m, const Behaviour& impl) {
 }
 } // namespace
 
+void requireMonadFail(Program& p, const Ty& head, const Loc& loc, const std::string& missing) {
+    auto f = p.lookup(head->module, {"fail", 1});
+    Signature expected{loc, {ty(K::Atom)}, applyConstructor(p, head, ty(K::Var, "$Failure"))};
+    if (!f || !f->sig || f->external || f->erased() || (!f->exported && !f->checkedExport) ||
+        !f->sig->output->application || !signaturesAgree(expected, *f->sig))
+        fail(loc, "E_MONAD_FAIL: " + missing + ", " + constructorName(head) +
+                      " requires a checked fail(atom()) -> M(A)");
+}
+
 bool owningApplicative(const Program& program) {
     auto source = program.modules.find("applicative");
     if (source == program.modules.end() || source->second.header || source->second.kinds.size() != 1)
@@ -936,6 +945,13 @@ Ty Checker::genericCall(const Node& e, Env& env, const Ty& hint) {
             fail(e->loc, "E_BEHAVIOUR: " + constructorName(head) + " does not implement " +
                              required + " required at " + decl.str());
     }
+    for (auto& [name, evidence] : e->target->failureRequirements) {
+        auto& head = heads.at(name);
+        if (head->module.empty())
+            current->failureRequirements.try_emplace(head->name, evidence);
+        else
+            requireMonadFail(program, head, evidence.first, evidence.second);
+    }
     auto sig = instantiateSignature(program, original, heads);
     if (e->op == Op::Ref) {
         auto t = function(sig.inputs, sig.output);
@@ -1050,9 +1066,13 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
     auto savedResults = std::move(originalResults);
     auto savedJoins = std::move(joinedTerms);
     auto guardDepth = inGuard, proofDepth = inProof;
+    auto callerMaybe = std::exchange(maybe, nullptr);
+    auto callerLimit = std::exchange(captureLimit, 0u);
     inGuard = inProof = 0;
     instanceStack.push_back(source);
     check(f);
+    captureLimit = callerLimit;
+    maybe = callerMaybe;
     instanceStack.pop_back();
     inGuard = guardDepth;
     inProof = proofDepth;

@@ -932,6 +932,8 @@ Ty Checker::sequence(const Nodes& body,Env& env,Ty expected) {
         if (proof)
             for (auto& arg : e->args)
                 arg->preserveEvaluation=!current->pure() && !arg->erased && !discardableArgument(arg);
+        if (last && maybe && maybe->tail==e && maybe->head)
+            checkMaybeResult(e,t);
         if (last) require(e,t,expected,env,!current->pure());
     }
     return t;
@@ -954,7 +956,10 @@ Ty Checker::lambda(const Node& e,Env& env,Ty hint) {
         for (auto& p : c.patterns)
             walk(p,[&](const Node& x){if (x->op==Op::Var) scope.bindings.erase(x->text);});
     auto savedLimit=captureLimit;
-    captureLimit=fresh;
+    if (e->continuation) {
+        if (maybe && maybe->expected && monadApplication(maybe->expected,e->loc))
+            result=maybe->expected;
+    } else captureLimit=fresh;
     auto output=clauses(e->clauses,inputs,scope,result,true);
     captureLimit=savedLimit;
     const bool declared = hint && hint->kind == K::Fun && !hint->args.empty();
@@ -1347,6 +1352,9 @@ Ty Checker::builtin(const Node& e,Env& env,Ty hint) {
 }
 
 Ty Checker::infer(const Node& e,Env& env,Ty hint) {
+    // A maybe input is synthesized once to select the operation. Reuse
+    // that judgment when it becomes the first argument of bind/2.
+    if (maybe && maybe->checked.erase(e)) return e->type;
     if (e->gc && (inGuard || inProof || current->pure() || current->erased()))
         fail(*e->gc,"E_GC_SITE: gc:hint/1 requires a runtime expression");
     if (e->stack && (inGuard || current->pure()))
@@ -1586,7 +1594,7 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
     case Op::Lambda: return lambda(e,env,hint);
     case Op::Block: return sequence(xs,env,hint);
     case Op::Case: {
-        if (scopedMatch(e)) return conditionalMatch(e,env,hint);
+        if (scopedMatch(e)) return maybeBlock(e,env,hint);
         auto input=infer(xs[0],env);
         if (xs[0]->arenaIntrinsic) {
             auto& handle=e->clauses.front().patterns.front()->args[1];

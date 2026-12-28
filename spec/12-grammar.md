@@ -51,11 +51,13 @@ Merge requirements from different declarations for the same target. The `-proof`
 ```ebnf
 FunctionBody ::= ((Expr | Version) ",")* Expr
 Version      ::= Var ":=" Expr
-MaybeExpr    ::= "maybe" ((MaybeItem | Version) ",")* MaybeItem "end"
+MaybeExpr    ::= "maybe" ((MaybeItem | Version | Bind | FieldBind) ",")* MaybeItem "end"
 MaybeItem    ::= Expr | Pattern "?=" Expr
+Bind         ::= Pattern "<-" Expr
+FieldBind    ::= Var ":=" Var "#" Atom "{" Atom "<-" Expr "}"
 ```
 
-`MaybeExpr` is an expression. Parse `Pattern` as an ordinary pattern. A `Version` can appear only in the nonfinal positions shown above. The single token `?=` has no intervening space and is valid only at the top level of the current block. The forms `?MODULE` and `?LINE` still parse as macros. The word `maybe` introduces a block only when the tokens can form one. Atoms, quoted names, and ordinary and qualified calls keep their existing meanings. When the opening tokens also fit an ordinary call or infix expression, prefer the existing interpretation if it completes the enclosing construct. Parenthesized expressions, operations following a unary operator, and subsequent items can all belong to the block. Leave any `end` required by the enclosing construct available to close it. Match nested blocks independently, as in `maybe (N), X = maybe (N) end, X end`. Write `'maybe'(N)` to require an ordinary call. The word `set` remains an ordinary name. Map types, patterns, and updates retain their uses of `:=`. For bindings, scope, and results, see [Chapter 1](01-syntax.md#versions).
+`MaybeExpr` is an expression. Parse `Pattern` as an ordinary pattern. A `Version` can appear only in the nonfinal positions shown above. The two variables in `FieldBind` must name the same binding. `Bind` and `FieldBind` require a [Monad context](02-types.md#conditional-match), in which a final `?=` is also invalid. `?=` is a single token valid only at the top level of the current block. The separate use of `<-` in a list comprehension is unchanged. The forms `?MODULE` and `?LINE` still parse as macros. The word `maybe` introduces a block only when the tokens can form one. Atoms, quoted names, and ordinary and qualified calls keep their existing meanings. When the opening tokens also fit an ordinary call or infix expression, prefer the existing interpretation if it completes the enclosing construct. Parenthesized expressions, operations following a unary operator, and subsequent items can all belong to the block. Leave any `end` required by the enclosing construct available to close it. Match nested blocks independently, as in `maybe (N), X = maybe (N) end, X end`. Write `'maybe'(N)` to require an ordinary call. The word `set` remains an ordinary name. Map types, patterns, and updates retain their uses of `:=`. For bindings, scope, and results, see [Chapter 1](01-syntax.md#versions).
 
 ## Type applications and resource modes
 

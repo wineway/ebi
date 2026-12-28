@@ -46,7 +46,7 @@ configure_file(cmake/config.hpp.in generated/ebi/config.hpp @ONLY)
 add_library(ebi_core STATIC
     src/process.cpp src/lexer.cpp src/parser.cpp src/program.cpp
     src/types.cpp src/map_types.cpp src/checker.cpp src/comparisons.cpp
-    src/patterns.cpp src/pattern_coverage.cpp src/conditional.cpp
+    src/patterns.cpp src/pattern_coverage.cpp src/conditional.cpp src/maybe.cpp
     src/verification.cpp src/rocq.cpp src/rocq_pure.cpp src/rocq_memory.cpp src/rocq_storage.cpp src/rocq_process.cpp
     src/rocq_vectors.cpp src/rocq_tuples.cpp src/rocq_model.cpp src/rocq_families.cpp src/rocq_payload.cpp
     src/rocq_laws.cpp src/rocq_tuple_all.cpp

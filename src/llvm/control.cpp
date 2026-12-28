@@ -859,8 +859,12 @@ void Emitter::emitTail(const RuntimeNode& tail, Env& env) {
     bool tailCall = tail->op == Op::Call && tail->target && tail->tail && !tail->target->external &&
                     !listLookups.contains({tail->target->module, tail->target->key}) &&
                     !inlineBodies.contains({tail->target->module, tail->target->key});
-    if (tailCall || (tail->op == Op::Apply && tail->tail)) {
+    bool expand = tail->op == Op::Call && tail->target && tail->tail &&
+                  inlineBodies.contains({tail->target->module, tail->target->key});
+    if (tailCall || expand || (tail->op == Op::Apply && tail->tail)) {
         return bindOperands(tail->args, env, [&](Env& local) {
+            if (expand)
+                reportOperation(tail, true);
             auto result = tailCall ? directCall(tail, target(tail), local, true)
                                    : emitCallback(tail, local, true);
             if (result) {

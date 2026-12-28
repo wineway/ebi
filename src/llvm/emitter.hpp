@@ -215,7 +215,9 @@ class Emitter {
     std::map<KeyedFunction, const RuntimeFunction*> inlineBodies;
     std::set<KeyedFunction> tupleBodies;
     bool tupleScope{};
-    std::set<KeyedFunction> expanding;
+    // Nested continuation steps may use the same concrete bind/2. Only
+    // re-entry through the same checked call site closes a static cycle.
+    std::set<std::pair<KeyedFunction, unsigned>> expanding;
     std::set<const RuntimeExpr*> applying;
     bool specialized() const { return !expanding.empty() || !applying.empty(); }
     const FunctionContract* innerContract{};
@@ -407,7 +409,8 @@ class Emitter {
     Normal listLookup(const RuntimeNode& node, Env& env);
     std::optional<Value> emitCallback(const RuntimeNode& node, Env& env, bool terminal);
     Normal callback(const RuntimeNode& node, Env& env) { return emitCallback(node, env, false); }
-    Normal applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env, bool tail);
+    Normal applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env, bool tail,
+                        bool terminal);
     void prepareCallback(const Values& inputs, bool tail, const Loc& loc);
     // An empty result means the call has already transferred control.
     std::optional<Value> directCall(const RuntimeNode& node, const Definition& callee, Env& env,

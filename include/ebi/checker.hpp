@@ -47,6 +47,22 @@ class Checker {
     static bool scopedMatch(const Node& x) {
         return x && x->op==Op::Case && (x->text=="maybe" || x->text=="?=");
     }
+    struct MaybeContext {
+        Ty head, expected;
+        Loc selected;
+        std::optional<Loc> arrow;
+        Node tail;
+        std::set<Node> checked;
+    };
+    MaybeContext* maybe{};
+    Ty maybeBlock(const Node& e, Env& outer, const Ty& hint);
+    Ty maybeStatement(const Node& e, Env& env, const Ty& hint);
+    Ty monadApplication(const Ty& type, const Loc& at) const;
+    void selectMonad(const Ty& application, const Loc& at);
+    void maybeOperation(const Node& call, const std::string& missing = {});
+    void maybeFailure(const Node& e, const std::string& missing);
+    Ty maybeStepHint(const Node& input) const;
+    void checkMaybeResult(const Node& e, const Ty& result);
     Ty conditionalMatch(const Node& e, Env& env, const Ty& hint);
     Subst solutions;
     int inGuard{}, inProof{};

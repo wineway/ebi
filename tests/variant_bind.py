@@ -124,6 +124,34 @@ def recursive_calls(host, src):
         probe = out / source.name
         probe.write_text(body)
         host.run(host.ebi, "check", probe)
+        # The specialized invoke body no longer needs a returning adapter.
+        # Check the actual backedge before a deep run, even without LLVM
+        # optimizations or optional inlining.
+        host.run(host.ebi, "build", probe, "-O0", "--no-inline", "--emit-llvm", "-o", out)
+        ir = (out / f"{module}.before.ll").read_text()
+        if name == "direct":
+            check(ir.count("br label %loop") >= 2 and "call i32 @ebi_" not in ir, ir)
+        else:
+            check(ir.count("musttail call i32 @ebi_14_bind_recursive_") == 2, ir)
+        library = out / "tail.so"
+        host.run(host.cxx, "-shared", "-Wl,-z,defs", out / f"{module}.o", "-o", library)
+        run = c.CDLL(str(library)).ebi_14_bind_recursive_run_1
+        run.argtypes, run.restype = [c.POINTER(c.c_uint8), c.c_int32], c.c_int32
+        for value in (-1, 0, 1, 1000000, 1000001):
+            result = c.c_uint8(42)
+            status = run(c.byref(result), value)
+            expected = value >= 0 and (name == "direct" or value % 2 == 0)
+            check(not status and result.value == expected, (name, value, status, result.value))
+    # A callback that actually changes arity on the cycle must still fail.
+    for name, body in (("both", mutual), ("mixed", mixed)):
+        out = host.out / "cycles" / f"incompatible-{name}"
+        out.mkdir(exist_ok=True, parents=True)
+        probe = out / source.name
+        probe.write_text(body.replace("fun other/1", "fun(X) -> other(X, true) end")
+                         .replace("other(i32())", "other(i32(), boolean())")
+                         .replace("other(0)", "other(0, _)").replace("other(I)", "other(I, _)")
+                         .replace("other(_)", "other(_, _)"))
+        host.run(host.ebi, "check", probe)
         error = host.run(host.ebi, "build", probe, "-o", out, error="E_LLVM_UNSUPPORTED")
         check("recursive tail transfer requires a compatible ABI" in error, error)
         (out / "diagnostic.txt").write_text(error)
@@ -154,7 +182,10 @@ def snapshots(abi, module, runtime, enabled):
         symbol = f"ebi_{len(module)}_{module}_{name}_{arity}"
         rows = [row for row in binds if row["function"] == symbol]
         body = runtime.split(f"  function {module}:{name}/{arity} ", 1)[1].split("\n  function ", 1)[0]
-        pattern = {"case": " case :: ", "maybe": " case maybe :: ", "hkt": " call "}[form]
+        # bind_events uses a registered Result. bind_values joins none
+        # with a named branch, so R retains an ordinary structural type.
+        maybe = " call " if module == EVENTS else " case maybe :: "
+        pattern = {"case": " case :: ", "maybe": maybe, "hkt": " call "}[form]
         for row in rows:
             node = row["normalized"]
             value = f' value={row["value_id"]} '

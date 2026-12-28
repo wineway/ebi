@@ -236,7 +236,7 @@ class Parser {
                 item = node(Op::Match, op.loc, op.text, {item, expr()});
                 if (!is(","))
                     fail(op.loc, "E_VERSION_POSITION: a version binding needs a following expression");
-            } else if (is("?=")) {
+            } else if (is("?=") || (conditional && is("<-"))) {
                 auto op = take();
                 if (!conditional)
                     fail(op.loc, "E_MAYBE_POSITION: conditional matching requires a maybe body");
@@ -268,7 +268,7 @@ class Parser {
                 // and after. They neither open nor terminate an expression.
                 if (isAtom(i) && (is("#",i-1) || is(".",i-1) || is(":",i-1)))
                     continue;
-                if ((token("?=") && first) || token("else")) return true;
+                if (((token("?=") || token("<-")) && first) || token("else")) return true;
                 if (token("end")) {
                     for (size_t n=1; n<=choices.openBlocks(); ++n)
                         if (!is("end",i+n)) return {};
@@ -311,19 +311,39 @@ class Parser {
         if (is("else")) fail(peek().loc, "E_MAYBE_ELSE: maybe does not support else");
         need("end");
 
-        // Build the ordinary case tree from the end. A mismatch returns
-        // the whole scrutinee, with no second call and no result wrapper.
+        // Keep the operator, source scope and final position on each edge.
+        // Type checking selects local matching or a checked bind/2. A local
+        // mismatch returns the whole scrutinee without evaluating it again.
         Nodes rest;
         unsigned nesting = 0;
         for (auto& item : items | std::views::reverse) {
-            if (item->op != Op::Match || item->text != "?=") {
+            auto step = MaybeStep::None;
+            if (item->op == Op::Match) {
+                if (item->text == "?=") step = MaybeStep::Match;
+                if (item->text == "<-") step = MaybeStep::Bind;
+                if (item->text == ":=") {
+                    auto use = recordUses.find(item->args[1].get());
+                    if (use != recordUses.end() && use->second.arrow) {
+                        auto& record = use->second;
+                        auto& base = item->args[1]->args.front();
+                        if (!record.hasBase || record.fields.size() != 1 ||
+                            base->op != Op::Var || base->text != item->args.front()->text)
+                            fail(*record.arrow,"E_MAYBE_FIELD: expected R := R#record{field <- E}");
+                        record.versionBinding = true;
+                        step = MaybeStep::Field;
+                    }
+                }
+            }
+            if (step == MaybeStep::None) {
                 rest.push_back(item);
                 continue;
             }
             if (++nesting + depth > 512) fail(item->loc, "syntax nesting limit exceeded");
             auto& at = item->loc;
-            auto pattern = item->args[0];
-            auto branch = node(Op::Case, at, "?=", {item->args[1]});
+            auto pattern = step == MaybeStep::Field ? node(Op::Var, at, "_") : item->args[0];
+            auto branch = node(Op::Case, at, "?=", {step == MaybeStep::Field ? item : item->args[1]});
+            branch->maybeStep = step;
+            branch->finalStep = rest.empty();
             if (rest.empty()) {
                 auto whole = freshName();
                 pattern = node(Op::Match, at, "=", {pattern, node(Op::Var, at, whole)});
@@ -406,7 +426,8 @@ class Parser {
                     auto id=name();
                     if (!seen.insert(id.text).second)
                         fail(id.loc,"E_RECORD_FIELD: repeated field "+id.text);
-                    need("=");
+                    if (is("<-")) syntax.arrow = take().loc;
+                    else need("=");
                     syntax.fields.push_back(id);
                     result->args.push_back(expr());
                 } while (eat(","));

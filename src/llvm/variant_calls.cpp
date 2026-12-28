@@ -249,8 +249,21 @@ void Emitter::planCalls() {
                 continue;
             }
             bool native = boundary || retained(fn);
-            if (!native && (tupleBodies.contains(key) || inlineCallbackBody(fn) ||
-                            callableUses.contains(key) || expandProducer(key, fn)))
+            // The reason passed to a checked fail/1 is a local atom. It
+            // needs no public atom ABI or runtime constructor dictionary.
+            bool atomOperation = fn.output->application && fn.inputs.size() == 1 &&
+                                 fn.inputs[0]->kind == K::Atom && !mayParkHere(fn);
+            // A generic identity or forwarder can also receive an entire
+            // named status (including its atom reason). Keep this value in
+            // local SSA if the target has no private storage ABI for it.
+            bool localInput = fn.instance && !mayParkHere(fn) &&
+                              std::ranges::any_of(fn.inputs, [&](const Ty& type) {
+                                  return type->application && type->kind == K::Union &&
+                                         !variantLayout(type, fn.loc);
+                              });
+            if (!native && (atomOperation || localInput || tupleBodies.contains(key) ||
+                            inlineCallbackBody(fn) || callableUses.contains(key) ||
+                            expandProducer(key, fn)))
                 inlineBodies.emplace(key, &fn);
             else
                 declare(module, fn);

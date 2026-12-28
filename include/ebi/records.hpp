@@ -10,6 +10,8 @@ struct RecordSyntax {
     bool hasBase{};
     std::optional<Token> projection;
     std::vector<Token> fields;
+    std::optional<Loc> arrow;
+    bool versionBinding{};
 };
 // A field index in the expanded tuple. Slot zero is the record tag.
 // Only record expansion supplies this provenance, never a raw element/2.

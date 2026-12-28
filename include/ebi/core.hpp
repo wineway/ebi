@@ -17,6 +17,9 @@ enum class Op {
     Segment, Unary, BinaryOp, Match, Call, Apply, Ref, Lambda, Case, If,
     Receive, Try, Catch, Block, Comprehension, Generate
 };
+// Match, Bind and Field are unresolved source statements. A checked
+// template retains the decision to match locally across specialization.
+enum class MaybeStep { None, Match, Bind, Field, Local, Shadow };
 struct Expr;
 struct Function;
 struct Signature;
@@ -87,6 +90,8 @@ struct Expr {
     std::string versionOf;
     // Source projection or single-field update, kept across template copies.
     std::shared_ptr<const RecordFieldAccess> recordField;
+    MaybeStep maybeStep{};
+    bool finalStep{}, continuation{};
 };
 inline Node node(Op op, const Loc& loc, std::string text = {}, Nodes args = {}) {
     return std::make_shared<Expr>(op, loc, std::move(text), std::move(args));
@@ -139,6 +144,8 @@ struct Function {
     std::optional<Signature> sourceSig;
     bool checkedExport{};
     std::map<std::string, std::vector<Loc>> explicitRequirements, requirements;
+    // Additional capabilities inferred at refutable generic patterns.
+    std::map<std::string, std::pair<Loc, std::string>> failureRequirements;
     std::shared_ptr<const CallbackContract> callbacks;
     std::shared_ptr<const FunctionContract> contract;
     std::shared_ptr<const EffectSummary> effects;
