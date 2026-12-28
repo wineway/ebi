@@ -436,7 +436,8 @@ class Emitter {
     void closureFields(Value& value);
     void captureFields(LocalClosure& closure);
     Value joinClosures(const Values& values, const std::vector<Block*>& exits, const Loc& loc);
-    Normal applyChoice(const Value& receiver, const RuntimeNode& node, const Values& inputs);
+    Normal applyChoice(const Value& receiver, const RuntimeNode& node, const Values& inputs,
+                       bool tail, bool terminal);
     Normal applyClosure(const Value& receiver, const RuntimeNode& node, const Values& inputs,
                         bool tail, bool terminal);
     void prepareCallback(const Values& inputs, bool tail, const Loc& loc);

@@ -4,7 +4,7 @@
          before_entry/1, make_late/1, chain/1, delayed_run/1, fields/1,
          factories/1, factory_read/1, factory_take/1, factory_borrow/1,
          selected/2, skipped/2, read_or_write/2, delivery/2, selected_owner/2,
-         joined/2, alternative/2, published/2]).
+         joined/2, alternative/2, published/2, named/1, argument/1, repeated/1]).
 -type cell() :: ebi_heap:cell(u32()).
 -type cb() :: fun(() -> u32()).
 
@@ -301,3 +301,48 @@ published(B,N) ->
         false -> F = fun() -> ebi_heap:take(D) end, ok
     end,
     F().
+
+-spec second() -> u32().
+second() -> 21.
+
+-spec named(u32()) -> u32().
+named(N) ->
+    {ok,C} = heap:new(N),
+    F = case N of
+        0 -> fun other/0;
+        1 -> fun second/0;
+        42 -> fun() -> ebi_heap:take(C) end;
+        _ -> fun other/0
+    end,
+    relay(F).
+
+-spec identity(u32()) -> u32().
+identity(X) -> X.
+
+-spec compare(u32()) -> fun((u32()) -> u32()).
+compare(N) -> fun(V) -> N = V, other() end.
+
+-spec argument(u32()) -> u32().
+argument(N) ->
+    {ok,C} = heap:new(N),
+    F = case N of
+        0 -> fun identity/1;
+        _ -> compare(N)
+    end,
+    F(ebi_heap:take(C)).
+
+-spec drain(unique({ok,cell()})) -> u32().
+drain({ok,C}) -> ebi_heap:take(C).
+
+-spec drain_alt(unique({ok,cell()})) -> u32().
+drain_alt({ok,C}) -> N = ebi_heap:load(C), N = ebi_heap:take(C), N.
+
+-spec repeated(u32()) -> u32().
+repeated(N) ->
+    {ok,C} = heap:new(N),
+    F = case N of
+        0 -> fun drain/1;
+        1 -> fun drain/1;
+        _ -> fun drain_alt/1
+    end,
+    F({ok,C}).

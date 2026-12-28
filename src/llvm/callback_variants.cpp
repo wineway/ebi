@@ -368,7 +368,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
             auto inputs = operands(llvm::ArrayRef(node->args).drop_front(), env);
             if (!inputs)
                 return {};
-            return ref.callbackChoice() ? applyChoice(ref, node, *inputs)
+            return ref.callbackChoice() ? applyChoice(ref, node, *inputs, tailCall, terminal)
                                         : applyClosure(ref, node, *inputs, tailCall, terminal);
         }
         if (ref.kind != Value::Callback || !ref.callback || ref.callback->external)

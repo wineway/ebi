@@ -3,6 +3,7 @@
 #include "emitter.hpp"
 
 #include <algorithm>
+#include <variant>
 
 namespace ebi::aot {
 
@@ -113,21 +114,30 @@ void Emitter::captureFields(LocalClosure& closure) {
 }
 
 // Different local targets can meet without a function-pointer ABI. Keep
-// one column per checked lambda, using inert captures on all other edges.
+// one column per checked target, using inert captures on all other edges.
 // In particular, either arm of a delayed fail/1 can return a different job.
 Value Emitter::joinClosures(const Values& values, const std::vector<Block*>& exits,
                             const Loc& loc) {
-    std::map<const RuntimeExpr*, unsigned> indices;
+    using Target = std::variant<const RuntimeExpr*, KeyedFunction>;
+    std::map<Target, unsigned> indices;
     std::vector<Values> columns;
     auto* choice = b.CreatePHI(b.getInt32Ty(), values.size(), "closure.target");
     Ty type;
     for (size_t i = 0; i < values.size(); ++i) {
         auto add = [&](const Value& value) {
-            if (!value.closure)
-                reject(loc, "cannot merge different local callback targets with named references");
+            Target target;
+            if (value.closure)
+                target = value.closure->source.get();
+            else if (value.callback && !value.callback->external) {
+                KeyedFunction key{value.callback->module, value.callback->key};
+                if (waiters.contains(key))
+                    reject(loc, "cannot preserve a selected callback across suspension");
+                target = std::move(key);
+            } else
+                reject(loc, "requires a checked callback target");
             if (!type)
                 type = value.type;
-            auto [it, added] = indices.try_emplace(value.closure->source.get(), columns.size());
+            auto [it, added] = indices.try_emplace(std::move(target), columns.size());
             if (added)
                 columns.emplace_back(values.size(), Value{Value::Callback});
             columns[it->second][i] = value;
@@ -154,7 +164,8 @@ Value Emitter::joinClosures(const Values& values, const std::vector<Block*>& exi
     return result;
 }
 
-Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, const Values& inputs) {
+Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, const Values& inputs,
+                            bool tail, bool terminal) {
     auto* join = block("closure.join");
     auto* first = block("closure.arm");
     auto* select = b.CreateSwitch(receiver.data, first, receiver.fields.size() - 1);
@@ -168,7 +179,24 @@ Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, cons
             select->addCase(b.getInt32(i), arm);
         b.SetInsertPoint(arm);
         owners = incoming;
-        auto value = applyClosure(receiver.fields[i], node, inputs, false, false);
+        auto& selected = receiver.fields[i];
+        Normal value;
+        if (selected.closure) {
+            value = applyClosure(selected, node, inputs, tail, terminal);
+        } else {
+            // Reuse the checked direct call path. Its operands have
+            // already run before the switch, even on an exceptional edge.
+            // A tail arm must be allowed to branch back or forward the
+            // caller slot without passing through a returning adapter.
+            auto call = std::make_shared<RuntimeExpr>(*node);
+            Env ready;
+            for (size_t j = 0; j < call->args.size(); ++j) {
+                auto& operand = call->args[j];
+                operand = std::make_shared<RuntimeExpr>(*operand);
+                ready.evaluated.emplace(operand.get(), j ? inputs.at(j - 1) : selected);
+            }
+            value = emitCallback(call, ready, terminal);
+        }
         if (value) {
             paths.push_back(owners);
             exits.push_back(b.GetInsertBlock());

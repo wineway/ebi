@@ -7,7 +7,8 @@ Entry ebi_8_captures_reader_1, ebi_8_captures_writer_1, ebi_8_captures_keep_take
     ebi_8_captures_chain_1, ebi_8_captures_delayed_run_1, ebi_8_captures_fields_1,
     ebi_8_captures_temporary_1, ebi_8_captures_before_entry_1, ebi_8_captures_make_late_1,
     ebi_8_captures_factories_1, ebi_8_captures_factory_read_1, ebi_8_captures_factory_take_1,
-    ebi_8_captures_factory_borrow_1;
+    ebi_8_captures_factory_borrow_1, ebi_8_captures_named_1, ebi_8_captures_argument_1,
+    ebi_8_captures_repeated_1;
 int32_t ebi_8_captures_mixed_2(Word*, Context*, uint8_t, Word);
 int32_t ebi_8_captures_conditional_2(Word*, Context*, uint8_t, Word);
 using Branch = int32_t(Word*, Context*, uint8_t, Word);
@@ -25,7 +26,16 @@ int main(int argc, char** argv) {
     fault(ebi_8_captures_deferred_1, EBI_RT_TEST_CELL_TAKE, trap);
     fault(ebi_8_captures_factory_read_1, EBI_RT_TEST_CELL_LOAD, trap);
     fault(ebi_8_captures_factory_take_1, EBI_RT_TEST_CELL_TAKE, trap);
+    fault(ebi_8_captures_named_1, EBI_RT_TEST_CELL_TAKE, trap);
+    fault(ebi_8_captures_argument_1, EBI_RT_TEST_CELL_TAKE, trap);
     for (Word n : {0u, 1u, 42u, UINT32_MAX}) {
+        exercise(ebi_8_captures_named_1, {1, 0, 0, n == 42, n == 42 ? "" : "1"}, 0,
+                 n == 42  ? n
+                 : n == 1 ? 21
+                          : 17,
+                 n);
+        exercise(ebi_8_captures_argument_1, {1, 0, 0, 1, ""}, 0, n ? 17 : 0, n);
+        exercise(ebi_8_captures_repeated_1, {1, n > 1, 0, 1, ""}, 0, n, n);
         for (auto* fn :
              {ebi_8_captures_selected_2, ebi_8_captures_delivery_2, ebi_8_captures_published_2}) {
             exercise(fn, {2, 0, 0, 1, "2", 8}, 0, n, 1, n);

@@ -72,10 +72,28 @@ unsupported(F, I) -> F(I).
     check("bind_public.ebi:4:" in error and "fun(" in error, error)
     dynamic = src / "bind_dynamic.ebi"
     host.run(host.ebi, "check", dynamic)
-    error = host.run(host.ebi, "build", dynamic, "-o", host.out / "dynamic", error="E_LLVM_UNSUPPORTED")
-    if not frozen:
-        check("bind_dynamic.ebi:15:" in error and "known, capture-free callback target" in error, error)
-    (host.out / "dynamic.err").write_text(error)
+    if frozen:
+        error = host.run(host.ebi, "build", dynamic, "-o", host.out / "dynamic",
+                         error="E_LLVM_UNSUPPORTED")
+        (host.out / "dynamic.err").write_text(error)
+    else:
+        # The flag is dynamic, but both callback identities are checked.
+        # No public callback ABI or indirect call is needed.
+        for level in (0, 3):
+            out = host.out / "dynamic" / f"O{level}"
+            host.run(host.ebi, "build", dynamic, "--emit-llvm", f"-O{level}", "--no-inline",
+                     "-o", out)
+            for suffix in ("before.ll", "ll"):
+                ir = (out / f"bind_dynamic.{suffix}").read_text()
+                check(not re.search(r"\b(?:call|invoke)\b[^@\n]*%\S+\(", ir), suffix)
+            choose = scalar_library(host, out).ebi_12_bind_dynamic_choose_2
+            choose.argtypes = [c.POINTER(c.c_uint8), c.c_int32, c.c_int32]
+            choose.restype = c.c_int32
+            for flag, value in product((0, 1, -1), (-2**31, -1, 0, 1, 2**31 - 1)):
+                slot = c.c_uint8(42)
+                status = choose(c.byref(slot), flag, value)
+                expected = value < 0 if flag else value > 0
+                check(not status and slot.value == expected, (level, flag, value, status, slot.value))
     return src
 
 
@@ -118,7 +136,13 @@ def recursive_calls(host, src):
     direct = text.replace("not invoke", "invoke")
     mutual = text.replace("not invoke(fun run/1", "invoke(fun other/1")
     mixed = mutual.replace("invoke(fun run/1, I - 1)", "run(I - 1)")
-    for name, body in (("direct", direct), ("mutual", mutual), ("mixed", mixed)):
+    # The I=1 arm crosses to other/1. All larger I use the loop backedge.
+    selected = direct.replace("-> invoke(fun run/1, I - 1);",
+                              "-> F = case I of 1 -> fun other/1; _ -> fun run/1 end, "
+                              "invoke(F, I - 1);", 1)
+    local = selected.replace("fun run/1 end", "fun(V) -> run(V) end end")
+    for name, body in (("direct", direct), ("mutual", mutual), ("mixed", mixed),
+                       ("selected", selected), ("local", local)):
         out = host.out / "cycles" / name
         out.mkdir(exist_ok=True, parents=True)
         probe = out / source.name
@@ -133,6 +157,8 @@ def recursive_calls(host, src):
             check(ir.count("br label %loop") >= 2 and "call i32 @ebi_" not in ir, ir)
         else:
             check(ir.count("musttail call i32 @ebi_14_bind_recursive_") == 2, ir)
+            if name in ("selected", "local"):
+                check(ir.count("br label %loop") >= 3, ir)
         library = out / "tail.so"
         host.run(host.cxx, "-shared", "-Wl,-z,defs", out / f"{module}.o", "-o", library)
         run = c.CDLL(str(library)).ebi_14_bind_recursive_run_1
@@ -141,6 +167,8 @@ def recursive_calls(host, src):
             result = c.c_uint8(42)
             status = run(c.byref(result), value)
             expected = value >= 0 and (name == "direct" or value % 2 == 0)
+            if name in ("selected", "local"):
+                expected = value == 0
             check(not status and result.value == expected, (name, value, status, result.value))
     # A callback that actually changes arity on the cycle must still fail.
     for name, body in (("both", mutual), ("mixed", mixed)):

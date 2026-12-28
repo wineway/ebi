@@ -102,19 +102,25 @@ def run(work):
     result = host.run(work / "probe", *atoms, "nested-alloc")
     check(result == "450 observations\n", result)
     # A closed selection stores an SSA discriminator and the selected
-    # captures. Only that lambda can run, even through derived ap. Inline
-    # the allocation from mark/1 to exercise an arm with local owners.
-    main.write_text(source.replace("4 -> bind_option:pure(above(0));",
-                                   "4 -> bind_option:pure(below(0));") + """
+    # captures. Only that target can run, even through derived ap. Test
+    # both a local owner and a named alternative with the same events.
+    for arm, body in [
+        ("bind_option:pure(below(0))", """
 -spec below(i32()) -> fun((i32()) -> boolean()).
 below(T) -> mark(1), fun(V) -> {ok,B} = heap:zalloc(3), ebi_mem:free(B), V < T end.
-""")
-    build("-O3", "--no-inline")
-    atoms = inspect(out, ("-O3", "--no-inline"))
-    host.link(work / "probe", out / "closures.o", work / "host.o",
-              flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
-    result = host.run(work / "probe", *atoms, "reverse")
-    check(result == "444 observations\n", result)
+"""),
+        ("mark(1), bind_option:pure(fun below/1)", """
+-spec below(i32()) -> boolean().
+below(V) -> mark(3), V < 0.
+"""),
+    ]:
+        main.write_text(source.replace("4 -> bind_option:pure(above(0));", f"4 -> {arm};") + body)
+        build("-O3", "--no-inline")
+        atoms = inspect(out, ("-O3", "--no-inline"))
+        host.link(work / "probe", out / "closures.o", work / "host.o",
+                  flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
+        result = host.run(work / "probe", *atoms, "reverse")
+        check(result == "444 observations\n", result)
     main.write_text(source)
     saved = inventory(out)
     # This switch also turns off the private layout for option_input/2.
@@ -126,12 +132,12 @@ below(T) -> mark(1), fun(V) -> {ok,B} = heap:zalloc(3), ebi_mem:free(B), V < T e
         ("wrap_result(Flag, T), result_input(Flag, I)",
          "bind_result:pure(fun above/1), result_input(Flag, I)", "type mismatch"),
         ("4 -> bind_option:pure(above(0));", "4 -> bind_option:pure(fun below/1);",
-         "cannot merge different local callback targets with named references"),
+         "cannot preserve a selected callback across suspension"),
     ]
     for old, new, reason in invalid:
         check(source.count(old) == 1, old)
         main.write_text(source.replace(old, new) +
-                        "\n-spec below(i32()) -> boolean().\nbelow(V) -> V < 0.\n")
+                        "\n-spec below(i32()) -> boolean().\nbelow(V) -> receive _ -> V < 0 end.\n")
         build("-O3", reject=reason)
         check(inventory(out) == saved, ("lost previous batch", reason))
     print("PASS callback type, storage, target and publication boundaries")

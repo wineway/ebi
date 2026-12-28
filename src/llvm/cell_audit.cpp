@@ -187,8 +187,15 @@ struct Trace {
             // A local choice has one checked expansion per possible
             // target. The arguments above are shared by all arms.
             Callable result;
-            for (auto* ref : receiver.bodies)
+            std::set<Expansions::key_type> named;
+            for (auto* ref : receiver.bodies) {
+                // Different occurrences of fun m:f/n denote one target.
+                // Lambdas retain distinct capture environments by site.
+                if (ref->op == Op::Ref && ref->target &&
+                    !named.emplace(ref->target->module, ref->target->key).second)
+                    continue;
                 result.merge(invoke(e, ref, receiver.fields, args, finalizer));
+            }
             return result;
         }
         if (e->op == Op::Tuple) {

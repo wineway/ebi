@@ -222,17 +222,12 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         if (std::ranges::any_of(values, [&](const Value& item) {
                 return item.callbackChoice() ||
                        (item.closure &&
-                        (!target->closure || item.closure->source != target->closure->source));
+                        (!target->closure || item.closure->source != target->closure->source)) ||
+                       (item.callback &&
+                        (!target->callback || item.callback->module != target->callback->module ||
+                         item.callback->key != target->callback->key));
             }))
             return joinClosures(values, exits, loc);
-        for (const auto& item : values) {
-            if (!item.callback)
-                continue;
-            if (!target->callback || !item.callback ||
-                target->callback->module != item.callback->module ||
-                target->callback->key != item.callback->key)
-                reject(loc, "requires a known, capture-free callback target");
-        }
         if (!target->closure || std::ranges::all_of(values, [&](const Value& item) {
                 return item.closure == target->closure;
             }))
