@@ -321,7 +321,8 @@ struct Requirements {
     }
 };
 
-bool refineInputs(const Clauses& clauses, Types& inputs, const Ty& output, const Types& parameters) {
+bool refineInputs(const Clauses& clauses, Types& inputs, const Ty& output,
+                  const Types& parameters) {
     Requirements requirements(inputs.size(), false);
     requirements.check(clauses, inputs, output);
     bool changed = false;

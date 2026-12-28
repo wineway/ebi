@@ -369,7 +369,8 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
             }
         }
         auto* status = llvm::dyn_cast<llvm::PHINode>(column->data);
-        if (status && owners.empty() && afterScopes.empty() && status->getNumIncomingValues() >= 2) {
+        if (status && owners.empty() && afterScopes.empty() &&
+            status->getNumIncomingValues() >= 2) {
             auto keys = knownStatuses(choices, outer, *status, atoms);
             if (!keys.empty()) {
                 auto* first = block("status.arm");
@@ -546,9 +547,8 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
             if (takes(callee.source.inputs[i]))
                 consumed.push_back({value, i, values.size() - 1});
             else
-                borrowed |= std::ranges::any_of(owners, [&](const auto& held) {
-                    return held.names(value.data);
-                });
+                borrowed |= std::ranges::any_of(
+                    owners, [&](const auto& held) { return held.names(value.data); });
         } else if (view(type) && value.kind == Value::View) {
             if (value.localSequence && !resultSlot)
                 reject(x->loc, "a numeric sequence temporary cannot outlive a tail transfer");

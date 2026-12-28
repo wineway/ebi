@@ -216,13 +216,15 @@ std::string closureContract(const Function& f) {
     const auto& c = *f.contract;
     std::ostringstream out;
     auto fields = [&](const std::vector<unsigned>& path) {
-        for (auto i : path) out << ".field(" << i + 1 << ")";
+        for (auto i : path)
+            out << ".field(" << i + 1 << ")";
     };
     if (c.callbacks) {
         for (const auto& [slot, modes] : c.callbacks->access) {
             out << "  access arg" << slot.parameter + 1;
             fields(slot.fields);
-            for (auto mode : modes) out << " " << callbackAccessName(mode);
+            for (auto mode : modes)
+                out << " " << callbackAccessName(mode);
             out << '\n';
         }
         for (const auto& [slot, n] : c.callbacks->calls) {
@@ -240,8 +242,8 @@ std::string closureContract(const Function& f) {
     }
     for (auto& result : c.closureResults) {
         out << "  environment result" << ownerPosition(result.path)
-            << " storage=unique invoke=" << permissionName(result.invocation)
-            << " from " << std::quoted(result.source) << ownerPosition(result.sourcePath) << '\n';
+            << " storage=unique invoke=" << permissionName(result.invocation) << " from "
+            << std::quoted(result.source) << ownerPosition(result.sourcePath) << '\n';
     }
     return out.str();
 }

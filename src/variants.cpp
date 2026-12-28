@@ -31,8 +31,8 @@ bool closedField(const Ty& type) {
     // The storage ABI still admits only its independently verified scalars.
     if (type->kind == K::Name) {
         auto value = base(type);
-        return heapCell(value) || (value->name == "buffer" &&
-                                   (value->module == "ebi_mem" || value->module == "ebi"));
+        return heapCell(value) ||
+               (value->name == "buffer" && (value->module == "ebi_mem" || value->module == "ebi"));
     }
     switch (type->kind) {
     case K::Literal:

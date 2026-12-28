@@ -321,9 +321,9 @@ void Emitter::planCalls() {
                                   return type->application && type->kind == K::Union &&
                                          !variantLayout(type, fn.loc);
                               });
-            if (!native && (atomOperation || localInput || tupleBodies.contains(key) ||
-                            inlineCallbackBody(fn) || callableUses.contains(key) ||
-                            expandProducer(key, fn)))
+            if (!native &&
+                (atomOperation || localInput || tupleBodies.contains(key) ||
+                 inlineCallbackBody(fn) || callableUses.contains(key) || expandProducer(key, fn)))
                 inlineBodies.emplace(key, &fn);
             else
                 declare(module, fn);

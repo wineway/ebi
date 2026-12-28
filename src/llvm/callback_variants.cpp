@@ -225,12 +225,13 @@ void Emitter::specializeHandoff(const Value& value, const RuntimeNode& site,
         };
         std::vector<Owner> moved;
         for (const auto& held : owners) {
-            if (!matches(held)) continue;
+            if (!matches(held))
+                continue;
             if (held.kind != value.kind || !value.data->getType()->isIntegerTy(64))
                 reject(site->loc, "specialization changed the handle representation");
             noteHandoff(held, site->loc, site->valueId,
-                        argument ? "specialized argument" : "specialized result",
-                        target, argument, path);
+                        argument ? "specialized argument" : "specialized result", target, argument,
+                        path);
             moved.push_back(held);
         }
         // A failure alternative can leave an inert payload column. It never
@@ -541,8 +542,8 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     else if (finishHere)
         clauses(fn.clauses, inputs, fresh, FunctionClause);
     else
-        result = selectClauses(fn.clauses, inputs, fresh, {}, outputType, fn.loc, FunctionClause,
-                               first);
+        result =
+            selectClauses(fn.clauses, inputs, fresh, {}, outputType, fn.loc, FunctionClause, first);
     specialization.expanding.erase(expansion);
     if (!resources && owners != incoming)
         reject(loc, "callback specialization changed the caller's cleanup obligations");

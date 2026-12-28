@@ -20,8 +20,8 @@ class Expansion {
     // A projection always uses the intrinsic, even if the module defines a
     // local element/2. Field positions include the tag in slot one.
     Node select(const Node& source, const RecordDecl& decl, size_t i, const Loc& loc) {
-        auto result = node(Op::Call, loc, "element",
-                           {node(Op::Int, loc, std::to_string(i + 2)), source});
+        auto result =
+            node(Op::Call, loc, "element", {node(Op::Int, loc, std::to_string(i + 2)), source});
         result->module = "erlang";
         result->recordField = fieldAccess(decl, i);
         return result;
@@ -36,7 +36,8 @@ class Expansion {
     }
     Node record(const Node& raw, const RecordSyntax& syntax, bool pattern, bool version) {
         if (syntax.arrow && !syntax.versionBinding)
-            fail(*syntax.arrow, "E_MAYBE_FIELD: a field binding requires a maybe version statement");
+            fail(*syntax.arrow,
+                 "E_MAYBE_FIELD: a field binding requires a maybe version statement");
         auto decl = module.records.find(syntax.name);
         if (decl == module.records.end())
             fail(raw->loc, "E_RECORD: unknown record #" + syntax.name);
@@ -81,14 +82,16 @@ class Expansion {
         bool reorder = !std::ranges::is_sorted(positions);
         // A returned owner needs its own binding before tuple construction.
         // Keep the base and call in source order regardless of field order.
-        bool step = version && base && positions.size() == 1 &&
-                    (syntax.arrow || raw->args[1]->op == Op::Call || uses.contains(raw->args[1].get()));
+        bool step =
+            version && base && positions.size() == 1 &&
+            (syntax.arrow || raw->args[1]->op == Op::Call || uses.contains(raw->args[1].get()));
         // Save the inherited projections while the base is still intact.
         // This is safe only for the compiler's static, effect-free reads.
         // Their holders are checked again when constructing the new tuple.
         if (step) {
             for (size_t i = 0; i < fields.size(); ++i) {
-                if (i == positions.front()) continue;
+                if (i == positions.front())
+                    continue;
                 auto field = select(std::make_shared<Expr>(*base), decl->second, i, raw->loc);
                 values[i] = bindOnce(field, before);
             }

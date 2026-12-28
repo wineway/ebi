@@ -120,7 +120,8 @@ bool discardableArgument(const Node& e) {
 }
 Ty callable(const Ty& t) {
     auto inner = t;
-    while (inner && modeType(inner)) inner = inner->args[0];
+    while (inner && modeType(inner))
+        inner = inner->args[0];
     return inner && inner->kind == K::Fun ? inner : t;
 }
 void freeTypes(const Ty& t,std::set<std::string>& vars) {
@@ -671,8 +672,8 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
     }
     // The outer access mode belongs to this argument, not to type
     // variables nested inside an aggregate or constructor application.
-    if (modeType(a) && a->name!="local" && a->name!="once")
-        return unify(formal,a->args[0],e,subst,env);
+    if (modeType(a) && a->name != "local" && a->name != "once")
+        return unify(formal, a->args[0], e, subst, env);
     if (formal->kind==K::Hkt && a->kind==K::Hkt) {
         if (formal->name!=a->name || formal->module!=a->module)
             fail(e->loc,"E_HKT_MISMATCH: expected "+show(formal)+", got "+show(a));
@@ -939,8 +940,8 @@ Ty Checker::sequence(const Nodes& body,Env& env,Ty expected) {
         if (proof)
             for (auto& arg : e->args)
                 arg->preserveEvaluation=!current->pure() && !arg->erased && !discardableArgument(arg);
-        if (last && maybe && maybe->tail==e && maybe->head)
-            checkMaybeResult(e,t);
+        if (last && maybe && maybe->tail == e && maybe->head)
+            checkMaybeResult(e, t);
         if (last) require(e,t,expected,env,!current->pure());
     }
     return t;
@@ -964,14 +965,15 @@ Ty Checker::lambda(const Node& e,Env& env,Ty hint) {
             walk(p,[&](const Node& x){if (x->op==Op::Var) scope.bindings.erase(x->text);});
     auto savedLimit=captureLimit;
     if (e->continuation) {
-        if (maybe && maybe->expected && monadApplication(maybe->expected,e->loc))
-            result=maybe->expected;
-    } else captureLimit=fresh;
+        if (maybe && maybe->expected && monadApplication(maybe->expected, e->loc))
+            result = maybe->expected;
+    } else
+        captureLimit = fresh;
     auto output=clauses(e->clauses,inputs,scope,result,true);
     captureLimit=savedLimit;
     const bool declared = hint && hint->kind == K::Fun && !hint->args.empty();
     for (auto& input : inputs) input = declared ? zonk(input) : inferredInput(zonk(input));
-    inferPayloadModes(e->clauses,inputs,zonk(output));
+    inferPayloadModes(e->clauses, inputs, zonk(output));
     return function(inputs,zonk(output));
 }
 
@@ -1362,9 +1364,11 @@ Ty Checker::builtin(const Node& e,Env& env,Ty hint) {
 Ty Checker::infer(const Node& e,Env& env,Ty hint) {
     // A maybe input is synthesized once to select the operation. Reuse
     // that judgment when it becomes the first argument of bind/2.
-    if (maybe && maybe->checked.erase(e)) return e->type;
-    if (maybe && (!hint || hint->kind==K::Var) && maybe->producers.contains(e))
-        if (auto selected=maybeStepHint(e)) hint=selected;
+    if (maybe && maybe->checked.erase(e))
+        return e->type;
+    if (maybe && (!hint || hint->kind == K::Var) && maybe->producers.contains(e))
+        if (auto selected = maybeStepHint(e))
+            hint = selected;
     if (e->gc && (inGuard || inProof || current->pure() || current->erased()))
         fail(*e->gc,"E_GC_SITE: gc:hint/1 requires a runtime expression");
     if (e->stack && (inGuard || current->pure()))
@@ -1398,9 +1402,10 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
         if (auto t=construct(e,env,hint)) return t;
     switch (e->op) {
     case Op::Var: {
-        auto binding=env.operand(e);
-        if (!binding) fail(e->loc,"unbound variable "+e->text);
-        auto& b=*binding;
+        auto binding = env.operand(e);
+        if (!binding)
+            fail(e->loc, "unbound variable " + e->text);
+        auto& b = *binding;
         if (b.erased && !inProof && !current->erased())
             fail(e->loc,"E_PROOF_RUNTIME: erased parameter "+e->text+" affects runtime behavior");
         e->binding=b.id;
@@ -1572,8 +1577,8 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
                 else require(e,sub.at(name),substitute(bound,sub),env);
             }
             if (requiresResourceInstance(e,sig,sub)) bindInstance(e,sig,sub,{});
-            t=e->target->instanceOf ? function(e->target->sig->inputs,e->target->sig->output)
-                                    : substitute(t,instanceArguments(sub));
+            t = e->target->instanceOf ? function(e->target->sig->inputs, e->target->sig->output)
+                                      : substitute(t, instanceArguments(sub));
         }
         return t;
     }
@@ -1605,7 +1610,8 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
     case Op::Lambda: return lambda(e,env,hint);
     case Op::Block: return sequence(xs,env,hint);
     case Op::Case: {
-        if (scopedMatch(e)) return maybeBlock(e,env,hint);
+        if (scopedMatch(e))
+            return maybeBlock(e, env, hint);
         auto input=infer(xs[0],env);
         if (xs[0]->arenaIntrinsic) {
             auto& handle=e->clauses.front().patterns.front()->args[1];
@@ -1746,8 +1752,8 @@ void Checker::check(Function& f) {
         });
     }
     if (!f.instanceOf) {
-        auto declared=f.sig->inputs;
-        inferPayloadModes(f.clauses,f.sig->inputs,f.sig->output,&declared);
+        auto declared = f.sig->inputs;
+        inferPayloadModes(f.clauses, f.sig->inputs, f.sig->output, &declared);
     }
     recordResult(f,output);
 }

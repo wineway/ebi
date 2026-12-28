@@ -24,11 +24,11 @@ bool staticOperation(const Program& program, const Module& m, const Function& f)
     bool operation = (arity == 1 && (name == "pure" || name == "fail")) ||
                      (arity == 2 && (name == "bind" || name == "map" || name == "ap"));
     bool registered = operation && std::ranges::any_of(m.behaviours, [&](const Behaviour& impl) {
-        return impl.constructor && monad(impl.name);
-    });
+                          return impl.constructor && monad(impl.name);
+                      });
     bool selected = f.instanceOf && std::ranges::any_of(source.sig->interfaces, [&](auto& item) {
-        return monad(item.second) && f.constructorBindings.contains(item.first);
-    });
+                        return monad(item.second) && f.constructorBindings.contains(item.first);
+                    });
     // A private producer of the form p(X) -> M:pure(expr(X)) is the
     // introduction of the selected constructor. Keep the checked payload
     // computation and the actual pure body together at its use sites. A
@@ -45,22 +45,24 @@ bool staticOperation(const Program& program, const Module& m, const Function& f)
             return false;
         auto target = expr->target->instanceOf ? expr->target->instanceOf : expr->target;
         auto& head = f.sig->output->application;
-        if (head->kind != K::Hkt || head->module != target->module ||
-            target->key != Key{"pure", 1})
+        if (head->kind != K::Hkt || head->module != target->module || target->key != Key{"pure", 1})
             return false;
         auto& owner = program.modules.at(target->module);
         return std::ranges::any_of(owner.behaviours, [&](const Behaviour& impl) {
             return monad(impl.name) && impl.constructor == Key{head->name, 1};
         });
     };
-    if (!registered && !selected && !injection()) return false;
+    if (!registered && !selected && !injection())
+        return false;
     // A recursive computation needs its loop or call boundary. Keep
     // specializing the non-recursive operations it uses.
     std::set<const Function*> seen;
     auto reaches = [&](this auto&& self, const Function& node) -> bool {
-        if (!seen.insert(&node).second) return false;
+        if (!seen.insert(&node).second)
+            return false;
         for (auto* child : node.calls)
-            if (child == &f || child == &source || self(*child)) return true;
+            if (child == &f || child == &source || self(*child))
+                return true;
         return false;
     };
     return !reaches(f);

@@ -124,7 +124,8 @@ void Emitter::acquire(const Value& value, V* acquired, V* slot, const RuntimeExp
         owners.push_back({value.kind, value.data, acquired,
                           value.kind == Value::Bytes ? slot : nullptr, afterScopes.size()});
         if (value.kind == Value::Cell || value.kind == Value::Buffer) {
-            acquisitions.push_back({site ? site->loc : current->source.loc, site ? site->valueId : 0});
+            acquisitions.push_back(
+                {site ? site->loc : current->source.loc, site ? site->valueId : 0});
             owners.back().origin = acquisitions.size();
         }
     }

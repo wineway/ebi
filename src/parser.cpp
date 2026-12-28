@@ -268,7 +268,8 @@ class Parser {
                 // and after. They neither open nor terminate an expression.
                 if (isAtom(i) && (is("#",i-1) || is(".",i-1) || is(":",i-1)))
                     continue;
-                if (((token("?=") || token("<-")) && first) || token("else")) return true;
+                if (((token("?=") || token("<-")) && first) || token("else"))
+                    return true;
                 if (token("end")) {
                     for (size_t n=1; n<=choices.openBlocks(); ++n)
                         if (!is("end",i+n)) return {};
@@ -319,16 +320,19 @@ class Parser {
         for (auto& item : items | std::views::reverse) {
             auto step = MaybeStep::None;
             if (item->op == Op::Match) {
-                if (item->text == "?=") step = MaybeStep::Match;
-                if (item->text == "<-") step = MaybeStep::Bind;
+                if (item->text == "?=")
+                    step = MaybeStep::Match;
+                if (item->text == "<-")
+                    step = MaybeStep::Bind;
                 if (item->text == ":=") {
                     auto use = recordUses.find(item->args[1].get());
                     if (use != recordUses.end() && use->second.arrow) {
                         auto& record = use->second;
                         auto& base = item->args[1]->args.front();
-                        if (!record.hasBase || record.fields.size() != 1 ||
-                            base->op != Op::Var || base->text != item->args.front()->text)
-                            fail(*record.arrow,"E_MAYBE_FIELD: expected R := R#record{field <- E}");
+                        if (!record.hasBase || record.fields.size() != 1 || base->op != Op::Var ||
+                            base->text != item->args.front()->text)
+                            fail(*record.arrow,
+                                 "E_MAYBE_FIELD: expected R := R#record{field <- E}");
                         record.versionBinding = true;
                         step = MaybeStep::Field;
                     }
@@ -341,7 +345,8 @@ class Parser {
             if (++nesting + depth > 512) fail(item->loc, "syntax nesting limit exceeded");
             auto& at = item->loc;
             auto pattern = step == MaybeStep::Field ? node(Op::Var, at, "_") : item->args[0];
-            auto branch = node(Op::Case, at, "?=", {step == MaybeStep::Field ? item : item->args[1]});
+            auto branch =
+                node(Op::Case, at, "?=", {step == MaybeStep::Field ? item : item->args[1]});
             branch->maybeStep = step;
             branch->finalStep = rest.empty();
             if (rest.empty()) {
@@ -426,8 +431,10 @@ class Parser {
                     auto id=name();
                     if (!seen.insert(id.text).second)
                         fail(id.loc,"E_RECORD_FIELD: repeated field "+id.text);
-                    if (is("<-")) syntax.arrow = take().loc;
-                    else need("=");
+                    if (is("<-"))
+                        syntax.arrow = take().loc;
+                    else
+                        need("=");
                     syntax.fields.push_back(id);
                     result->args.push_back(expr());
                 } while (eat(","));

@@ -193,7 +193,11 @@ void summary(std::ostringstream& out, const Function& f) {
                 << " bound=" << (route.single ? "one" : "dependent")
                 << " transfers=" << (count > 1 ? "many" : "one") << '\n';
         for (auto& [at, count] : callbacks.maximumCalls)
-            out << "  calls " << at+1 << " maximum=" << (count > 1 ? "many" : count ? "one" : "zero") << '\n';
+            out << "  calls " << at + 1 << " maximum="
+                << (count > 1 ? "many"
+                    : count   ? "one"
+                              : "zero")
+                << '\n';
     }
     for (auto& relation : c.permissions)
         out << "  permission " << std::quoted(relation) << '\n';

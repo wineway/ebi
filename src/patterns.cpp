@@ -172,8 +172,9 @@ Ty Checker::shape(const Node& pat,const Env& env,bool refined) {
     auto& xs=pat->args;
     switch (pat->op) {
     case Op::Var:
-        if (refined && pat->text!="_")
-            if (auto binding=env.operand(pat)) return binding->type;
+        if (refined && pat->text != "_")
+            if (auto binding = env.operand(pat))
+                return binding->type;
         return ty(K::Any);
     case Op::Tuple: case Op::Cons: {
         Types fields;
@@ -614,9 +615,9 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
         }
         // The success edge has now checked the remaining statements of
         // this layer. Even a later bind selects fail/1 for an earlier miss.
-        if (maybe && maybe->head && scopedMatch(control) && outputs.size()==1)
-            maybeFailure(control,uncertain ? "coverage not proved for "+show(remaining)
-                                           : "uncovered input "+witness(remaining));
+        if (maybe && maybe->head && scopedMatch(control) && outputs.size() == 1)
+            maybeFailure(control, uncertain ? "coverage not proved for " + show(remaining)
+                                            : "uncovered input " + witness(remaining));
         Env start=outer;
         Types raw;
         for (auto& p : c.patterns) raw.push_back(shape(p,start,false));

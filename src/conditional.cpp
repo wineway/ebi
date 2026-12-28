@@ -225,7 +225,8 @@ class DiscardedNames {
                     local = false;
             if (!args.empty())
                 expression(args[0], inner);
-            clauses(e->clauses, inner, kind == Op::Lambda || e->maybeStep == MaybeStep::Bind, false);
+            clauses(e->clauses, inner, kind == Op::Lambda || e->maybeStep == MaybeStep::Bind,
+                    false);
             for (size_t i = 1; i < args.size(); ++i) {
                 auto scope = names;
                 expression(args[i], scope);

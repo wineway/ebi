@@ -63,7 +63,9 @@ V* Emitter::transfer(const Value& value, const Loc& loc, V* physical, std::strin
     bool handle = value.kind == Value::Cell || value.kind == Value::Buffer;
     if (!handle && value.kind != Value::Bytes)
         return physical;
-    auto owns = [&](const Owner& held) { return held.names(value.data); };
+    auto owns = [&](const Owner& held) {
+        return held.names(value.data);
+    };
     if (std::ranges::none_of(owners, owns)) {
         // A statically absent variant arm contains an inert zero column.
         // No source operation or ABI parameter can construct this handle.
@@ -81,8 +83,10 @@ V* Emitter::transfer(const Value& value, const Loc& loc, V* physical, std::strin
                     : target.starts_with("ebi_rt_v1_") ? "consume"
                                                        : "argument";
         for (const auto& held : owners) {
-            if (!owns(held)) continue;
-            if (held.kind != value.kind) lost(loc, "incompatible conditional owner");
+            if (!owns(held))
+                continue;
+            if (held.kind != value.kind)
+                lost(loc, "incompatible conditional owner");
             noteHandoff(held, loc, valueId, kind, target, operand);
         }
         auto* marker = b.Insert(new llvm::FreezeInst(physical));

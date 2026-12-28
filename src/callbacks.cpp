@@ -1204,7 +1204,8 @@ class Analysis {
                 auto t = unmode(s.symbolType);
                 if (!t || t->kind != K::Fun)
                     continue;
-                CallbackForward route{s.symbol, operation, path + (capture ? ".capture" : ""), single};
+                CallbackForward route{s.symbol, operation, path + (capture ? ".capture" : ""),
+                                      single};
                 // Count forwarding separately. One unresolved transfer and
                 // two sequential transfers can have the same call bound.
                 Parameter sent{s.owner, s.parameter, s.parameterPath, false, route};

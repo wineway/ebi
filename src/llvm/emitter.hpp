@@ -233,9 +233,8 @@ class Emitter {
     std::vector<Acquisition> acquisitions;
     std::vector<Handoff> handoffs;
     llvm::json::Array handoffReport;
-    void noteHandoff(const Owner& owner, const Loc& loc, unsigned valueId,
-                     std::string_view kind, std::string_view target, unsigned operand,
-                     const std::string& path = {});
+    void noteHandoff(const Owner& owner, const Loc& loc, unsigned valueId, std::string_view kind,
+                     std::string_view target, unsigned operand, const std::string& path = {});
     void checkBinding(const RuntimeNode& pat, const Value& input, const Value& bound,
                       const std::string& path = {});
     void eraseHandoffs();
@@ -302,7 +301,8 @@ class Emitter {
     void unwind();
     void stop(V* status);
     void discard(const RuntimeNode& node, const Value& result);
-    void acquire(const Value& value, V* acquired, V* slot = nullptr, const RuntimeExpr* site = nullptr);
+    void acquire(const Value& value, V* acquired, V* slot = nullptr,
+                 const RuntimeExpr* site = nullptr);
     V* transfer(const Value& value, const Loc& loc, V* physical, std::string target,
                 unsigned operand, unsigned valueId = 0, llvm::PHINode* loop = nullptr);
     static bool buffer(const Ty& type);
@@ -401,8 +401,9 @@ class Emitter {
                          const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc,
                          Status miss = FunctionClause, std::optional<size_t> before = {},
                          unsigned control = 0);
-    void joinOwners(const std::vector<Owner>& incoming, const std::vector<std::vector<Owner>>& paths,
-                    const std::vector<Block*>& exits, const Value& result, const Loc& loc);
+    void joinOwners(const std::vector<Owner>& incoming,
+                    const std::vector<std::vector<Owner>>& paths, const std::vector<Block*>& exits,
+                    const Value& result, const Loc& loc);
     bool emitStatement(const RuntimeNode& node, Env& env);
     Normal blockValue(const RuntimeNodes& body, Env& env);
     void sequence(const RuntimeNodes& body, Env& env);

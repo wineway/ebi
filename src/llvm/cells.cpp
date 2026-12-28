@@ -87,8 +87,8 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
         llvm::SmallVector<llvm::Metadata*> path;
         for (auto callId : specialization.path)
             path.push_back(llvm::ConstantAsMetadata::get(b.getInt32(callId)));
-        llvm::cast<llvm::CallInst>(raw)->setMetadata(
-            "ebi.cell.path", llvm::MDNode::get(output.getContext(), path));
+        llvm::cast<llvm::CallInst>(raw)->setMetadata("ebi.cell.path",
+                                                     llvm::MDNode::get(output.getContext(), path));
     }
     auto* status = resourceStatus(raw, alloc);
     cells.push_back(llvm::json::Object{{"function", current->function->getName().str()},

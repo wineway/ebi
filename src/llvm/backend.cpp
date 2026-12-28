@@ -649,12 +649,14 @@ public:
             if (!plan->handoff && !report.getArray("handoffs")->empty()) {
                 plan->handoff = source.loc;
                 for (auto& function : source.functions) {
-                    if (!function.contract) continue;
+                    if (!function.contract)
+                        continue;
                     const auto& events = function.contract->events;
                     auto it = std::ranges::find_if(events, [](const ResourceEvent& event) {
                         return event.action == Action::Move || event.action == Action::Return;
                     });
-                    if (it == events.end()) continue;
+                    if (it == events.end())
+                        continue;
                     plan->handoff = it->loc;
                     break;
                 }
@@ -775,7 +777,8 @@ public:
             // Verification regenerates this evidence from the checked input.
             llvm::json::Object handoffChecks;
             auto snapshot = [&](bool optimized) {
-                if (!plan.ir && !plan.handoff) return;
+                if (!plan.ir && !plan.handoff)
+                    return;
                 auto text = irText(module);
                 if (plan.ir)
                     writeFile(staging / (source.name + (optimized ? ".ll" : ".before.ll")), text);
@@ -1010,7 +1013,7 @@ public:
                                    : verifyHost          ? "E_LLVM_ARTIFACT: "
                                    : plan.cells          ? "E_CELL_ARTIFACT: "
                                    : !updateReport(program).empty() ? "E_UPDATE_ARTIFACT: "
-                                                         : "E_TRANSFER_COST: ";
+                                                                    : "E_TRANSFER_COST: ";
                 auto reason = code + "missing or inconsistent checked artifact " + path.string();
                 if (plan.handoff)
                     fail(*plan.handoff, reason + " during ownership transfer replay");

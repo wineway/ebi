@@ -60,7 +60,8 @@ Normal Emitter::selection(const RuntimeFunction& fn, const Values& inputs, const
 void Emitter::joinOwners(const std::vector<Owner>& incoming,
                          const std::vector<std::vector<Owner>>& paths,
                          const std::vector<Block*>& exits, const Value& result, const Loc& loc) {
-    if (paths.size() == 1) return;
+    if (paths.size() == 1)
+        return;
     struct Group {
         size_t order;
         Owner owner;
@@ -93,11 +94,13 @@ void Emitter::joinOwners(const std::vector<Owner>& incoming,
                 // inside a nested branch must never leak into another arm.
                 for (size_t j = 0; j < incoming.size(); ++j) {
                     const auto& earlier = incoming[j];
-                    if (held.origin != earlier.origin || !held.names(earlier.identity)) continue;
+                    if (held.origin != earlier.origin || !held.names(earlier.identity))
+                        continue;
                     order = std::min(order, j);
                     add(earlier.identity);
                     for (auto* alias : earlier.aliases)
-                        if (held.names(alias)) add(alias);
+                        if (held.names(alias))
+                            add(alias);
                 }
                 auto collect = [&](this auto&& self, const Value& field) -> void {
                     if (field.kind == held.kind) {
@@ -105,7 +108,8 @@ void Emitter::joinOwners(const std::vector<Owner>& incoming,
                         auto* operand = phi && phi->getParent() == b.GetInsertBlock()
                                             ? phi->getIncomingValueForBlock(exits[i])
                                             : field.data;
-                        if (held.names(operand)) add(field.data);
+                        if (held.names(operand))
+                            add(field.data);
                     }
                     for (const auto& child : field.fields)
                         self(child);

@@ -120,23 +120,27 @@ std::optional<std::string> tagOf(const Node& p) {
 // A catch-all pattern may already be narrowed to the unhandled tags.
 // Distinguish paths even when more than one tag carries a handle.
 bool possiblePath(const Ty& t, const Path& path, size_t depth) {
-    if (!t || t->kind == K::Any || t->kind == K::Var || t->kind == K::Meta) return true;
-    if (modeType(t)) return possiblePath(t->args[0], path, depth);
+    if (!t || t->kind == K::Any || t->kind == K::Var || t->kind == K::Meta)
+        return true;
+    if (modeType(t))
+        return possiblePath(t->args[0], path, depth);
     if (t->kind == K::Union)
-        return std::ranges::any_of(t->args, [&](const Ty& alt) {
-            return possiblePath(alt, path, depth);
-        });
+        return std::ranges::any_of(t->args,
+                                   [&](const Ty& alt) { return possiblePath(alt, path, depth); });
     if (depth == path.size() || t->kind != K::Product)
         return containsHandle(t) || contains(t, K::Fun);
     const auto& step = path[depth];
-    if (step.arity != t->args.size()) return false;
-    if (auto tag = tagOf(t); tag && step.tag && *tag != *step.tag) return false;
+    if (step.arity != t->args.size())
+        return false;
+    if (auto tag = tagOf(t); tag && step.tag && *tag != *step.tag)
+        return false;
     return possiblePath(t->args[step.field], path, depth + 1);
 }
 bool fits(const Ref& ref, const Node& p, size_t depth = 0) {
     if (p->op == Op::Match)
         return fits(ref, p->args[0], depth) && fits(ref, p->args[1], depth);
-    if (p->op == Op::Var) return possiblePath(p->type, ref.path, depth);
+    if (p->op == Op::Var)
+        return possiblePath(p->type, ref.path, depth);
     // An opaque handle has no source-level destructuring pattern. For an
     // aggregate, follow every enclosing tuple, not just the outermost tag.
     if (p->op != Op::Tuple || depth == ref.path.size()) return false;
@@ -909,7 +913,8 @@ class Ownership {
 
     Value variable(const Node& e, const State& state, const Path& readPath = {}) const {
         auto it = state.vars.find(e->text);
-        if (it == state.vars.end()) return {};
+        if (it == state.vars.end())
+            return {};
         for (auto& ref : it->second) {
             // A static read of a plain field does not use an owner moved
             // out of a different field. Unknown paths still need the root.
@@ -1473,14 +1478,16 @@ class Ownership {
             (!wrapped && !isHandle(base(call->type))) || containsLocalValue(call->type))
             return false;
         for (size_t i = 0; i < call->args.size(); ++i) {
-            if (access(call->target->sig->inputs.at(i), {}) != own) continue;
+            if (access(call->target->sig->inputs.at(i), {}) != own)
+                continue;
             const auto& arg = call->args[i];
             if (arg->op == Op::Var && state.vars.contains(arg->text))
                 alias |= has(state.vars.at(arg->text), old);
             if (arg->op == Op::Call && arg->recordField && *arg->recordField == field &&
                 arg->args[1]->op == Op::Var && arg->args[1]->binding == source->binding)
                 return true;
-            if (receives(arg, source, field, state, old, alias)) return true;
+            if (receives(arg, source, field, state, old, alias))
+                return true;
         }
         return false;
     }
@@ -1557,8 +1564,8 @@ class Ownership {
     Value recordVersion(const Node& e, const Value& previous, State& state) {
         auto block = e->args[1];
         auto issue = [&](const RecordFieldAccess& field, const std::string& why) {
-            reject(e, previous.front().id, "E_RESOURCE_VERSION: #" + field.record + "." +
-                                            field.field + " " + why);
+            reject(e, previous.front().id,
+                   "E_RESOURCE_VERSION: #" + field.record + "." + field.field + " " + why);
         };
         Path path;
         Node parent;
@@ -1584,7 +1591,8 @@ class Ownership {
             // order), and finally the explicit result, before rebuilding.
             size_t retained = 1;
             for (size_t i = 1; i < tuple->args.size(); ++i) {
-                if (i == field.slot) continue;
+                if (i == field.slot)
+                    continue;
                 const auto& binding = block->args.at(retained++);
                 const auto& value = binding->args[1];
                 if (!value->recordField || value->recordField->slot != i ||
@@ -1622,7 +1630,8 @@ class Ownership {
         if (e->erased) return {};
         auto& xs = e->args;
         switch (e->op) {
-        case Op::Var: return variable(e, state);
+        case Op::Var:
+            return variable(e, state);
         case Op::Match: {
             Value previous;
             if (!e->versionOf.empty() && state.vars.contains(e->versionOf)) {
@@ -1636,18 +1645,20 @@ class Ownership {
             Value refs;
             if (previous.empty()) {
                 refs = eval(rhs, state);
-                if (!e->versionOf.empty() && !refs.empty()) fail(e->loc, error);
+                if (!e->versionOf.empty() && !refs.empty())
+                    fail(e->loc, error);
             } else if (auto it = deliveredFields.find(e.get()); it != deliveredFields.end()) {
                 refs = eval(rhs, state);
                 checkReplacement(e, it->second, previous, refs, state);
             } else if (rhs->op == Op::Block && rhs->recordField) {
                 refs = recordVersion(e, previous, state);
             } else {
-                if (rhs->op != Op::Call || !rhs->target ||
-                    !isHandle(base(rhs->type)) || containsLocalValue(rhs->type))
+                if (rhs->op != Op::Call || !rhs->target || !isHandle(base(rhs->type)) ||
+                    containsLocalValue(rhs->type))
                     fail(e->loc, error);
                 refs = call(rhs, state, previous);
-                if (refs.empty()) fail(e->loc, error);
+                if (refs.empty())
+                    fail(e->loc, error);
                 for (auto& ref : refs)
                     if (!ref.path.empty() || resources[ref.id].permission != own)
                         reject(e, ref.id, error);
