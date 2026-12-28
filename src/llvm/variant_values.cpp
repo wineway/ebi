@@ -53,9 +53,9 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
     result.logical = type;
 
     auto zero = [&](auto&& self, const Ty& field) -> Value {
-        if (heapCell(field) || buffer(field)) {
-            Value v{heapCell(field) ? Value::Cell : Value::Buffer, b.getInt64(0), false, nullptr,
-                    field};
+        if (field->kind == K::Name && handle(base(field))) {
+            auto raw = base(field);
+            Value v{heapCell(raw) ? Value::Cell : Value::Buffer, b.getInt64(0), false, nullptr, raw};
             v.writableBytes = true;
             return v;
         }

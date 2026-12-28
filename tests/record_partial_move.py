@@ -193,6 +193,34 @@ run() ->
 """)
 
 
+def conditional_match():
+    for template in ("maybe {}, 1 end", "{}, 1"):
+        for expression in ("V", "f(R#r.t)", "unknown(Unknown)"):
+            rhs = f"R := R#r{{t ?= {expression}}}"
+            check(source(template.format(rhs)), "expected '=', found '?='", "?=")
+    check(source("maybe C1 ?= f(R#r.t), ebi_heap:take(C1) end"))
+    check(source("maybe {ok, T} ?= {ok, f(R#r.t)}, ebi_heap:take(T) end"))
+    src = (Path(__file__).with_name("record_moves") / "payload.ebi").read_text()
+    src = src.replace("-module(payload)", "-module(field_move)")
+    check(src)
+    check(src.replace("7 = Next#r.other", "7 = ebi_heap:load(C)"),
+          "E_USE_AFTER_MOVE", "7 = ebi_heap:load(C)")
+    check(src.replace("{error, Bad} -> ebi_heap:take(Bad)",
+                      "{error, Bad} -> ebi_heap:take(Bad), ebi_heap:take(Bad)"),
+          "E_USE_AFTER_MOVE")
+    check(src.replace("Next = #r{t = X", "Next = #r{t = N"), "type mismatch", "Next = #r{t = N")
+    check(src.replace("{ok, u32()} | {error, cell()}", "{ok, u32()}"), "type mismatch")
+    check(src.replace("Next = F(T)", "Next = F(T), F(Next)"), "E_ONCE")
+    check(src.replace("F(X1).", "F(X0)."), "E_USE_AFTER_MOVE", "F(X0).")
+    check(src.replace("twice(fun((unique(cell())) -> cell()),",
+                      "twice(once(fun((unique(cell())) -> cell())),"),
+          "E_ONCE", "F(X1).")
+    check(src.replace("on_t(unique(#r{})", "on_t(borrow(#r{})"), "E_PERMISSION")
+    check(src.replace("7 = R1#r.other", "7 = ebi_heap:load(R#r.t)"), "E_USE_AFTER_MOVE")
+    check(src.replace(
+        "Bad -> Bad", "Bad -> ebi_heap:load(C), Bad"), "E_USE_AFTER_MOVE", "load(C), Bad")
+
+
 with TemporaryDirectory(prefix="ebi-field-move-") as tmp:
     path = Path(tmp) / "field_move.ebi"
     versions()
@@ -201,3 +229,4 @@ with TemporaryDirectory(prefix="ebi-field-move-") as tmp:
     permissions()
     buffers()
     plain_record()
+    conditional_match()

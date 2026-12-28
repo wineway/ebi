@@ -2,6 +2,7 @@
 #include "ebi/contracts.hpp"
 #include "ebi/variants.hpp"
 #include "emitter.hpp"
+#include "resource_specialization.hpp"
 #include "runtime_visit.hpp"
 
 #include <llvm/Support/SaveAndRestore.h>
@@ -203,6 +204,41 @@ void Emitter::prepareCallback(const Values& inputs, bool tail, const Loc& loc) {
     owners.clear();
 }
 
+// A checked in-process specialization has no physical call or result slot.
+// Reuse each SSA field, ending the old holder only after all arguments and
+// entry checks. The fresh acquisition determines the cleanup order.
+void Emitter::specializeHandoff(const Value& value, const RuntimeNode& site,
+                                const std::string& target, unsigned argument, size_t first,
+                                const std::string& path) {
+    if (value.kind == Value::Buffer || value.kind == Value::Cell) {
+        auto matches = [&](const Owner& held) {
+            return held.origin > first && held.names(value.data);
+        };
+        std::vector<Owner> moved;
+        for (const auto& held : owners) {
+            if (!matches(held)) continue;
+            if (held.kind != value.kind || !value.data->getType()->isIntegerTy(64))
+                reject(site->loc, "specialization changed the handle representation");
+            noteHandoff(held, site->loc, site->valueId,
+                        argument ? "specialized argument" : "specialized result",
+                        target, argument, path);
+            moved.push_back(held);
+        }
+        // A failure alternative can leave an inert payload column. It never
+        // establishes a cleanup obligation or authorizes transfer of a loan.
+        if (moved.empty() && !llvm::isa<llvm::Constant>(value.data))
+            reject(site->loc, "specialized handoff needs the current owner");
+        std::erase_if(owners, matches);
+        for (const auto& held : moved)
+            acquire(value, held.acquired, nullptr, site.get());
+    }
+    for (size_t i = 0; i < value.fields.size(); ++i) {
+        auto pos = i + (value.kind == Value::Result ? 2 : 1);
+        specializeHandoff(value.fields[i], site, target, argument, first,
+                          path + "." + std::to_string(pos));
+    }
+}
+
 Normal Emitter::applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env,
                              bool tail) {
     const auto& fn = closure.source;
@@ -304,8 +340,8 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         reportOperation(callSite, tailCall);
     if (body == inlineBodies.end()) {
         const auto& callee = target(callSite);
-        if (hasResourceBoundary(callee.source) || callee.callerSlot())
-            reject(loc, "callback requires a resource or caller-slot handoff");
+        if (callee.callerSlot())
+            reject(loc, "callback requires a caller-slot handoff");
         // A resolved top-level reference can use the named call path. An
         // expanded callback still has to return to the specialization.
         if (direct)
@@ -317,10 +353,10 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
 
     const auto& fn = *body->second;
     const auto& contract = fn.contract;
-    if (!contract || hasResourceBoundary(fn) || fn.requirements.contains("stack") ||
-        !contract->events.empty() || !contract->cleanups.empty() ||
-        !contract->argumentCleanups.empty() || !contract->boundCleanups.empty() ||
-        !contract->pendingCleanups.empty() || !contract->initializedCalls.empty())
+    bool resources = contract && (hasResourceBoundary(fn) || !contract->events.empty());
+    if (!contract || fn.requirements.contains("stack") || !contract->boundCleanups.empty() ||
+        !contract->pendingCleanups.empty() ||
+        (!resources && (!contract->cleanups.empty() || !contract->argumentCleanups.empty())))
         reject(loc, "cannot specialize a callback with local resource obligations");
     if (mayParkHere(fn))
         reject(loc, "cannot specialize a callback that may wait");
@@ -343,11 +379,29 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
                 reject(loc, "tuple specialization requires independent values");
         }
     }
-    prepareCallback(inputs, tailCall, loc);
+    if (inputs.size() != fn.inputs.size())
+        reject(loc, "inconsistent specialized argument count");
+    if (activeContract() && activeContract()->initializedCalls.contains(callSite->valueId)) {
+        for (const auto& input : inputs)
+            if (input.kind == Value::Buffer)
+                resourceStatus(runtimeCall("require_initialized", {runtimeContext, input.data}),
+                               false, false);
+    }
+    auto first = acquisitions.size();
+    auto name = key.first + ":" + label(fn.sourceKey);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& formal = fn.inputs[i];
+        if (modeType(formal) && formal->name == "unique")
+            specializeHandoff(inputs[i], callSite->args[i], name, i + 1);
+    }
+    prepareCallback(inputs, tailCall && !resources, loc);
     if (!expanding.insert(key).second)
         reject(loc, "recursive callback specialization requires a callable ABI");
     ++specializedCalls;
-    llvm::SaveAndRestore tail(callbackTail, tailCall);
+    llvm::SaveAndRestore tail(callbackTail, tailCall && !resources);
+    llvm::SaveAndRestore activeFn(innerContract, contract.get());
+    llvm::SaveAndRestore path(expansionPath);
+    if (specializeResource(fn)) expansionPath.push_back(callSite->valueId);
     std::optional<BindVariant> bind;
     if (normalizeMonads && inputs.size() == 2 && inputs[1].kind == Value::Callback &&
         inputs[1].callback) {
@@ -368,15 +422,20 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     // use the same checked clauses, including repeated calls and changed errors.
     auto incoming = owners;
     const auto& outputType = tupleScope && contains(fn.output, K::Var) ? callSite->type : fn.output;
-    auto result = bind ? lowerBind(*bind, inputs, {}, false) : selection(fn, inputs, outputType);
+    Env fresh;
+    auto result = bind ? lowerBind(*bind, inputs, {}, false)
+                       : selectClauses(fn.clauses, inputs, fresh, {}, outputType, fn.loc,
+                                       FunctionClause, first);
     expanding.erase(key);
-    if (owners != incoming)
+    if (!resources && owners != incoming)
         reject(loc, "callback specialization changed the caller's cleanup obligations");
     // A callable argument can be substituted at the use site without
     // creating a new Core instance. Carry the checked instantiated result
     // across that boundary instead of a template's free type parameter.
     if (!result)
         return {};
+    if (resources && resourceType(callSite->type))
+        specializeHandoff(*result, callSite, name, 0, first);
     if (contains(result->logical, K::Var) && callSite->type && !contains(callSite->type, K::Var))
         result->logical = callSite->type;
     if (tupleScope)

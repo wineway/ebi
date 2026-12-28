@@ -3,6 +3,7 @@
 #include "ebi/heap.hpp"
 #include "ebi/layout.hpp"
 #include "lower.hpp"
+#include "resource_specialization.hpp"
 #include "update_model.hpp"
 
 #include <llvm/Analysis/ValueTracking.h>
@@ -10,6 +11,8 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+
+#include <algorithm>
 
 namespace ebi::aot {
 namespace {
@@ -20,20 +23,36 @@ struct Format {
     auto operator<=>(const Format&) const = default;
 };
 
+using SitePath = std::vector<unsigned>;
+using Expansions = std::map<std::pair<std::string, Key>, const RuntimeFunction*>;
 struct Site {
     std::string function;
     Loc loc;
     Format format;
     bool finalizer{};
     unsigned binding{};
-    std::vector<unsigned> releases;
+    std::vector<SitePath> releases;
     std::map<const llvm::BasicBlock*, const llvm::CallBase*> blocks;
 };
 
-void collect(std::map<unsigned, Site>& sites, const RuntimeClauses& clauses,
-             const std::string& name, unsigned wordBits, bool inAfter = false,
-             std::vector<unsigned> releases = {}) {
+void collect(std::map<SitePath, Site>& sites, const RuntimeClauses& clauses, const std::string& name,
+             unsigned wordBits, const Expansions& expanded, const SitePath& path = {},
+             bool inAfter = false, std::vector<SitePath> releases = {}) {
+    auto at = [&](unsigned id) {
+        auto key = path;
+        key.push_back(id);
+        return key;
+    };
     auto visit = [&](auto&& self, const RuntimeNode& e, bool finalizer) -> void {
+        if (e->op == Op::Call && e->target && !e->target->external) {
+            auto callee = expanded.find({e->target->module, e->target->key});
+            if (callee != expanded.end()) {
+                if (std::ranges::contains(path, e->valueId))
+                    fail(e->loc, "E_CELL_ARTIFACT: recursive resource expansion");
+                collect(sites, callee->second->clauses, name, wordBits, expanded, at(e->valueId),
+                        finalizer, releases);
+            }
+        }
         if (e->op == Op::Call && !e->target && e->module == "ebi_heap") {
             auto t = heapPayload(e->type, e->args.front()->type, e->text == "alloc");
             if (!t)
@@ -44,7 +63,7 @@ void collect(std::map<unsigned, Site>& sites, const RuntimeClauses& clauses,
             auto& first = e->args.front();
             auto binding = e->text != "alloc" && first->op == Op::Var ? first->binding : 0;
             Site site{name, e->loc, std::move(f), finalizer, binding, releases, {}};
-            if (!e->valueId || !sites.emplace(e->valueId, std::move(site)).second)
+            if (!e->valueId || !sites.emplace(at(e->valueId), std::move(site)).second)
                 fail(e->loc, "E_CELL_ARTIFACT: missing or duplicated operation identity");
         }
         // A leading free of a bound owner cannot be bypassed by an
@@ -58,13 +77,13 @@ void collect(std::map<unsigned, Site>& sites, const RuntimeClauses& clauses,
         }
         for (size_t i = 0; i < e->args.size(); ++i) {
             if (release && i < 2)
-                releases.push_back(release);
+                releases.push_back(at(release));
             self(self, e->args[i], finalizer || (e->op == Op::Try && i == 2));
             if (release && i < 2)
                 releases.pop_back();
         }
         if (!e->clauses.empty())
-            collect(sites, e->clauses, name, wordBits, finalizer, releases);
+            collect(sites, e->clauses, name, wordBits, expanded, path, finalizer, releases);
     };
     for (auto& clause : clauses)
         for (auto& e : clause.body)
@@ -183,10 +202,19 @@ bool update::Claim::matches(const llvm::CallInst& call) const {
 }
 
 bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized) {
-    std::map<unsigned, Site> sites;
+    // Reconstruct every static invocation from checked calls. A single
+    // source operation in two specializations must occur once in each,
+    // even when both invocations are inside the same native function.
+    Expansions expanded;
     for (auto& module : program.modules)
         for (auto& fn : module.functions)
-            collect(sites, fn.clauses, symbol(module.name, fn.key), program.wordBits);
+            if (specializeResource(fn))
+                expanded.emplace(std::pair{module.name, fn.key}, &fn);
+    std::map<SitePath, Site> sites;
+    for (auto& module : program.modules)
+        for (auto& fn : module.functions)
+            if (!specializeResource(fn))
+                collect(sites, fn.clauses, symbol(module.name, fn.key), program.wordBits, expanded);
     std::set<Format> formats;
     for (auto& [_, site] : sites)
         formats.insert(site.format);
@@ -204,7 +232,15 @@ bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool opti
             if (!cell && !call->getMetadata("ebi.cell"))
                 continue;
             unsigned id = siteId(*call);
-            auto* site = sites.contains(id) ? &sites.at(id) : nullptr;
+            SitePath path;
+            if (auto* trace = call->getMetadata("ebi.cell.path")) {
+                for (const auto& operand : trace->operands()) {
+                    auto* n = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(operand);
+                    path.push_back(n && n->getBitWidth() == 32 ? n->getZExtValue() : 0);
+                }
+            }
+            path.push_back(id);
+            auto* site = sites.contains(path) ? &sites.at(path) : nullptr;
             auto& loc = site ? site->loc : program.modules.front().loc;
             auto reject = [&] {
                 fail(loc,
@@ -228,10 +264,10 @@ bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool opti
             }
         }
     if (!optimized)
-        for (auto& [id, site] : sites) {
-            checkCopies(id, site);
-            for (unsigned release : site.releases)
-                checkRelease(site, release, sites.at(release));
+        for (auto& [path, site] : sites) {
+            checkCopies(path.back(), site);
+            for (const auto& release : site.releases)
+                checkRelease(site, release.back(), sites.at(release));
         }
     return !sites.empty();
 }

@@ -169,9 +169,9 @@ void Emitter::failBlock(Block* failure, V* status) {
 }
 
 void Emitter::discard(const RuntimeNode& term, const Value& result) {
-    if (!contextual || !current->source.contract)
+    if (!contextual || !activeContract())
         return;
-    const auto& plans = current->source.contract->cleanups;
+    const auto& plans = activeContract()->cleanups;
     auto it = plans.find(term->valueId);
     if (it == plans.end())
         return;

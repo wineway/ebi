@@ -290,8 +290,8 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
     };
     std::vector<Input> consumed;
     std::vector<V*> complete;
-    const bool legacy = !specialized() && current->source.contract &&
-                        current->source.contract->initializedCalls.contains(node->valueId);
+    const bool legacy =
+        activeContract() && activeContract()->initializedCalls.contains(node->valueId);
     bool borrowed = false;
     for (size_t i = 0; i < node->args.size(); ++i) {
         const auto& x = node->args[i];
@@ -704,7 +704,7 @@ Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUse
                     return {};
                 if (error->kind == Value::Atom)
                     return Value{Value::Result, error->data};
-                if (!variantLayouts)
+                if (!variantLayouts && !resourceType(node->type))
                     reject(loc, "error reasons must be atoms");
                 return Value{Value::Aggregate, nullptr,    false,
                              nullptr,          node->type, {atomValue("error"), std::move(*error)}};

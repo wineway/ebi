@@ -83,6 +83,13 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
     llvm::cast<llvm::CallInst>(raw)->setMetadata(
         "ebi.cell", llvm::MDNode::get(output.getContext(),
                                       llvm::ConstantAsMetadata::get(b.getInt32(node->valueId))));
+    if (!expansionPath.empty()) {
+        llvm::SmallVector<llvm::Metadata*> path;
+        for (auto callId : expansionPath)
+            path.push_back(llvm::ConstantAsMetadata::get(b.getInt32(callId)));
+        llvm::cast<llvm::CallInst>(raw)->setMetadata(
+            "ebi.cell.path", llvm::MDNode::get(output.getContext(), path));
+    }
     auto* status = resourceStatus(raw, alloc);
     cells.push_back(llvm::json::Object{{"function", current->function->getName().str()},
                                        {"value_id", node->valueId},

@@ -18,6 +18,12 @@ int32_t ebi_5_paths_nested_1(uint32_t*, Context*, uint32_t);
 int32_t ebi_5_paths_local_1(uint32_t*, Context*, uint32_t);
 int32_t ebi_5_paths_throw_1(uint32_t*, Context*, uint32_t);
 int32_t ebi_5_paths_sibling_1(uint32_t*, Context*, uint32_t);
+int32_t ebi_7_payload_owner_1(uint32_t*, Context*, uint32_t);
+int32_t ebi_7_payload_fallback_1(uint32_t*, Context*, uint32_t);
+int32_t ebi_7_payload_flag_1(uint32_t*, Context*, uint32_t);
+int32_t ebi_7_payload_callback_1(uint32_t*, Context*, uint32_t);
+int32_t ebi_7_payload_successive_1(uint32_t*, Context*, uint32_t);
+int32_t ebi_5_entry_callback_1(uint32_t*, Context*, uint32_t);
 int32_t __real_ebi_rt_v1_drop(Context*, ebi_rt_handle);
 int32_t __wrap_ebi_rt_v1_drop(Context* ctx, ebi_rt_handle h) {
     uint64_t ordinal{};
@@ -102,4 +108,23 @@ int main(int argc, char** argv) {
     sibling.check(2, 1, 0, 1, "2");
     sibling.call(ebi_5_paths_sibling_1, 0, 22, 82);
     sibling.check(4, 3, 2, 3, "2");
+    for (auto fn : {ebi_7_payload_owner_1, ebi_7_payload_fallback_1}) {
+        Run payload;
+        payload.call(fn, 0, 0, 0);
+        payload.check(1, 1, 0, 1, "");
+        payload.call(fn, 0, 42, 82);
+        payload.check(2, 2, 1, 2, "");
+    }
+    Run flag;
+    flag.call(ebi_7_payload_flag_1, 0, 73, 0);
+    flag.call(ebi_7_payload_flag_1, 0, 42, 82);
+    flag.check(2, 2, 1, 1, "1");
+    for (auto fn : {ebi_7_payload_callback_1, ebi_5_entry_callback_1}) {
+        Run callback;
+        callback.call(fn, 0, 42, 82);
+        callback.check(1, 1, 1, 1, "");
+    }
+    Run twice;
+    twice.call(ebi_7_payload_successive_1, 0, 2, 8);
+    twice.check(1, 2, 2, 1, "");
 }

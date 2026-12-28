@@ -123,6 +123,23 @@ def tamper(level):
     print(opt, "modified descriptor, site identity and ELF rejected")
 
 
+def tamper_expansion():
+    source = ROOT / "tests" / "record_moves" / "payload.ebi"
+    batch = root / "expansion"
+    run(PROBE, source, batch, "-O2")
+    path = batch / "payload.before.ll"
+    ir = path.read_text()
+    run(PROBE, source, path, "-O2", "--verify-cell-ir")
+    sites = re.findall(r"(!ebi\.cell !\d+), (!ebi\.cell\.path !\d+)", ir)
+    op, first = sites[0]
+    other = next(trace for operation, trace in sites if operation == op and trace != first)
+    # Identical operation, source value ID and layout. The second site
+    # belongs to a different checked invocation.
+    for edited in (ir.replace(", " + first, "", 1), ir.replace(first, other, 1)):
+        path.write_text(edited)
+        run(PROBE, source, path, "-O2", "--verify-cell-ir", reject="E_CELL_ARTIFACT:")
+
+
 def tamper_cleanup(level):
     source = CASES / "typed_native.ebi"
     batch = root / f"cleanup-{level}"
@@ -220,6 +237,7 @@ def execute(level):
 with TemporaryDirectory(prefix="ebi-cells-") as tmp:
     root = Path(tmp)
     reject_joins()
+    tamper_expansion()
     for level in range(4):
         execute(level)
         tamper(level)

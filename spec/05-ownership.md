@@ -94,6 +94,10 @@ Evaluate the base once and the arguments in source order. Reserve the field when
 
 During argument evaluation, the original holder remains responsible for each resource until handoff. If an exception occurs after handoff, the recipient is responsible. Check a conditional mismatch as a normal exit. Each owner carried by the result may be handed off only once. Clean up the remaining local resources in order. The actual transfers on each exit determine which resources remain accessible outside the block. Borrow escape, duplicate cleanup, and restoration of a consumed binding after an exception or mismatch are forbidden.
 
+For an ordinary `{ok, T} ?= E` where both `{ok, T}` and `{error, Bad}` can own resources, the mismatch transfers only the owner in the error alternative. A fallback variable in an exhaustive `case` follows the same narrowing. A refutable ordinary `=` that would lose an owner on mismatch remains invalid. An expression can join distinct owners, or consume an earlier owner on a subset of paths. Only operations safe on every reaching path are permitted after the join.
+
+Checked functions can take an owned record and a statically known callback. For example, `on_t(unique(#r{}), once(fun((unique(cell())) -> cell())))` transfers the field to the callback, then returns the rebuilt record. Each transfer creates a fresh holder. Calling a reusable callback again with the previous result is legal. Reusing the consumed input is an error even when the callback returns the same underlying handle.
+
 <a id="exclusive-slice-loans"></a>
 
 ## Exclusive slice loans

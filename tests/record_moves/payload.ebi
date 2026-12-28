@@ -1,0 +1,94 @@
+-module(payload).
+-export([owner/1, fallback/1, flag/1, callback/1, successive/1]).
+-type cell() :: ebi_heap:cell(u32()).
+-record(r, {t :: cell(), other :: u32()}).
+
+-spec update(unique(cell())) -> cell().
+update(C) ->
+    N = ebi_heap:load(C),
+    ok = ebi_heap:store(C, N div 2 + 1),
+    C.
+
+-spec attempt(unique(cell())) -> {ok, cell()} | {error, cell()}.
+attempt(C) ->
+    case ebi_heap:load(C) of
+        0 -> {error, C};
+        N -> ok = ebi_heap:store(C, N div 2 + 1), {ok, C}
+    end.
+
+-spec run(u32()) -> {ok, u32()} | {error, cell()}.
+run(N) ->
+    {ok, C} = heap:new(N),
+    R = #r{t = C, other = 7},
+    maybe
+        #r{t = T, other = O} = R,
+        {ok, X} ?= attempt(T),
+        Next = #r{t = X, other = O},
+        7 = Next#r.other,
+        {ok, ebi_heap:take(Next#r.t)}
+    end.
+
+-spec owner(u32()) -> u32().
+owner(N) ->
+    case run(N) of
+        {ok, V} -> V;
+        {error, Bad} -> ebi_heap:take(Bad)
+    end.
+
+-spec fallback(u32()) -> u32().
+fallback(N) ->
+    {ok, C} = heap:new(N),
+    R = case attempt(C) of
+        {ok, X} -> {ok, ebi_heap:take(X)};
+        Bad -> Bad
+    end,
+    case R of
+        {ok, V} -> V;
+        {error, T} -> ebi_heap:take(T)
+    end.
+
+-spec alternative(unique(cell())) -> {ok, cell()} | false.
+alternative(C) ->
+    case ebi_heap:load(C) of
+        0 -> false;
+        N -> ok = ebi_heap:store(C, N div 2 + 1), {ok, C}
+    end.
+
+-spec flag(u32()) -> u32().
+flag(N) ->
+    {ok, C} = heap:new(N),
+    X = maybe
+        {ok, T} ?= alternative(C),
+        {ok, ebi_heap:take(T)}
+    end,
+    case X of false -> 73; {ok, V} -> V end.
+
+-spec on_t(unique(#r{}), once(fun((unique(cell())) -> cell()))) -> #r{}.
+on_t(#r{t = T, other = Other}, F) ->
+    Next = F(T),
+    #r{t = Next, other = Other}.
+
+-spec callback(u32()) -> u32().
+callback(N) ->
+    {ok, C} = heap:new(N),
+    R = #r{t = C, other = 7},
+    R1 = on_t(R, fun update/1),
+    7 = R1#r.other,
+    ebi_heap:take(R1#r.t).
+
+-spec halve(unique(cell())) -> cell().
+halve(C) ->
+    N = ebi_heap:load(C),
+    ok = ebi_heap:store(C, N div 2),
+    C.
+
+-spec twice(fun((unique(cell())) -> cell()), unique(cell())) -> cell().
+twice(F, X0) ->
+    X1 = F(X0),
+    F(X1).
+
+-spec successive(u32()) -> u32().
+successive(N) ->
+    {ok, C} = heap:new(N),
+    Result = twice(fun halve/1, C),
+    ebi_heap:take(Result).

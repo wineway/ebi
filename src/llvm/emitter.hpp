@@ -218,6 +218,13 @@ class Emitter {
     std::set<KeyedFunction> expanding;
     std::set<const RuntimeExpr*> applying;
     bool specialized() const { return !expanding.empty() || !applying.empty(); }
+    const FunctionContract* innerContract{};
+    std::vector<unsigned> expansionPath;
+    const FunctionContract* activeContract() const {
+        return innerContract ? innerContract : current->source.contract.get();
+    }
+    void specializeHandoff(const Value& value, const RuntimeNode& site, const std::string& target,
+                           unsigned argument, size_t first = 0, const std::string& path = {});
     bool callbackTail{true};
     RuntimeNode specializationSite;
     unsigned retainedInstances{}, specializedCalls{}, variantPacks{}, variantUnpacks{};

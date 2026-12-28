@@ -1,5 +1,7 @@
 #include "ebi/contracts.hpp"
+#include "ebi/updates.hpp"
 #include "emitter.hpp"
+#include "resource_specialization.hpp"
 #include "runtime_visit.hpp"
 
 #include <algorithm>
@@ -86,6 +88,32 @@ std::string canonicalShape(const Ty& type) {
     return name;
 }
 } // namespace
+
+bool specializeResource(const RuntimeFunction& fn) {
+    const auto& c = fn.contract;
+    if (!c || c->events.empty() || fn.exported || fn.requested || !fn.requirements.empty() ||
+        c->directForward || (c->update && c->update->checkedWrite))
+        return false;
+    // A lone handle and a successful status carrying one handle have a
+    // checked ABI. Other owned products and sums remain local SSA values.
+    auto composite = [](const Ty& type) {
+        auto value = base(type);
+        return resourceType(type) && (value->kind == K::Union || value->kind == K::Product);
+    };
+    if (inlineCallbackBody(fn) || std::ranges::any_of(fn.inputs, composite))
+        return true;
+    if (!composite(fn.output))
+        return false;
+    if (fn.output->kind != K::Union)
+        return true;
+    return std::ranges::any_of(fn.output->args, [&](const Ty& alt) {
+        if (alt->kind != K::Product || alt->args.size() != 2 || alt->args[0]->kind != K::Literal)
+            return true;
+        if (alt->args[0]->name == "error")
+            return !subtype(alt->args[1], ty(K::Atom));
+        return alt->args[0]->name != "ok" || composite(alt->args[1]);
+    });
+}
 
 void Emitter::planCalls() {
     // Source checks, including all proof and ownership checks on unreachable
@@ -212,8 +240,15 @@ void Emitter::planCalls() {
                 listLookups.insert(key);
                 continue;
             }
-            bool native = fn.exported || (probe && &module == &owner && fn.checkedExport) ||
-                          retained(fn);
+            const bool boundary = fn.exported || (probe && &module == &owner && fn.checkedExport);
+            // A local typed handle can use the checked scalar ABI. Owned
+            // aggregates and callback parameters require the actual checked
+            // clauses at the call site, even when optional inlining is off.
+            if (!boundary && specializeResource(fn)) {
+                inlineBodies.emplace(key, &fn);
+                continue;
+            }
+            bool native = boundary || retained(fn);
             if (!native && (tupleBodies.contains(key) || inlineCallbackBody(fn) ||
                             callableUses.contains(key) || expandProducer(key, fn)))
                 inlineBodies.emplace(key, &fn);

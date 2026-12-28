@@ -1,5 +1,6 @@
 #include "ebi/variants.hpp"
 #include "ebi/core.hpp"
+#include "ebi/heap.hpp"
 
 #include <algorithm>
 #include <iomanip>
@@ -25,6 +26,13 @@ namespace {
 bool closedField(const Ty& type) {
     if (!type || type->layout)
         return false;
+    // Private selections can hold an opaque handle in an SSA column.
+    // The storage ABI still admits only its independently verified scalars.
+    if (type->kind == K::Name) {
+        auto value = base(type);
+        return heapCell(value) || (value->name == "buffer" &&
+                                   (value->module == "ebi_mem" || value->module == "ebi"));
+    }
     switch (type->kind) {
     case K::Literal:
     case K::Atom: // A Result reason can be an arbitrary atom.
