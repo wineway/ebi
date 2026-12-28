@@ -187,15 +187,18 @@ def dispatch(host, root, tools):
     impl = OUTCOME.replace("-> {error, Why};", "-> marks:event(5), {error, translated};")
     (root / "outcome.ebi").write_text(impl.replace("BODY", "marks:event(5), F(X), F(X)"))
     host.compile(tests / "llvm_dispatch.cpp", root / "dispatch.o")
-    pairs = dict.fromkeys(("explicit", "statement", "field"), "direct")
     for level, inline in product(range(4), (False, True)):
+        pairs = dict.fromkeys(("explicit", "statement", "field"), "direct")
+        if inline:
+            pairs["direct"] = "unwrapped"
         flags = [f"-O{level}"] + ([] if inline else ["--no-inline"])
         out = root / "dispatch" / "-".join(flags)
         host.run(host.ebi, "build", src, *flags, "--emit-llvm", "--opt-report", "-o", out)
         abi = json.loads((out / "dispatch.abi.json").read_bytes())
         host.link(root / "run", root / "dispatch.o", *sorted(out.glob("*.o")),
                   flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
-        host.run(root / "run", str(abi["atoms"]["translated"]), str(abi["status"]["case_clause"]))
+        host.run(root / "run", str(abi["atoms"]["translated"]), str(abi["status"]["case_clause"]),
+                 str(abi["atoms"]["missing"]))
         costs = compare(tools, out, "dispatch", pairs)
         for name, row in costs.items():
             targets = row["before_targets"]

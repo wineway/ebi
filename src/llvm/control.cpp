@@ -369,8 +369,7 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
             }
         }
         auto* status = llvm::dyn_cast<llvm::PHINode>(column->data);
-        if (!common && status && status->getParent() == b.GetInsertBlock() && owners.empty() &&
-            afterScopes.empty() && status->getNumIncomingValues() >= 2) {
+        if (status && owners.empty() && afterScopes.empty() && status->getNumIncomingValues() >= 2) {
             auto keys = knownStatuses(choices, outer, *status, atoms);
             if (!keys.empty()) {
                 auto* first = block("status.arm");

@@ -240,19 +240,17 @@ Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, cons
 }
 
 namespace {
-// A producer may choose a callback, or a callback may produce a status,
-// immediately consumed by a switch. Join and dispatch then cancel. Wait
-// for the complete function so we see delayed/repeated uses as well.
+// A producer may choose a callback, or a callback may produce a status.
+// Wait for the complete function so we see delayed/repeated uses as well.
 void routeLocalChoice(llvm::SwitchInst* dispatch) {
-    auto* join = dispatch->getParent();
+    auto* at = dispatch->getParent();
     auto* tag = llvm::dyn_cast<llvm::PHINode>(dispatch->getCondition());
-    if (!tag || tag->getParent() != join || !tag->hasOneUse() || join->hasAddressTaken() ||
-        join->getFirstNonPHIIt() != dispatch->getIterator() ||
+    if (!tag || !tag->hasOneUse() || tag->getParent()->hasAddressTaken() ||
         tag->getNumIncomingValues() != dispatch->getNumSuccessors())
         return;
 
-    // No cloning or deletion of an arm. In particular an effect between
-    // selection and invocation, even a single call, rules out this path.
+    auto* join = tag->getParent();
+    bool immediate = at == join && join->getFirstNonPHIIt() == dispatch->getIterator();
     std::map<Block*, Block*> edges;
     for (unsigned i = 0; i < tag->getNumIncomingValues(); ++i) {
         auto* key = llvm::dyn_cast<llvm::ConstantInt>(tag->getIncomingValue(i));
@@ -261,13 +259,41 @@ void routeLocalChoice(llvm::SwitchInst* dispatch) {
         if (!key || !br || br->isConditional() || from == join)
             return;
         auto* to = dispatch->findCaseValue(key)->getCaseSuccessor();
-        if (to == join || to == from || !to->phis().empty() || to->getSinglePredecessor() != join ||
+        if (to == join || to == from || !to->phis().empty() || to->getSinglePredecessor() != at ||
             !edges.emplace(to, from).second)
             return;
     }
     for (auto [to, from] : edges)
         if (edges.contains(from))
             return;
+
+    // An intervening operation must run once and in place. If the
+    // producer only chooses two constant tags on empty edges, we can
+    // defer just its integer comparison until after that work.
+    llvm::BranchInst* fork = nullptr;
+    llvm::ICmpInst* test = nullptr;
+    Block* targets[2]{};
+    if (!immediate) {
+        if (edges.size() != 2)
+            return;
+        auto* head = edges.begin()->second->getSinglePredecessor();
+        if (!head || head == join || head == at)
+            return;
+        fork = llvm::dyn_cast<llvm::BranchInst>(head->getTerminator());
+        if (!fork || !fork->isConditional())
+            return;
+        test = llvm::dyn_cast<llvm::ICmpInst>(fork->getCondition());
+        if (!test || test->getParent() != head || !test->hasOneUse())
+            return;
+        for (auto [to, from] : edges) {
+            if (from->getSinglePredecessor() != head || from->size() != 1 ||
+                from->hasAddressTaken() || to == head || from == at)
+                return;
+            targets[fork->getSuccessor(0) == from ? 0 : 1] = to;
+        }
+        if (!targets[0] || !targets[1])
+            return;
+    }
     // A capture or success payload can be projected onto its own arm
     // only if that edge dominates every use, including later PHI inputs.
     std::optional<llvm::DominatorTree> dom;
@@ -279,7 +305,7 @@ void routeLocalChoice(llvm::SwitchInst* dispatch) {
             dom.emplace(*dispatch->getFunction());
         auto arm = std::ranges::find_if(edges, [&](auto& edge) {
             return std::ranges::all_of(field.uses(), [&](const llvm::Use& use) {
-                return dom->dominates(llvm::BasicBlockEdge(join, edge.first), use);
+                return dom->dominates(llvm::BasicBlockEdge(at, edge.first), use);
             });
         });
         if (arm == edges.end())
@@ -292,6 +318,26 @@ void routeLocalChoice(llvm::SwitchInst* dispatch) {
     }
     for (auto [field, incoming] : replacements)
         field->replaceAllUsesWith(incoming);
+    if (!immediate) {
+        test->moveBefore(dispatch->getIterator());
+        llvm::BranchInst::Create(targets[0], targets[1], test, dispatch->getIterator());
+        dispatch->eraseFromParent();
+        llvm::BranchInst::Create(join, fork->getIterator());
+        fork->eraseFromParent();
+        while (!join->phis().empty())
+            join->front().eraseFromParent();
+        for (auto [to, from] : edges)
+            from->eraseFromParent();
+        // Keep a simple return next to the test so neither edge needs
+        // to jump over a potentially long continuation at O0.
+        for (auto* target : targets)
+            if (target->size() == 1 && llvm::isa<llvm::ReturnInst>(target->front())) {
+                target->moveAfter(at);
+                break;
+            }
+        llvm::MergeBlockIntoPredecessor(join);
+        return;
+    }
     for (auto [to, from] : edges)
         from->getTerminator()->setSuccessor(0, to);
     join->eraseFromParent();

@@ -1,5 +1,6 @@
 -module(dispatch).
--export([direct/2, explicit/2, statement/2, field/2, owned/2, distinct/2, guarded/2]).
+-export([direct/2, unwrapped/2, explicit/2, statement/2, field/2, owned/2,
+         distinct/2, guarded/2, shared/2]).
 -record(r, {t :: i32(), d :: i32()}).
 
 -spec source(i32()) -> outcome:result(i32()).
@@ -24,6 +25,17 @@ direct(I,D) ->
     case R of
         {error,_} -> {error,translated};
         {ok,X} -> next(X), next(X)
+    end.
+
+%% Spell out the two arguments and branch on the original input.
+-spec unwrapped(i32(),i32()) -> outcome:result(i32()).
+unwrapped(I,D) ->
+    marks:event(1),
+    marks:event(2), _ = 1 div D,
+    marks:event(5),
+    case I of
+        0 -> {error,translated};
+        _ -> next(I), next(I)
     end.
 
 -spec explicit(i32(),i32()) -> outcome:result(i32()).
@@ -53,6 +65,15 @@ owned(I,D) ->
     R = outcome:bind(source(I),make(D)),
     marks:event(3),
     R.
+
+%% The status is still needed after the first selection.
+-spec shared(i32(),i32()) -> outcome:result(i32()).
+shared(I,D) ->
+    R = source(I),
+    marks:event(2),
+    A = case R of {ok,X} -> next(X); {error,_} -> {ok,D} end,
+    marks:event(3),
+    case R of {ok,_} -> A; {error,Why} -> {error,Why} end.
 
 -spec distinct(i32(),i32()) -> outcome:result(i32()).
 distinct(I,D) ->
