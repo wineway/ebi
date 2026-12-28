@@ -1,3 +1,5 @@
+#include "ebi/contracts.hpp"
+#include "ebi/heap.hpp"
 #include "emitter.hpp"
 
 #include <algorithm>
@@ -51,6 +53,12 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
     result.logical = type;
 
     auto zero = [&](auto&& self, const Ty& field) -> Value {
+        if (heapCell(field) || buffer(field)) {
+            Value v{heapCell(field) ? Value::Cell : Value::Buffer, b.getInt64(0), false, nullptr,
+                    field};
+            v.writableBytes = true;
+            return v;
+        }
         if (field->kind == K::Fun)
             return {Value::Callback, nullptr, false, nullptr, field};
         // A preceding literal pattern can split one integer domain into
@@ -175,6 +183,11 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
     // Inactive edges carry inert bits and no function target. In particular
     // they must never use a capture defined in a different predecessor.
     auto blank = [&](auto&& self, const Value& item) -> Value {
+        if (item.kind == Value::Cell || item.kind == Value::Buffer) {
+            auto v = item;
+            v.data = b.getInt64(0);
+            return v;
+        }
         if (item.kind == Value::Callback)
             return {Value::Callback, nullptr, false, nullptr, item.type};
         if (tupleScope && item.kind == Value::Bytes && item.literalBytes) {
@@ -231,6 +244,23 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         auto result = *target;
         result.closure = std::move(closure);
         return result;
+    }
+    if (all(Value::Cell) || all(Value::Buffer)) {
+        Value joined = first;
+        bool same = true;
+        for (const auto& value : values) {
+            if (!equal(value.type, first.type))
+                reject(loc, "different resource types on selection edges");
+            same &= value.data == first.data;
+            joined.writableBytes &= value.writableBytes;
+        }
+        if (!same) {
+            auto* phi = b.CreatePHI(b.getInt64Ty(), values.size(), "selection.handle");
+            for (size_t i = 0; i < values.size(); ++i)
+                phi->addIncoming(values[i].data, exits[i]);
+            joined.data = phi;
+        }
+        return joined;
     }
     if (values.size() == 1 && (variantLayouts || specialized()))
         return first;
@@ -354,7 +384,7 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
 
     // The status and payload are separate SSA components. A failed bind
     // never brings a success payload of the old type into the new join.
-    if ((variantLayouts || specialized()) && all(Value::Result)) {
+    if ((variantLayouts || specialized() || contextual) && all(Value::Result)) {
         Values statuses;
         const Value* exemplar{};
         for (const auto& value : values) {
@@ -370,17 +400,39 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         for (const auto& value : values)
             payloads.push_back(value.fields.empty() ? blank(blank, *exemplar) : value.fields.front());
         Ty payloadType;
-        if (tupleScope && expected && statusUnion(expected))
+        if ((tupleScope || contextual) && expected && statusUnion(expected))
             for (const auto& alt : expected->args)
                 if (alt->kind == K::Product && alt->args[0]->name == "ok")
                     payloadType = alt->args[1];
-        result.fields.push_back(mergeValues(payloads, exits, payloadType, loc));
+        result.fields.push_back(mergeValues(payloads, exits, payloadType, loc, localProduct));
         return result;
     }
 
     // Declared records keep their own layout, including physical field
     // widths. Never reinterpret a record as a tuple with the same head.
     if (first.kind == Value::Aggregate && first.type && record(first.type)) {
+        if (first.type->layout && first.type->layout->mode.empty() && resourceType(first.type)) {
+            // A local resource record has a declaration and named fields
+            // but no storage ABI. Keep its columns in SSA across the join.
+            const auto& t = first.type;
+            for (const auto& value : values) {
+                if (value.kind != Value::Aggregate || value.data || !value.type ||
+                    !value.type->layout || !value.type->layout->mode.empty() ||
+                    value.type->module != t->module || value.type->name != t->name ||
+                    value.fields.size() != t->args.size())
+                    reject(loc, "selection has different resource record declarations");
+            }
+            Value result{Value::Aggregate, nullptr, false, nullptr, t};
+            result.logical = expected;
+            for (size_t field = 0; field < t->args.size(); ++field) {
+                Values column;
+                for (const auto& value : values)
+                    column.push_back(value.fields[field]);
+                auto type = field ? t->layout->fieldStorage.at(field - 1) : t->args[0];
+                result.fields.push_back(mergeValues(column, exits, type, loc, true));
+            }
+            return result;
+        }
         Ty common;
         for (const auto& value : values) {
             const auto& type = value.type;

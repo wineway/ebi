@@ -513,7 +513,8 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
         });
         if (unsupportedOperand || !c.boundCleanups.empty() ||
             (!c.pendingCleanups.empty() &&
-             (callerSlot || !buffer(payload) || !supportsPendingBuffer(c, tagged))))
+             (callerSlot || (!buffer(payload) && !heapCell(payload)) ||
+              !supportsPendingHandle(c, tagged))))
             reject(loc, "nested resource scopes need pending-cleanup support");
         for (const auto& [_, plans] : c.cleanups)
             for (const auto& plan : plans)

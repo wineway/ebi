@@ -89,15 +89,25 @@ std::optional<std::string> tagOf(const Node& p) {
         return p->args.front()->text;
     return tagOf(p->type);
 }
+// A catch-all pattern may already be narrowed to the unhandled tags.
+// Distinguish paths even when more than one tag carries a handle.
+bool possiblePath(const Ty& t, const Path& path, size_t depth) {
+    if (!t || t->kind == K::Any || t->kind == K::Var || t->kind == K::Meta) return true;
+    if (modeType(t)) return possiblePath(t->args[0], path, depth);
+    if (t->kind == K::Union)
+        return std::ranges::any_of(t->args, [&](const Ty& alt) {
+            return possiblePath(alt, path, depth);
+        });
+    if (depth == path.size() || t->kind != K::Product) return containsHandle(t);
+    const auto& step = path[depth];
+    if (step.arity != t->args.size()) return false;
+    if (auto tag = tagOf(t); tag && step.tag && *tag != *step.tag) return false;
+    return possiblePath(t->args[step.field], path, depth + 1);
+}
 bool fits(const Ref& ref, const Node& p, size_t depth = 0) {
     if (p->op == Op::Match)
         return fits(ref, p->args[0], depth) && fits(ref, p->args[1], depth);
-    if (p->op == Op::Var) {
-        // A fallback variable may have been narrowed to the error side.
-        if (p->type && !containsHandle(p->type) && p->type->kind != K::Any &&
-            p->type->kind != K::Var && p->type->kind != K::Meta) return false;
-        return true;
-    }
+    if (p->op == Op::Var) return possiblePath(p->type, ref.path, depth);
     // An opaque handle has no source-level destructuring pattern. For an
     // aggregate, follow every enclosing tuple, not just the outermost tag.
     if (p->op != Op::Tuple || depth == ref.path.size()) return false;

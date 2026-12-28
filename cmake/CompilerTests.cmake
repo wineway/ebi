@@ -34,6 +34,8 @@ if(EBI_ENABLE_RUNTIME)
         "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(llvm_record_flow llvm_record_flow.py "${CMAKE_CXX_COMPILER}"
         "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_record_paths llvm_record_paths.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(llvm_handoffs llvm_handoffs.py "${CMAKE_CXX_COMPILER}"
         "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "$<TARGET_FILE:test_llvm_probe>"
         "${CMAKE_EXE_LINKER_FLAGS}")

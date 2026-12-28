@@ -45,9 +45,9 @@ void Emitter::checkBinding(const RuntimeNode& pat, const Value& input, const Val
     if (input.kind == Value::Cell || input.kind == Value::Buffer) {
         if (input.data != bound.data)
             lost(pat->loc, "binding changed handle");
-        auto it = std::ranges::find(owners, input.data, &Owner::identity);
-        if (it != owners.end())
-            noteHandoff(*it, pat->loc, pat->valueId, "binding", pat->text, pat->binding, path);
+        for (const auto& held : owners)
+            if (held.names(input.data))
+                noteHandoff(held, pat->loc, pat->valueId, "binding", pat->text, pat->binding, path);
     }
     for (size_t i = 0; i < input.fields.size(); ++i) {
         auto pos = i + (input.kind == Value::Result ? 2 : 1);
@@ -63,22 +63,25 @@ V* Emitter::transfer(const Value& value, const Loc& loc, V* physical, std::strin
     bool handle = value.kind == Value::Cell || value.kind == Value::Buffer;
     if (!handle && value.kind != Value::Bytes)
         return physical;
-    auto it = std::ranges::find(owners, value.data, &Owner::identity);
-    if (it == owners.end())
+    auto owns = [&](const Owner& held) { return held.names(value.data); };
+    if (std::ranges::none_of(owners, owns))
         reject(loc, "cannot transfer a borrowed value or an untracked native allocation");
     if (handle) {
-        if (value.kind != it->kind || physical != it->identity ||
-            !physical->getType()->isIntegerTy(64))
+        if (physical != value.data || !physical->getType()->isIntegerTy(64))
             lost(loc, "handle or representation changed at handoff");
         auto kind = target.empty()                     ? "result"
                     : target.starts_with("ebi_rt_v1_") ? "consume"
                                                        : "argument";
-        noteHandoff(*it, loc, valueId, kind, target, operand);
+        for (const auto& held : owners) {
+            if (!owns(held)) continue;
+            if (held.kind != value.kind) lost(loc, "incompatible conditional owner");
+            noteHandoff(held, loc, valueId, kind, target, operand);
+        }
         auto* marker = b.Insert(new llvm::FreezeInst(physical));
         handoffs.push_back({marker, physical, loc, std::move(target), operand, loop});
         physical = marker;
     }
-    owners.erase(it);
+    std::erase_if(owners, owns);
     return physical;
 }
 

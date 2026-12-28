@@ -41,19 +41,18 @@ test(B,A) -> """
             ("incompatible scalar selection",
              "X=case B of true -> A; false -> false end, is_integer(X)"),
             ("selection has different native record layouts",
-             "X=case B of true -> #left{a=A}; false -> #right{a=A} end, element(2,X) =:= A"),
-            ("selection retains a branch-local resource",
-             "C=case B of true -> {ok,T}=ebi_heap:alloc(A), T; "
-             "false -> {ok,U}=ebi_heap:alloc(A), U end, ebi_heap:take(C) =:= A"),
-            ("selection requires scalar values or a single native record layout",
-             "{ok,C}=ebi_heap:alloc(A), {ok,D}=ebi_heap:alloc(A), "
-             "X=case B of true -> C; false -> D end, ebi_heap:take(X) =:= A"),
-            ("selection has different outstanding resource cleanups",
-             "{ok,C}=ebi_heap:alloc(A), X=case B of true -> ebi_heap:take(C); "
-             "false -> ebi_heap:load(C) end, X =:= A")):
+             "X=case B of true -> #left{a=A}; false -> #right{a=A} end, element(2,X) =:= A")):
         source.write_text(header + body + ".\n")
         run(EBI, "build", source, "--backend", "llvm", "-o", root / "unsupported",
             reject="E_LLVM_UNSUPPORTED: llvm/linux-x86_64 " + reason)
+    # The corresponding positive joins now run under llvm_record_paths.
+    for body in (
+            "{ok,C}=ebi_heap:alloc(A), X=case B of true -> ebi_heap:take(C); "
+            "false -> ebi_heap:load(C) end, ebi_heap:load(C) =:= X",
+            "{ok,C}=ebi_heap:alloc(A), {ok,D}=ebi_heap:alloc(A), "
+            "X=case B of true -> C; false -> D end, ebi_heap:take(X), ebi_heap:load(C) =:= A"):
+        source.write_text(header + body + ".\n")
+        run(EBI, "build", source, "-o", root / "invalid", reject="E_USE_AFTER_MOVE")
 
 
 def selections(level):

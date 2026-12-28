@@ -44,6 +44,8 @@ The [initialization tests](initialization.py) check which handler sees a failed 
 
 [Composed updates](llvm_record_flow.py) compare nested calls, four levels of record updates and two independent cells to explicit reconstruction. The [host](llvm_record_flow.cpp) checks the release order for both allocation orders and failure between two calls.
 
+[Conditional ownership](llvm_record_paths.py) runs [branches and ordinary conditional matches](record_moves/paths.ebi). A result can carry a rebuilt record out of a block. The [host](llvm_record_paths.cpp) checks allocation identities, snapshots, quota reuse, exceptions in `after` and cancellation of undelivered results.
+
 ```sh
 ctest --preset clang --output-on-failure -R '^(pattern_coverage|llvm_patterns|initialization|llvm_cells|llvm_catch)$'
 ```

@@ -9,6 +9,8 @@
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/IR/IRBuilder.h>
 
+#include <algorithm>
+
 namespace ebi::aot {
 using V = llvm::Value;
 using T = llvm::Type;
@@ -18,7 +20,7 @@ bool inlineCallbackBody(const RuntimeFunction& function);
 bool listLookupBody(const std::string& module, const RuntimeFunction& function);
 bool indexedVector(const Ty& type);
 std::optional<uint64_t> vectorExtent(const Ty& type, const Loc& loc);
-bool supportsPendingBuffer(const FunctionContract& contract, bool tagged);
+bool supportsPendingHandle(const FunctionContract& contract, bool tagged);
 struct LocalClosure;
 
 struct Value {
@@ -123,6 +125,12 @@ struct Owner {
     V* slot{};
     size_t afterDepth{};
     unsigned origin{};
+    // A join can give one incoming handle a second SSA name on only
+    // some edges. Each such holder has a disjoint acquisition predicate.
+    std::vector<V*> aliases;
+    bool names(V* value) const {
+        return identity == value || std::ranges::contains(aliases, value);
+    }
     bool operator==(const Owner&) const = default;
 };
 
@@ -354,7 +362,9 @@ class Emitter {
     Value tupleArgument(Value value, const Ty& type, const Loc& loc);
     Normal selectClauses(const RuntimeClauses& clauses, const Values& inputs, Env& env,
                          const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc,
-                         Status miss = FunctionClause);
+                         Status miss = FunctionClause, std::optional<size_t> before = {});
+    void joinOwners(const std::vector<Owner>& incoming, const std::vector<std::vector<Owner>>& paths,
+                    const std::vector<Block*>& exits, const Value& result, const Loc& loc);
     bool emitStatement(const RuntimeNode& node, Env& env);
     Normal blockValue(const RuntimeNodes& body, Env& env);
     void sequence(const RuntimeNodes& body, Env& env);

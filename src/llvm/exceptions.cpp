@@ -10,7 +10,7 @@ namespace {
 // Keep the owner of an undelivered value, including a tagged payload.
 // SSA identities are local to the current segment, also after resumption.
 bool carries(const Value& value, const Owner& held) {
-    if (value.data == held.identity)
+    if (held.names(value.data))
         return true;
     for (const auto& field : value.fields)
         if (carries(field, held))
@@ -147,9 +147,9 @@ bool Emitter::literalError(const RuntimeNode& node) {
     return true;
 }
 
-bool supportsPendingBuffer(const FunctionContract& contract, bool tagged) {
-    // The checked buffer ABI delivers one handle, either directly or as
-    // the sole payload of {ok, B}. No alias or field selection is needed.
+bool supportsPendingHandle(const FunctionContract& contract, bool tagged) {
+    // The checked ABI delivers one buffer or cell handle, either directly
+    // or as the sole payload of {ok, B}.
     const Path payload = tagged ? Path{{1, 2, "ok"}} : Path{};
     for (const auto& [_, plans] : contract.pendingCleanups) {
         if (plans.size() != 1)

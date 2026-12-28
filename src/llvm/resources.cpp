@@ -175,17 +175,31 @@ void Emitter::discard(const RuntimeNode& term, const Value& result) {
     auto it = plans.find(term->valueId);
     if (it == plans.end())
         return;
+    std::set<V*> dropping;
     for (const auto& cleanup : it->second) {
         if (!cleanup.immediate || cleanup.exceptionOnly)
             continue;
-        const auto& actual =
-            result.kind == Value::Result && !result.fields.empty() ? result.fields.front() : result;
-        auto acquisition = std::ranges::find(owners, actual.data, &Owner::identity);
-        if ((actual.kind != Value::Buffer && actual.kind != Value::Cell) ||
-            acquisition == owners.end())
+        const auto* actual = &result;
+        for (const auto& part : cleanup.path) {
+            if (actual->kind == Value::Result && part.field == 1 && part.tag == "ok" &&
+                !actual->fields.empty())
+                actual = &actual->fields.front();
+            else if (actual->kind == Value::Aggregate && part.arity == actual->fields.size())
+                actual = &actual->fields.at(part.field);
+            else
+                reject(term->loc, "unsupported immediate resource projection");
+        }
+        if ((actual->kind != Value::Buffer && actual->kind != Value::Cell) ||
+            std::ranges::none_of(owners, [&](const auto& o) { return o.names(actual->data); }))
             reject(term->loc, "unsupported immediate resource projection");
-        release(*acquisition);
-        owners.erase(acquisition);
+        dropping.insert(actual->data);
+    }
+    for (size_t i = owners.size(); i && !dropping.empty(); --i) {
+        const auto& held = owners[i - 1];
+        if (std::ranges::any_of(dropping, [&](auto* data) { return held.names(data); })) {
+            release(held);
+            owners.erase(owners.begin() + i - 1);
+        }
     }
 }
 
