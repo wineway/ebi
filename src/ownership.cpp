@@ -230,6 +230,10 @@ class Ownership {
     // One stable identity can pass through multiple ownership bindings.
     // The old binding is dead after a move, even if the callee returns it.
     std::vector<Resource> resources{{}};
+    // Only a fresh binding to a static projection can stand for an
+    // intermediate record in an update. Bindings distinguish snapshots
+    // even when the two tuples happen to contain identical owners.
+    std::map<unsigned, Node> fieldSources;
     struct Scope {
         std::vector<Anchor> anchors;
         const Nodes& body;
@@ -909,60 +913,99 @@ class Ownership {
         return result;
     }
 
-    Value recordVersion(const Node& e, const Value& previous, State& state) {
-        const auto& block = e->args[1];
-        const auto& field = *block->recordField;
-        const auto& old = previous.front();
-        auto error = "E_RESOURCE_VERSION: #" + field.record + "." + field.field + " ";
-        // Expansion marks only a single source update. Its first two
-        // bindings save the base and the result of the explicit field call.
-        const auto& source = block->args.at(0)->args.at(1);
-        const auto& step = block->args.at(1)->args.at(1);
-        if (source->op != Op::Var || !source->binding || source->text != e->versionOf)
-            reject(e, old.id, error + "update base must be the previous binding");
-        if (previous.size() != 1 || old.path.size() != 1 || old.path[0].tag != field.record ||
-            old.path[0].arity != field.arity || old.path[0].field != field.slot)
-            reject(e, old.id, error + "must be the only resource field");
-        if (step->op != Op::Call || !step->target || step->target->external || !step->target->sig ||
-            !isHandle(base(step->type)) || containsLocalValue(step->type))
-            reject(e, old.id, error + "requires a checked direct call returning an owner");
-        const auto& tuple = block->args.back();
-        const auto& saved = block->args[0]->args[0];
-        const auto& returned = block->args[1]->args[0];
-        if (tuple->op != Op::Tuple || tuple->args.size() != field.arity ||
-            !returned->binding || tuple->args[field.slot]->binding != returned->binding)
-            reject(e, old.id, error + "must be rebuilt from the call result");
-        for (size_t i = 1; i < tuple->args.size(); ++i) {
-            if (i == field.slot) continue;
-            const auto& value = tuple->args[i];
-            if (!value->recordField || value->recordField->slot != i ||
-                value->args[1]->binding != saved->binding || !plainField(value->type))
-                reject(e, old.id, error + "can only retain plain fields");
-        }
-
-        bool explicitInput = false, alias = false;
-        for (size_t i = 0; i < step->args.size(); ++i) {
-            if (access(step->target->sig->inputs.at(i), {}) != own) continue;
-            const auto& arg = step->args[i];
+    // Follow a chain of checked calls only through owning argument
+    // positions. A use in an unrelated operand, borrow or ordinary block
+    // cannot account for the updated field.
+    bool receives(const Node& call, const Node& source, const RecordFieldAccess& field,
+                  const State& state, Id old, bool& alias) const {
+        if (call->op != Op::Call || !call->target || call->target->external ||
+            !call->target->sig || !isHandle(base(call->type)) || containsLocalValue(call->type))
+            return false;
+        for (size_t i = 0; i < call->args.size(); ++i) {
+            if (access(call->target->sig->inputs.at(i), {}) != own) continue;
+            const auto& arg = call->args[i];
             if (arg->op == Op::Var && state.vars.contains(arg->text))
-                alias |= has(state.vars.at(arg->text), old.id);
+                alias |= has(state.vars.at(arg->text), old);
             if (arg->op == Op::Call && arg->recordField && *arg->recordField == field &&
                 arg->args[1]->op == Op::Var && arg->args[1]->binding == source->binding)
-                explicitInput = true;
+                return true;
+            if (receives(arg, source, field, state, old, alias)) return true;
         }
-        if (!explicitInput)
-            reject(e, old.id, error + (alias ? "must be passed explicitly instead of an alias"
-                                            : "call must consume the previous field directly"));
+        return false;
+    }
 
-        // Use ordinary call reservations, failure edges and block cleanups.
-        // The same physical handle can be returned under a fresh holder.
-        auto start = resources.size();
-        auto result = eval(block, state);
-        if (!state.moved.contains(old.id) || result.size() != 1 || result[0].path != old.path ||
-            result[0].id < start || resources[result[0].id].permission != own ||
-            resources[result[0].id].region)
-            reject(e, old.id, error + "must replace the consumed field with an independent owner");
-        return result;
+    Value recordVersion(const Node& e, const Value& previous, State& state) {
+        auto block = e->args[1];
+        auto issue = [&](const RecordFieldAccess& field, const std::string& why) {
+            reject(e, previous.front().id, "E_RESOURCE_VERSION: #" + field.record + "." +
+                                            field.field + " " + why);
+        };
+        Path path;
+        Node parent;
+        while (true) {
+            const auto& field = *block->recordField;
+            const auto& saved = block->args.front()->args[0];
+            const auto& source = block->args.front()->args[1];
+            if (source->op != Op::Var || !source->binding ||
+                (!parent && source->text != e->versionOf))
+                issue(field, "update base must be the previous binding");
+            if (parent) {
+                auto it = fieldSources.find(source->binding);
+                if (it == fieldSources.end() || *it->second->recordField != *parent->recordField ||
+                    it->second->args[1]->binding != parent->args.front()->args[1]->binding)
+                    issue(field, "intermediate binding must project the previous record path");
+            }
+            path.push_back({field.slot, field.arity, field.record});
+            const auto& tuple = block->args.back();
+            if (tuple->op != Op::Tuple || tuple->args.size() != field.arity ||
+                block->args.size() != field.arity + 1)
+                issue(field, "invalid record reconstruction");
+            // Each level saves the base, inherited fields (in declaration
+            // order), and finally the explicit result, before rebuilding.
+            size_t retained = 1;
+            for (size_t i = 1; i < tuple->args.size(); ++i) {
+                if (i == field.slot) continue;
+                const auto& binding = block->args.at(retained++);
+                const auto& value = binding->args[1];
+                if (!value->recordField || value->recordField->slot != i ||
+                    value->recordField->record != field.record ||
+                    value->args[1]->binding != saved->binding ||
+                    tuple->args[i]->binding != binding->args[0]->binding)
+                    issue(field, "must retain the original sibling fields");
+            }
+            const auto& returned = block->args.at(retained);
+            if (!returned->args[0]->binding ||
+                tuple->args[field.slot]->binding != returned->args[0]->binding)
+                issue(field, "must be rebuilt from the call result");
+            const auto& step = returned->args[1];
+            if (step->op == Op::Block && step->recordField) {
+                parent = block;
+                block = step;
+                continue;
+            }
+            auto old = std::ranges::find(previous, path, &Ref::path);
+            if (old == previous.end() || std::ranges::count(previous, path, &Ref::path) != 1)
+                issue(field, "must identify one previous resource at the updated path");
+            bool alias = false;
+            if (!receives(step, source, field, state, old->id, alias))
+                issue(field, alias ? "must be passed explicitly instead of an alias"
+                                   : "call must consume the previous field directly");
+
+            auto start = resources.size();
+            auto result = eval(e->args[1], state);
+            auto next = std::ranges::find(result, path, &Ref::path);
+            if (!state.moved.contains(old->id) || result.size() != previous.size() ||
+                next == result.end() || next->id < start || resources[next->id].permission != own ||
+                resources[next->id].region)
+                issue(field, "must replace the consumed field with an independent owner");
+            for (const auto& ref : previous) {
+                if (ref.path == path) continue;
+                live(ref, state, e);
+                if (!std::ranges::contains(result, ref))
+                    issue(field, "must preserve every other owner at its original path");
+            }
+            return result;
+        }
     }
 
     Value eval(const Node& e, State& state) {
@@ -997,6 +1040,9 @@ class Ownership {
             auto bound = matching(refs, xs[0]);
             if (bound.size() != refs.size())
                 reject(e, refs.front().id, "E_RESOURCE_MATCH: badmatch could expose an owner");
+            if (!bound.empty() && xs[0]->op == Op::Var && xs[0]->binding &&
+                !state.vars.contains(xs[0]->text) && rhs->op == Op::Call && rhs->recordField)
+                fieldSources.emplace(xs[0]->binding, rhs);
             bind(xs[0], bound, state);
             return bound;
         }

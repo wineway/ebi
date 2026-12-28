@@ -79,9 +79,20 @@ class Expansion {
         bool reorder = !std::ranges::is_sorted(positions);
         // A returned owner needs its own binding before tuple construction.
         // Keep the base and call in source order regardless of field order.
-        bool step = version && base && positions.size() == 1 && raw->args[1]->op == Op::Call;
+        bool step = version && base && positions.size() == 1 &&
+                    (raw->args[1]->op == Op::Call || uses.contains(raw->args[1].get()));
+        // Save the inherited projections while the base is still intact.
+        // This is safe only for the compiler's static, effect-free reads.
+        // Their holders are checked again when constructing the new tuple.
+        if (step) {
+            for (size_t i = 0; i < fields.size(); ++i) {
+                if (i == positions.front()) continue;
+                auto field = select(std::make_shared<Expr>(*base), decl->second, i, raw->loc);
+                values[i] = bindOnce(field, before);
+            }
+        }
         for (size_t i = 0; i < positions.size(); ++i) {
-            auto value = rewrite(raw->args[i + syntax.hasBase], pattern);
+            auto value = rewrite(raw->args[i + syntax.hasBase], pattern, step);
             if (!pattern && (reorder || step)) {
                 // Keep the same field context that the tuple checker would
                 // have passed to literals and anonymous functions.

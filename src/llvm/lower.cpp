@@ -501,7 +501,17 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
                                    {"origin", event.source},
                                    {"evidence", "checked source event"}});
         }
-        if (!c.argumentCleanups.empty() || !c.boundCleanups.empty() ||
+        // An unnamed handle returned by an inner call is already held in
+        // owners. Every failure in a later operand or entry check unwinds
+        // it, and arguments() commits the handoff immediately before entry.
+        bool unsupportedOperand = std::ranges::any_of(c.argumentCleanups, [](const auto& entry) {
+            const auto& plans = entry.second;
+            if (plans.size() != 1) return true;
+            const auto& plan = plans.front();
+            return !plan.exceptionOnly || !plan.path.empty() || !plan.existing.empty() ||
+                   !plan.forwarded.empty() || !plan.binding.empty();
+        });
+        if (unsupportedOperand || !c.boundCleanups.empty() ||
             (!c.pendingCleanups.empty() &&
              (callerSlot || !buffer(payload) || !supportsPendingBuffer(c, tagged))))
             reject(loc, "nested resource scopes need pending-cleanup support");

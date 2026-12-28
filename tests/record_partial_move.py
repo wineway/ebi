@@ -89,7 +89,7 @@ def invalid_versions():
         assert why in msg and "resource acquired from ebi_heap:alloc" in msg, msg
 
     for rhs in ("begin R#r{t = f(R#r.t)} end", "R#r{t = R#r.t}", "R#r{other = 9}",
-                "R#r{t = f(R#r.t), other = 9}", "R#r{t = f(f(R#r.t))}"):
+                "R#r{t = f(R#r.t), other = 9}", "R#r{t = f(f(C))}"):
         check(source(f"R := {rhs}, {TAKE}"), "E_RESOURCE_VERSION", ":=")
     check(source(f"R := R#r{{t = f(R#r.t), t = C}}, {TAKE}"), "E_RECORD_FIELD: repeated", ":=")
     for expr in ("ebi_heap:store(R#r.t, N)", "R#r.t + 1"):
@@ -100,7 +100,36 @@ def invalid_versions():
     pair = source(f"{UPDATE}, {TAKE}").replace("other :: u32()", f"other :: {CELL}")
     check(pair.replace("other = 7", "other = C"), "E_DUPLICATE_OWNER", "other = C")
     pair = pair.replace("R = #r", "{ok, D} = heap:new(N), R = #r").replace("other = 7", "other = D")
-    check(pair, "E_RESOURCE_VERSION: #r.t must be the only resource field", ":=")
+    check(pair)
+    check(pair.replace(UPDATE, "Old = R, " + UPDATE).replace(TAKE, "ebi_heap:take(Old#r.other)"),
+          "E_USE_AFTER_MOVE", "take(Old#r.other)")
+    check(pair.replace(TAKE, "ebi_heap:take(D), ebi_heap:take(R#r.other)"),
+          "E_USE_AFTER_MOVE", "take(R#r.other)")
+    steal = f"-spec steal(unique({CELL}), unique({CELL})) -> {CELL}.\nsteal(A, _) -> A."
+    check(pair.replace(UPDATE_CELL, steal).replace("f(R#r.t)", "steal(R#r.t, D)"),
+          "E_USE_AFTER_MOVE", ":=")
+
+
+def composition():
+    for helper in (PASS, UPDATE_CELL):
+        text = source(f"R := R#r{{t = f(f(R#r.t))}}, {TAKE}", function=helper)
+        dump = check(text)
+        assert re.search(r"cleanup operand .*exit=exception .*path=root", dump)
+        check(text.replace(TAKE, "ebi_heap:take(C)"), "E_USE_AFTER_MOVE", "take(C)")
+    nested = source(f"""X = #x{{r = R, keep = 8}},
+    P = X#x.r,
+    X := X#x{{r = P#r{{t = f(P#r.t)}}}},
+    7 = X#x.r#r.other, 8 = X#x.keep,
+    ebi_heap:take(X#x.r#r.t)""")
+    nested = nested.replace(UPDATE_CELL, "-record(x, {r :: #r{}, keep :: u32()}).\n" + UPDATE_CELL)
+    check(nested)
+    for rhs in ("R", "R#r{other = N}", "erlang:element(2, X)"):
+        check(nested.replace("P = X#x.r", "P = " + rhs), "intermediate binding", "X :=")
+    check(nested.replace("P = X#x.r", "P = X#x.r, Q = P").replace("f(P#r.t)", "f(Q#r.t)"),
+          "consume the previous field", "X :=")
+    check(nested.replace("X#x.r#r.t)", "P#r.t)"), "E_USE_AFTER_MOVE", "take(P#r.t)")
+    check(nested.replace("X :=", "P := P#r{t = f(P#r.t)}, X :="),
+          "E_USE_AFTER_MOVE", "X :=")
 
 
 def permissions():
@@ -168,6 +197,7 @@ with TemporaryDirectory(prefix="ebi-field-move-") as tmp:
     path = Path(tmp) / "field_move.ebi"
     versions()
     invalid_versions()
+    composition()
     permissions()
     buffers()
     plain_record()

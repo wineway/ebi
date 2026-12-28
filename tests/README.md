@@ -42,6 +42,8 @@ The [initialization tests](initialization.py) check which handler sees a failed 
 
 [Handoff validation](llvm_handoffs.py) follows a buffer through a separately published interface and checks the order of the last argument, a legacy entry check and the callee. Its [host](llvm_handoffs.cpp) injects failures at all three sites and identifies each released allocation. Negative controls substitute IR or ELF from a build with an extra allocation, a payload copy or the wrong result handle.
 
+[Composed updates](llvm_record_flow.py) compare nested calls, four levels of record updates and two independent cells to explicit reconstruction. The [host](llvm_record_flow.cpp) checks the release order for both allocation orders and failure between two calls.
+
 ```sh
 ctest --preset clang --output-on-failure -R '^(pattern_coverage|llvm_patterns|initialization|llvm_cells|llvm_catch)$'
 ```
