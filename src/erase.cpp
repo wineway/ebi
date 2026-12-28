@@ -15,7 +15,7 @@
 
 namespace ebi {
 namespace {
-bool staticOperation(const Module& m, const Function& f) {
+bool staticOperation(const Program& program, const Module& m, const Function& f) {
     const auto& source = f.instanceOf ? *f.instanceOf : f;
     auto monad = [](const std::string& name) {
         return name == "monad" || name == "monad_fail";
@@ -29,7 +29,31 @@ bool staticOperation(const Module& m, const Function& f) {
     bool selected = f.instanceOf && std::ranges::any_of(source.sig->interfaces, [&](auto& item) {
         return monad(item.second) && f.constructorBindings.contains(item.first);
     });
-    if (!registered && !selected) return false;
+    // A private producer of the form p(X) -> M:pure(expr(X)) is the
+    // introduction of the selected constructor. Keep the checked payload
+    // computation and the actual pure body together at its use sites. A
+    // structural alias, a helper named pure or a public entry is insufficient.
+    auto injection = [&] {
+        if (f.exported || f.clauses.size() != 1 || !f.sig->output->application)
+            return false;
+        auto& clause = f.clauses.front();
+        if (!clause.guards.empty() || clause.body.size() != 1 ||
+            !std::ranges::all_of(clause.patterns, [](const Node& p) { return p->op == Op::Var; }))
+            return false;
+        auto& expr = clause.body.front();
+        if (expr->op != Op::Call || !expr->target || expr->target->external)
+            return false;
+        auto target = expr->target->instanceOf ? expr->target->instanceOf : expr->target;
+        auto& head = f.sig->output->application;
+        if (head->kind != K::Hkt || head->module != target->module ||
+            target->key != Key{"pure", 1})
+            return false;
+        auto& owner = program.modules.at(target->module);
+        return std::ranges::any_of(owner.behaviours, [&](const Behaviour& impl) {
+            return monad(impl.name) && impl.constructor == Key{head->name, 1};
+        });
+    };
+    if (!registered && !selected && !injection()) return false;
     // A recursive computation needs its loop or call boundary. Keep
     // specializing the non-recursive operations it uses.
     std::set<const Function*> seen;
@@ -316,7 +340,7 @@ RuntimeProgram lower(Verified checked) {
             function.output = f.sig->output;
             function.requested = !f.specialization.requests.empty();
             function.instance = f.instanceOf != nullptr;
-            function.monadOperation = staticOperation(m, f);
+            function.monadOperation = staticOperation(p, m, f);
             if (auto* source = lengthTemplate(p, f))
                 function.indexTemplate = source->runtimeKey();
             function.constructorBindings = f.constructorBindings;

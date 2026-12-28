@@ -1,0 +1,9 @@
+-module(plainid).
+-behaviour(monad, [identity/1]).
+-export_type([identity/1]).
+-export_ebi([pure/1, bind/2]).
+-type identity(A) :: A.
+-spec pure(A) -> identity(A).
+pure(X) -> X.
+-spec bind(identity(A), fun((A) -> identity(B))) -> identity(B).
+bind(X, F) -> F(X).

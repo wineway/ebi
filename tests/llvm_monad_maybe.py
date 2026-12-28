@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from llvm_host import Host, check
 from monad_fixtures import MONAD
 from monad_costs import compare
+from variant_local import cases
 
 
 MARKS = """-module(marks).
@@ -176,6 +177,58 @@ def journal(host, root, tools):
         compare(tools, out, "ledger", pairs)
 
 
+def identity(host, root, tools, effects):
+    tests = Path(__file__).parent
+    source = (tests / "variants/identity_cost.ebi").read_text()
+    impl = (tests / "variants/plainid.ebi").read_text()
+    pairs = dict.fromkeys(("via_hkt", "explicit", "statement", "field", "mapped", "applied"),
+                          "direct")
+    if effects:
+        impl = impl.replace("-> X.", "-> marks:event(6), X.")
+        impl = impl.replace("-> F(X).", "-> marks:event(5), F(X).")
+        # The derived ap binds the function before mapping the input.
+        source = source.replace("direct/1,", "direct/1, direct_ap/1,")
+        source = source.replace("direct(X) -> X > 0.", """direct(X) ->
+    marks:event(6), marks:event(5), V = X > 0, marks:event(6), V.
+-spec direct_ap(i32()) -> boolean().
+direct_ap(X) ->
+    marks:event(6), marks:event(5), marks:event(5), V = X > 0, marks:event(6), V.""")
+        pairs["applied"] = "direct_ap"
+    work = root / ("identity-effects" if effects else "identity")
+    work.mkdir(exist_ok=True)
+    src = work / "identity_cost.ebi"
+    src.write_text(source)
+    (work / "plainid.ebi").write_text(impl)
+    (work / "monad.ebi").write_text(MONAD)
+    (work / "marks.ebi").write_text(MARKS)
+    host.compile(tests / "llvm_identity.cpp", work / "host.o", f"-DEFFECTS={int(effects)}")
+    values = [str(x) for x, in cases(1)]
+
+    def build(out, *flags):
+        host.run(host.ebi, "build", src, *flags, "--emit-llvm", "--opt-report", "-o", out)
+        host.link(work / "run", work / "host.o", *sorted(out.glob("*.o")),
+                  flags=["-Wl,--wrap=ebi_rt_v1_alloc"] if effects else [])
+        host.run(work / "run", *values)
+
+    for level, inline in product(range(4), (False, True)):
+        flags = [f"-O{level}"] + ([] if inline else ["--no-inline"])
+        out = work / "-".join(flags)
+        build(out, *flags)
+        costs = compare(tools, out, "identity_cost", pairs, arity=1)
+        if not effects:
+            for cost in costs.values():
+                check(not cost["before_targets"] and not cost["after_targets"], cost)
+    if not effects:
+        # Without normalization the explicitly named helpers stay out of
+        # line. Neither a matching scalar layout nor a symbol name suffices.
+        out = work / "disabled"
+        build(out, "-O0", "--no-inline", "--no-monad-normalization")
+        info = json.loads((out / "identity_cost.opt.json").read_bytes())
+        prefix = "ebi_13_identity_cost_"
+        row, = (r for r in info["before"] if r["symbol"] == prefix + "via_hkt_1")
+        check(row["direct_calls"] == [prefix + "start_1", prefix + "next_1"], row)
+
+
 def run(root):
     host = Host(sys.argv[1:5] + [root] + sys.argv[6:])
     tools = SimpleNamespace(objdump=sys.argv[5])
@@ -186,6 +239,8 @@ def run(root):
         flags = [f"-O{level}"] + ([] if inline else ["--no-inline"])
         exercise(host, root, tools, kind, flags)
     journal(host, root, tools)
+    for effects in (False, True):
+        identity(host, root, tools, effects)
 
 
 if __name__ == "__main__":
