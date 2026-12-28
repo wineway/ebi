@@ -40,8 +40,8 @@ bool localHere(Ty t) {
 }
 
 // Permissions are selected at the formal parameter, including nested fields.
-// The allocation expression may be unique, but an unannotated A still means
-// a read-only argument. An explicit function type has its own fixed contract.
+// The caller's mode alone cannot set the payload's access requirement.
+// Infer that requirement from use, preserving explicit callback contracts.
 Ty dataType(const Ty& t) {
     if (t->kind == K::Fun || t->kind == K::Pi)
         return t;

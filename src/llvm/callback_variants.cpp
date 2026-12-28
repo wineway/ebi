@@ -169,6 +169,32 @@ bool inlineCallbackBody(const RuntimeFunction& fn) {
     return callable(fn.output) || std::ranges::any_of(fn.inputs, callable);
 }
 
+// A recursive forwarder can pass a literal state to its next invocation.
+// Exclude only rows disproved by a source atom at this exact direct call.
+// Wildcards, guards and repeated bindings still run in their original order.
+// The cell audit makes the same decision from the checked tree without
+// trusting LLVM constants or assuming that the callback is invoked once.
+std::optional<RuntimeClauses> callbackRows(const RuntimeNode& call, const RuntimeFunction& fn) {
+    if (call->op != Op::Call || !inlineCallbackBody(fn))
+        return {};
+    auto impossible = [&](const RuntimeClause& row) {
+        if (row.patterns.size() != call->args.size())
+            return false;
+        for (size_t i = 0; i < row.patterns.size(); ++i) {
+            const auto& arg = call->args[i];
+            const auto& pat = row.patterns[i];
+            if (arg->op == Op::Atom && pat->op == Op::Atom && arg->text != pat->text)
+                return true;
+        }
+        return false;
+    };
+    if (std::ranges::none_of(fn.clauses, impossible))
+        return {};
+    RuntimeClauses result;
+    std::ranges::remove_copy_if(fn.clauses, std::back_inserter(result), impossible);
+    return result;
+}
+
 // A literal failure has no success payload. The checked expansion still
 // visits its success clause during emission. Give that inactive edge the
 // same shape as a dynamic value, without evaluating a missing constructor.
@@ -500,8 +526,10 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     if (specializeResource(fn) || inlineCallbackBody(fn) ||
         specializeOperation(fn, variantLayouts && normalizeMonads))
         specialization.path.push_back(callSite->valueId);
+    auto reduced = callbackRows(node, fn);
+    const auto& rows = reduced ? *reduced : fn.clauses;
     std::optional<BindVariant> bind;
-    if (normalizeMonads && inputs.size() == 2 && inputs[1].kind == Value::Callback &&
+    if (!reduced && normalizeMonads && inputs.size() == 2 && inputs[1].kind == Value::Callback &&
         inputs[1].callback) {
         if (auto tag = standardBind(fn))
             bind = bindPlan(callSite, fn.clauses, fn.inputs[0], fn.output, *tag,
@@ -537,13 +565,14 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     bool finishHere = terminal && !specialization.tupleScope &&
                       ((tailCall && !resources && owners.empty()) || finishStatus);
     Normal result;
-    if (bind)
+    if (reduced && rows.empty())
+        stop(b.getInt32(FunctionClause));
+    else if (bind)
         result = lowerBind(*bind, inputs, {}, finishHere);
     else if (finishHere)
-        clauses(fn.clauses, inputs, fresh, FunctionClause);
+        clauses(rows, inputs, fresh, FunctionClause);
     else
-        result =
-            selectClauses(fn.clauses, inputs, fresh, {}, outputType, fn.loc, FunctionClause, first);
+        result = selectClauses(rows, inputs, fresh, {}, outputType, fn.loc, FunctionClause, first);
     specialization.expanding.erase(expansion);
     if (!resources && owners != incoming)
         reject(loc, "callback specialization changed the caller's cleanup obligations");

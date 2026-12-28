@@ -111,6 +111,7 @@ struct Trace {
     Callable invoke(const RuntimeNode& e, const RuntimeExpr* ref, const Scope& captures,
                     const std::vector<Callable>& operands, bool finalizer) {
         const RuntimeClauses* clauses{};
+        std::optional<RuntimeClauses> reduced;
         Scope env;
         if (ref->op == Op::Lambda) {
             clauses = &ref->clauses;
@@ -119,7 +120,8 @@ struct Trace {
             auto callee = expanded.find({ref->target->module, ref->target->key});
             if (callee == expanded.end())
                 return {};
-            clauses = &callee->second->clauses;
+            reduced = callbackRows(e, *callee->second);
+            clauses = reduced ? &*reduced : &callee->second->clauses;
         } else
             return {};
         // Nested binds can invoke different continuations at the same

@@ -1,0 +1,50 @@
+-module(passing).
+-export([consume/3, mutual/3, shared/3, write/3, guarded/3, miss/1]).
+-type cell() :: ebi_heap:cell(u32()).
+
+-spec take(unique(cell())) -> u32().
+take(X) -> ebi_heap:take(X).
+
+-spec store(borrow_mut(cell())) -> ok.
+store(C) -> ok = ebi_heap:store(C, 7).
+
+-spec consume(u32(), u32(), boolean()) -> u32().
+consume(A, B, Flag) ->
+    {ok, X} = heap:new(A),
+    {ok, Y} = heap:new(B),
+    turns:swap(X, Y, fun take/1, Flag).
+
+-spec mutual(u32(), u32(), boolean()) -> u32().
+mutual(A, B, Flag) ->
+    {ok, X} = heap:new(A),
+    {ok, Y} = heap:new(B),
+    turns:relay(X, Y, fun(C) -> ebi_heap:take(C) end, Flag).
+
+-spec shared(u32(), u32(), boolean()) -> u32().
+shared(A, B, Flag) ->
+    {ok, X} = heap:new(A),
+    {ok, Y} = heap:new(B),
+    turns:relay(X, Y, fun(C) -> ebi_heap:load(C) end, Flag).
+
+-spec write(u32(), u32(), boolean()) -> u32().
+write(A, B, Flag) ->
+    {ok, X} = heap:new(A),
+    {ok, Y} = heap:new(B),
+    ok = turns:swap(X, Y, fun store/1, Flag),
+    ebi_heap:take(X).
+
+-spec guarded(u32(), u32(), boolean()) -> u32().
+guarded(A, B, Flag) ->
+    {ok, X} = heap:new(A),
+    {ok, Y} = heap:new(B),
+    turns:guarded(Flag, X, Y, fun take/1, true).
+
+%% No clause accepts 'missing'. The input's take still has to execute.
+-spec select(A, fun((A) -> B), atom()) -> B.
+select(X, F, first) -> F(X);
+select(X, F, second) -> F(X).
+
+-spec miss(u32()) -> u32().
+miss(N) ->
+    {ok, X} = heap:new(N),
+    select(ebi_heap:take(X), fun(V) -> V end, missing).

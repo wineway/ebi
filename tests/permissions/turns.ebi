@@ -1,0 +1,19 @@
+-module(turns).
+-export_ebi([swap/4, relay/4, guarded/5]).
+
+-spec swap(A, A, once(fun((A) -> B)), boolean()) -> B.
+swap(X, Y, F, true) -> swap(Y, X, F, false);
+swap(X, _, F, false) -> F(X).
+
+-spec relay(A, A, fun((A) -> B), boolean()) -> B.
+relay(X, Y, F, true) -> back(Y, X, F);
+relay(X, _, F, false) -> F(X).
+
+-spec back(A, A, fun((A) -> B)) -> B.
+back(X, Y, F) -> relay(X, Y, F, false).
+
+%% Once the recursive state is false the guard can still miss.
+-spec guarded(boolean(), A, A, once(fun((A) -> B)), boolean()) -> B.
+guarded(B, X, Y, F, true) -> guarded(B, Y, X, F, false);
+guarded(B, X, _, F, false) when B -> F(X);
+guarded(_, _, Y, F, _) -> F(Y).
