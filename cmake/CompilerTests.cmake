@@ -131,6 +131,9 @@ if(EBI_ENABLE_RUNTIME)
         "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${PROJECT_BINARY_DIR}/aot-resident"
         "${CMAKE_EXE_LINKER_FLAGS}")
     set_tests_properties(llvm_resident PROPERTIES TIMEOUT 240)
+    ebi_test(llvm_recursive_waits llvm_recursive_waits.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime>" "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}"
+        "${PROJECT_BINARY_DIR}/aot-recursive-waits" "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(llvm_stack_routes llvm_stack_routes.py "$<TARGET_FILE:ebi_processes>"
         "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}"
         "${PROJECT_BINARY_DIR}/aot-stack-routes" "${CMAKE_EXE_LINKER_FLAGS}")

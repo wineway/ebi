@@ -44,8 +44,9 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
                             {"slot", callee.callerSlot()}};
     if (call->tail && slot && (!tail || slot != out))
         reject(loc, "waiting tail call requires an identical caller slot");
-    if (recursive && !tail)
-        reject(loc, "recursive yield requires a direct tail transfer");
+    // A source tail transfer cannot retain an adapter frame on each turn.
+    if (recursive && call->tail && !tail)
+        reject(loc, "recursive waiting tail transfer requires a compatible result");
     if (tail) {
         if (!owners.empty())
             reject(loc, "waiting tail transfer retains an owner");

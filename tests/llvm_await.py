@@ -88,12 +88,18 @@ run(X) -> {caller}.
         write(helper, caller)
         unsupported(reason)
 
-    # The callback edge must participate in both cycle checks. A yield
-    # breaks the native call chain but cannot bound non-tail continuations.
+    # Include the specialized callback edge in the graph for one turn.
+    # A yielding cycle can retain a caller or forward its destination.
     write("F(X)", call, f"{call}, receive left -> X end", "byte()")
     unsupported("recursive receive or yield requires a resumable dispatch loop")
     write("A = F(X), A", call, f"erlang:yield(), {call}", "byte()")
-    unsupported("recursive yield requires a direct tail transfer")
+    run(*command)
+    retained = json.loads((out / "callbacks.abi.json").read_text())
+    validate_frames(retained)
+    edges = [e for e in retained["invokes"] if e["recursive"]]
+    check(len(edges) == 2 and sum(e["tail"] for e in edges) == 1, edges)
+    saved, = [e for e in edges if not e["tail"]]
+    check(saved["target"] == "ebi_9_callbacks_left_1" and saved["saved_bytes"] == 0, saved)
     write("F(X)", call, f"erlang:yield(), {call}", "byte()")
     run(*command)
     recursive = json.loads((out / "callbacks.abi.json").read_text())

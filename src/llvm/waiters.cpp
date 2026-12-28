@@ -29,7 +29,7 @@ std::set<unsigned> afterYield(const RuntimeFunction& fn) {
             continue;
         visited[id] |= mask;
         const auto& point = graph.points[id];
-        if (point.step == Step::Evaluate && point.tail)
+        if (point.step == Step::Evaluate)
             (yielded ? after : before).insert(point.value);
         for (const auto& edge : point.edges)
             work.emplace_back(edge.destination,
@@ -62,8 +62,7 @@ void Emitter::findWaiters() {
         visitTerms<VisitScope::CurrentProcess>(fn.source.clauses, [&](const RuntimeNode& node) {
             if (node->op == Op::Call && node->target && !node->target->external) {
                 KeyedFunction to{node->target->module, node->target->key};
-                calls[id].push_back(
-                    {to, node->loc, node->tail && interrupted.contains(node->valueId)});
+                calls[id].push_back({to, node->loc, interrupted.contains(node->valueId)});
                 reverse[to].push_back(id);
             }
         });
@@ -108,9 +107,9 @@ void Emitter::findWaiters() {
     };
     postorder(true);
 
-    // Kosaraju's second pass on the full graph. Even when a worker returns
-    // between turns, a non-tail edge in a cycle would keep appending saved
-    // callers. invoke() checks the actual result transfer on every such edge.
+    // Kosaraju's second pass on the full graph identifies recursive calls
+    // for reporting. Non-tail callers survive in resident frames. Completion
+    // follows those links iteratively, independently of the native call stack.
     auto order = postorder(false);
     size_t group = 0;
     for (auto it = order.rbegin(); it != order.rend(); ++it) {

@@ -81,7 +81,9 @@ def verify(compiler, directory):
             immediate = reachable(n, [e for e in edges if not e.yields])
             uninterrupted = any(immediate[i][i] for i in range(n))
             retained = any(not e.tail and reach[e.callee][e.caller] for e in edges)
-            reject = uninterrupted or retained
+            # A retained caller consumes a resident frame. Only a cycle
+            # within one scheduler turn can grow the native call stack.
+            reject = uninterrupted
             source, locations = program(edges, n)
             path.write_text(source)
             opt = "-O0" if number % 2 == 0 else "-O3"

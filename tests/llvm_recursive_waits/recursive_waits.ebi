@@ -1,0 +1,54 @@
+-module(recursive_waits).
+-export([walk/3, recover/3, mutual/1, callback/1]).
+
+%% The caller keeps its own slot and writes one marker on each side of the
+%% recursive call. A parked receive at the bottom keeps the whole chain live.
+-spec walk(u32(), byte(), byte()) -> integer().
+walk(0, X, Y) ->
+    receive done -> X div Y end;
+walk(N, X, Y) when N > 0 ->
+    P = stack:hint({X, Y}),
+    self() ! entered,
+    erlang:yield(),
+    Sum = walk(N - 1, Y, X),
+    {A, B} = P,
+    self() ! returned,
+    Sum + A * 256 + B.
+
+-spec recover(u32(), byte(), byte()) -> integer().
+recover(N, X, Y) ->
+    try
+        R = walk(N, X, Y),
+        R * 2
+    catch
+        error:badarith -> -3;
+        error:system_limit -> -12
+    after
+        erlang:yield()
+    end.
+
+%% Only one of the two recursive edges crosses a yield. Each saved caller
+%% yields again from its completion callback before consuming the result.
+-spec mutual(u32()) -> integer().
+mutual(0) -> 0;
+mutual(N) when N > 0 ->
+    erlang:yield(),
+    relay(N - 1).
+
+-spec relay(u32()) -> integer().
+relay(N) ->
+    A = mutual(N),
+    erlang:yield(),
+    A + 1.
+
+%% The private specialization also contributes an edge to the cycle.
+-spec apply_one(fun((u32()) -> integer()), u32()) -> integer().
+apply_one(F, X) ->
+    A = F(X),
+    A + 2.
+
+-spec callback(u32()) -> integer().
+callback(0) -> 5;
+callback(N) when N > 0 ->
+    erlang:yield(),
+    apply_one(fun callback/1, N - 1).

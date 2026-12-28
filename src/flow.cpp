@@ -230,13 +230,15 @@ class Graph {
             auto candidate = clauses(x->clauses, x, {}, next, failure, wait);
             edge(wait, Edge::Message, candidate);
         }
+        // Registration can fail before a receive parks, even without a
+        // timeout. Earlier suspensions must retain the handler's inputs.
+        edge(wait, Edge::Exception, failure);
         if (x->args.empty()) return wait;
         const auto& limit = x->args[0];
         const auto& timeout = x->args[1];
         uses(wait, limit);
         auto expire = expr(timeout, result(x, timeout, next), failure);
         edge(wait, Edge::Timeout, expire);
-        edge(wait, Edge::Exception, failure);
         // A skipped message never re-evaluates the timeout expression.
         return expr(limit, wait, failure);
     }

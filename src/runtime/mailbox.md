@@ -49,6 +49,8 @@ The host can query the current wait type with `ebi_rt_v1_pending_kind(&kind, ctx
 3. If the child suspends, the runtime appends the prepared caller record to the wait record. This step allocates no memory and saves no pointer to the host's `out`. On resumption, results pass from the innermost call to each successive caller's `complete` callback. Only the outermost callback uses the `out` supplied by the host for this resumption.
 4. A callback can call another child, wait for a message or yield. The link is detached before `complete` starts, so the same trailer can serve a second child. If the callback suspends again, the runtime attaches only the remaining outer records to the new wait.
 
+The compiler accepts [recursive waiting calls](../../spec/06-regions.md#resident-frames) when each cycle must cross a successful explicit yield. Each retained caller contributes a resident frame. Completion walks the chain in a loop on the owning fiber. A deep return therefore needs no matching chain of native call frames. If a new segment cannot be reserved, the caller receives status 12 (`error:system_limit`) before the child body runs. Already completed effects remain visible. The [recursive wait tests](../../tests/llvm_recursive_waits/driver.cpp) check the separate frame and user slot counts through completion, resuspension, allocation failure and cancellation.
+
 ## Host callbacks with independent payloads
 
 `ebi_rt_v1_receive`, `ebi_rt_v1_yield` and `ebi_rt_v1_invoke` retain the copy contract for hosts that supply temporary state. A pending receive owns a copy of its table. A host invocation reserves a copy and a parent record before running `start`. On reservation failure it skips `start` and calls `complete(out, ctx, state, NULL, 12)` with the original payload for error handling. The same chain can contain both host records and resident links.
@@ -79,7 +81,7 @@ Run these commands from the repository root.
 ```sh
 cmake --preset native
 cmake --build --preset native --parallel 4
-ctest --preset native -R '^(native_(mailbox|invoke|resident|views)|llvm_resident)$' --output-on-failure
+ctest --preset native -R '^(native_(mailbox|invoke|resident|views)|llvm_(resident|recursive_waits))$' --output-on-failure
 ```
 
 The [resident runtime tests](tests/resident.cpp) cover invalid frames, wrong owners, repeated registration, reuse and mixed host chains. The [LLVM execution test](../../tests/llvm_resident.py) blocks fresh C++ allocations during a prepared wait, checks a 51-frame chain across two segments and injects a segment growth failure.

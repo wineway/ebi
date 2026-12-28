@@ -21,12 +21,14 @@ def reject(name, body, reason="recursive receive or yield requires a resumable d
     assert not (out / name / (name + ".o")).exists()
 
 
-# Each of the three functions contains a yield. None proves that the
-# recursive call itself is a direct transfer after returning to the host.
+# Each function contains a yield. All three can recurse before resumption.
 reject("bypass", "go(1) -> erlang:yield(), go(0);\n"
                  "go(N) when N > 1 -> go(N-1).")
-reject("nontail", "go(N) when N > 0 -> erlang:yield(), X = go(N-1), X.")
+reject("nontail", "go(N) when N > 0 -> X = go(N-1), erlang:yield(), X.")
 reject("late", "go(N) when N > 0 -> try go(N-1) after erlang:yield() end.")
+# The same cleanup runs after a successful yield and on its exception edge.
+# Only the former path returned to the scheduler before reaching the call.
+reject("exceptional", "go(N) when N > 0 -> try erlang:yield(), 1 after go(N-1) end.")
 
 # A yield in the component is insufficient if a smaller cycle bypasses it.
 reject("subcycle", """go(N) when N > 0 -> erlang:yield(), step(N-1).
@@ -38,10 +40,15 @@ relay(N) -> step(N).""")
 reject("immediate", """go(N) when N > 0 -> step(N-1).
 -spec step(u32()) -> byte().
 step(N) -> receive after 0 -> go(N) end.""")
-# A saved caller on every turn would cause unbounded continuation storage.
-reject("retained", """go(N) when N > 0 -> erlang:yield(), step(N-1).
+# A non-tail edge can also close a cycle of immediately ready calls.
+reject("retained", """go(N) when N > 0 -> receive after 0 -> step(N-1) end.
 -spec step(u32()) -> byte().
-step(N) -> X = go(N), X.""", "recursive yield requires a direct tail transfer")
+step(N) -> X = go(N), X.""")
+# Retain only genuine non-tail callers. The narrow result cannot be
+# forwarded by go/1 under its original tail transfer contract.
+reject("widen", """go(N) when N > 0 -> erlang:yield(), narrow(N-1).
+-spec narrow(u32()) -> 1..2.
+narrow(N) -> _ = go(N), 1.""", "recursive waiting tail transfer requires a compatible result")
 
 host.compile(src / "driver.cpp", out / "driver.o")
 reports = {}

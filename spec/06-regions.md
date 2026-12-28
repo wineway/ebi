@@ -75,6 +75,14 @@ LLVM reserves fixed frame space with a checked cursor advance and restores it on
 
 A wait registers only control state and a reference to the retained frame. Generated yields, receives and waiting calls must never build a temporary payload, copy a native stack or serialize the live values on suspension. Resume reads the required slots directly. See [runtime ownership](11-runtime-interop.md#resident-waits).
 
+For recursive calls that may wait, LLVM checks the call graph after resolving supported callback specializations. It removes an edge from the graph for one scheduler turn only when every path to that call in its function crosses a successful resumption from an explicit `erlang:yield/0`. The remaining graph must be acyclic. An immediately ready receive, a timeout, an exceptional exit from a yield or a cleanup reached only after the call returns cannot guarantee this break.
+
+Registering a `receive` can fail even when the expression has no timeout. Include this exceptional edge in control flow and liveness analysis. A variable used only in the enclosing `catch` or `after` must survive any earlier yield or non-tail call that can suspend before the receive.
+
+Such cycles may retain non-tail callers. Each suspended caller keeps its own resident frame and result destination. The owning fiber completes the chain iteratively, including any further waits in a continuation. Native stack depth must stay independent of the number of suspended callers. A tail transfer releases its frame before entering the callee. Reject a recursive tail call if the callee cannot use the same result destination directly.
+
+Recursion uses the same physical frame storage limits and separate logical region quota as other waiting calls. A failed segment allocation raises `error:system_limit` before the callee body runs. Propagate errors and release each pending obligation once. Cancellation retires the chain on its owning fiber.
+
 If the compiler cannot establish the conditions, keep the process stack path. Reject the build if the target cannot honor a mandatory contract. At runtime, if only the remaining native stack space is insufficient, execution may switch to a verified process stack path before reservation and handoff. Insufficient logical quota or available stack space still raises `error:system_limit` as above. Never retry after writing, move an object with mandatory stack placement to the heap, or keep a live native stack address across suspension or a return from the owning frame.
 
 ## Constructing a return value in the caller's region
