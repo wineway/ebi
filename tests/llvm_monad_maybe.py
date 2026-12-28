@@ -196,7 +196,12 @@ def dispatch(host, root, tools):
         host.link(root / "run", root / "dispatch.o", *sorted(out.glob("*.o")),
                   flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
         host.run(root / "run", str(abi["atoms"]["translated"]), str(abi["status"]["case_clause"]))
-        compare(tools, out, "dispatch", pairs)
+        costs = compare(tools, out, "dispatch", pairs)
+        for name, row in costs.items():
+            targets = row["before_targets"]
+            check(targets["ebi_8_dispatch_source_1"] == int(not inline)
+                  and targets["ebi_5_marks_event_1"] == 2 + int(inline)
+                  and targets["ebi_8_dispatch_next_1"] == 2, (out, name, row))
 
 
 def identity(host, root, tools, effects):

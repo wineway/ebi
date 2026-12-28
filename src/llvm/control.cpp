@@ -21,6 +21,23 @@ bool exclusiveBytes(const Ty& input) {
            (value->module == "ebi_mem" || value->module == "ebi");
 }
 
+// Once the head tag (and any literal reason) has been tested, every
+// remaining input must be a fresh binding. A specialized bind can have
+// a callback argument after its status, unlike an ordinary case.
+bool freshStatusBindings(const RuntimeClause& row, const Env& outer) {
+    std::set<unsigned> seen;
+    const auto& payload = row.patterns.front()->args[1];
+    for (size_t i = 0; i < row.patterns.size(); ++i) {
+        const auto& p = i ? row.patterns[i] : payload;
+        if (!i && p->op == Op::Atom)
+            continue;
+        if (p->op != Op::Var || (p->text != "_" && (outer.names.contains(p->binding) ||
+                                                    !seen.insert(p->binding).second)))
+            return false;
+    }
+    return true;
+}
+
 // Two disjoint, exhaustive status rows can use one test. This proves
 // nothing about the work performed on either arm of a custom bind.
 std::optional<size_t> exhaustiveStatus(const RuntimeClauses& rows, const Env& outer) {
@@ -32,15 +49,9 @@ std::optional<size_t> exhaustiveStatus(const RuntimeClauses& rows, const Env& ou
         if (!row.guards.empty() || row.patterns.empty())
             return {};
         const auto& pat = row.patterns.front();
-        if (pat->op != Op::Tuple || pat->args.size() != 2 || pat->args[0]->op != Op::Atom)
+        if (pat->op != Op::Tuple || pat->args.size() != 2 || pat->args[0]->op != Op::Atom ||
+            pat->args[1]->op != Op::Var || !freshStatusBindings(row, outer))
             return {};
-        std::set<unsigned> seen;
-        for (size_t j = 0; j < row.patterns.size(); ++j) {
-            const auto& p = j ? row.patterns[j] : pat->args[1];
-            if (p->op != Op::Var || (p->text != "_" && (outer.names.contains(p->binding) ||
-                                                        !seen.insert(p->binding).second)))
-                return {};
-        }
         if (pat->args[0]->text == "ok")
             ok = i;
         else if (pat->args[0]->text == "error")
@@ -100,15 +111,15 @@ std::map<unsigned, size_t> knownStatuses(const RuntimeClauses& rows, const Env& 
     std::map<unsigned, size_t> matched;
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto& row = rows[i];
-        if (!row.guards.empty() || row.patterns.size() != 1)
+        if (!row.guards.empty() || row.patterns.empty())
             return {};
         const auto& pat = row.patterns.front();
-        if (pat->op != Op::Tuple || pat->args.size() != 2 || pat->args[0]->op != Op::Atom)
+        if (pat->op != Op::Tuple || pat->args.size() != 2 || pat->args[0]->op != Op::Atom ||
+            !freshStatusBindings(row, outer))
             return {};
         const auto& payload = pat->args[1];
         auto& name = pat->args[0]->text;
-        bool fresh = payload->op == Op::Var &&
-                     (payload->text == "_" || !outer.names.contains(payload->binding));
+        bool fresh = payload->op == Op::Var;
         std::optional<unsigned> key;
         if (name == "ok" && fresh)
             key = Success;
@@ -298,7 +309,7 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
         column = &column->fields.front();
 
     Normal common;
-    auto row = [&](size_t index, bool keyed, Block* failure) {
+    auto row = [&](size_t index, bool keyed, Block* failure, V* reason = nullptr) {
         const auto& clause = choices[index];
         if (clause.patterns.size() != inputs.size())
             reject(clause.loc, "inconsistent clause arity");
@@ -311,7 +322,8 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
             if (pat->args[0]->text == "ok")
                 pattern(pat->args[1], column->fields.front(), local, failure, soleClause);
             else if (pat->args[1]->op != Op::Atom)
-                pattern(pat->args[1], {Value::Atom, column->data}, local, failure, soleClause);
+                pattern(pat->args[1], {Value::Atom, reason ? reason : column->data}, local, failure,
+                        soleClause);
         }
         if (keyed && tuple) {
             const auto& fields = inputs.front().fields;
@@ -345,8 +357,19 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
 
     if (normalizeMonads && !tuple && column && column->kind == Value::Result &&
         !column->fields.empty()) {
+        auto ok = exhaustiveStatus(choices, outer);
+        if (ok && owners.empty() && afterScopes.empty() && !inGuard && outer.evaluated.empty() &&
+            commonStatusCall(choices)) {
+            const auto& call = choices.front().body.front();
+            if (!mayWait(call) && definitions.contains({call->target->module, call->target->key})) {
+                auto env = outer;
+                common = expression(call, env, false);
+                if (!common)
+                    return;
+            }
+        }
         auto* status = llvm::dyn_cast<llvm::PHINode>(column->data);
-        if (status && status->getParent() == b.GetInsertBlock() && owners.empty() &&
+        if (!common && status && status->getParent() == b.GetInsertBlock() && owners.empty() &&
             afterScopes.empty() && status->getNumIncomingValues() >= 2) {
             auto keys = knownStatuses(choices, outer, *status, atoms);
             if (!keys.empty()) {
@@ -358,23 +381,14 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
                     if (arm != first)
                         dispatch->addCase(b.getInt32(key), arm);
                     b.SetInsertPoint(arm);
-                    row(index, true, nullptr);
+                    // A unique incoming reason can be returned directly
+                    // without keeping the dispatch PHI live on that arm.
+                    row(index, true, nullptr, b.getInt32(key));
                 }
                 return;
             }
         }
-        if (auto ok = exhaustiveStatus(choices, outer)) {
-            if (owners.empty() && afterScopes.empty() && !inGuard && outer.evaluated.empty() &&
-                commonStatusCall(choices)) {
-                const auto& call = choices.front().body.front();
-                if (!mayWait(call) &&
-                    definitions.contains({call->target->module, call->target->key})) {
-                    auto env = outer;
-                    common = expression(call, env, false);
-                    if (!common)
-                        return;
-                }
-            }
+        if (ok) {
             auto* success = b.CreateIsNull(column->data);
             if (success == b.getTrue() && forwardsError(choices[1 - *ok])) {
                 row(*ok, true, nullptr);

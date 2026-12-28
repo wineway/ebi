@@ -237,13 +237,55 @@ void Emitter::planCalls() {
             !fn.output->application || fn.clauses.size() > 4 || mayParkHere(fn) ||
             !c->events.empty() || !c->cleanups.empty() || !c->boundCleanups.empty() ||
             !c->pendingCleanups.empty() || !c->argumentCleanups.empty() ||
-            !c->initializedCalls.empty() ||
-            std::ranges::any_of(fn.inputs, [](const Ty& type) {
+            !c->initializedCalls.empty() || std::ranges::any_of(fn.inputs, [](const Ty& type) {
                 return modeType(type) || resourceType(type);
-            }) || !variantLayout(fn.output, fn.loc))
+            }))
             return false;
         // A leaf cannot call back into this or any other expansion.
-        return edges.at(key).empty();
+        if (edges.at(key).empty() && variantLayout(fn.output, fn.loc))
+            return true;
+        // A private status producer can perform a strict operation before
+        // choosing a tag. Keep that call and its failure edge at the use
+        // site, without expanding its implementation.
+        if (fn.clauses.size() != 1 || !statusUnion(fn.output) || resourceType(fn.output) ||
+            contains(fn.output, K::Fun))
+            return false;
+        const auto& row = fn.clauses.front();
+        if (row.body.empty() || row.body.size() > 2 || !row.guards.empty())
+            return false;
+        std::set<unsigned> params;
+        for (const auto& arg : row.patterns)
+            if (arg->op != Op::Var || (arg->binding && !params.insert(arg->binding).second))
+                return false;
+        auto literal = [](const auto& v) {
+            return !v->stack && !v->gc && (v->op == Op::Atom || v->op == Op::Int);
+        };
+        if (row.body.size() == 2) {
+            const auto& op = row.body.front();
+            if (op->op != Op::Call || !op->target || op->target->external || op->stack || op->gc ||
+                op->type->kind != K::Literal || !std::ranges::all_of(op->args, literal))
+                return false;
+            KeyedFunction callee{op->target->module, op->target->key};
+            if (!edges.contains(callee) || !edges.at(callee).empty())
+                return false;
+        }
+        const auto& test = row.body.back();
+        if (test->op != Op::Case || test->args.size() != 1 || test->args[0]->op != Op::Var ||
+            !params.contains(test->args[0]->binding) || !test->merges.empty() ||
+            test->clauses.size() < 2 || test->clauses.size() > 4)
+            return false;
+        for (const auto& arm : test->clauses) {
+            if (!arm.guards.empty() || arm.patterns.size() != 1 || arm.body.size() != 1 ||
+                !pairPattern(arm.body.front()))
+                return false;
+            const auto& pattern = arm.patterns.front();
+            if (!literal(pattern) && !(pattern->op == Op::Var && pattern->text == "_"))
+                return false;
+            const auto& payload = arm.body.front()->args[1];
+            if (!literal(payload) && !(payload->op == Op::Var && params.contains(payload->binding)))
+                return false;
+        }
+        return true;
     };
     for (const auto& module : program.modules) {
         for (const auto& fn : module.functions) {
