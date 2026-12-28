@@ -901,7 +901,7 @@ Ty Checker::moduleCall(const Node& e, Env& env, const Ty& hint) {
     return inferNode(e, env, hint);
 }
 
-Ty declaredCallType(const Node& call, const Env& env, const Types& arguments) {
+Ty declaredCallType(const Node& call, const Env& env, const Types& arguments, Program* program) {
     auto sig = call->abstractCall                  ? call->abstractCall.get()
                : call->target && call->target->sig ? &*call->target->sig
                                                    : nullptr;
@@ -920,6 +920,17 @@ Ty declaredCallType(const Node& call, const Env& env, const Types& arguments) {
             inner.expression(sig->inputs.at(i), call->args[i]);
         else
             inner.type(sig->inputs.at(i), arguments.at(i), call->args[i]->loc);
+    }
+    if (program && !inner.heads.empty()) {
+        // An unresolved variable belongs to the callee. Avoid exposing
+        // it even under a projection of a returned tuple or callback.
+        bool known = true;
+        inspect(result, [&](const Ty& t) {
+            if (t->kind == K::Hkt && t->module.empty() && !inner.heads.contains(t->name))
+                known = false;
+        });
+        if (known)
+            return instantiateType(*program, result, inner.heads);
     }
     if (result->kind == K::Hkt && inner.heads.contains(result->name))
         return withArgs(inner.heads.at(result->name), result->args);

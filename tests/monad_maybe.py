@@ -50,6 +50,18 @@ first({X, _}) -> X.
 choose(_, X) -> X.
 -spec from(fun(() -> T)) -> T.
 from(F) -> F().
+-spec boxed(M(A)) -> {boxed,M(A)} when M :: monad().
+boxed(X) -> {boxed,X}.
+-spec apply_to(fun((A) -> B), A) -> B.
+apply_to(F, X) -> F(X).
+-spec layered(i32()) -> result:result(result:result(i32())).
+layered(X) -> {ok,fetch(X)}.
+-spec extract(result:result(T)) -> T.
+extract({ok,X}) -> X;
+extract({error,Why}) -> error(Why).
+-spec head([T]) -> T.
+head([X|_]) -> X;
+head([]) -> error(empty).
 """
 
 
@@ -158,6 +170,14 @@ def skipped_steps():
         "X <- first({fetch(I), other(I)}), save(X)",
         "X <- choose(other(I), wrap(I)), save(X)",
         "X <- pass(same(fetch(I))), save(X)",
+        "{boxed,V} = boxed(fetch(I)), X ?= V, save(X)",
+        "X <- element(2,boxed(same(fetch(I)))), save(X)",
+        "X <- apply_to(fun(V) -> V end, fetch(I)), save(X)",
+        "X <- apply_to(fun({A,_}) -> A end, {fetch(I),other(I)}), save(X)",
+        "X <- head([fetch(I)]), save(X)",
+        "F = fun extract/1, X <- F(layered(I)), save(X)",
+        "X <- apply_to(fun({ok,V}) -> V end, layered(I)), save(X)",
+        "X <- extract({ok,fetch(I)}), save(X)",
         "X <- try fetch(I) after I end, save(X)",
         "X <- maybe Y ?= fetch(I), fetch(Y) end, save(X)",
         "X <- maybe {Y,_} ?= {I,I}, fetch(Y) end, save(X)",
@@ -165,6 +185,7 @@ def skipped_steps():
         "R := R#r{t <- V}, save(R#r.t)",
         "R = #r{t=I,other=2}, R := R#r{t <- begin fetch(R#r.t) end}, save(R#r.t)",
         "R = #r{t=I,other=2}, R := R#r{t <- same(fetch(R#r.t))}, save(R#r.t)",
+        "R = #r{t=I,other=2}, R := R#r{t <- element(2,boxed(fetch(R#r.t)))}, save(R#r.t)",
     )
     for suffix in suffixes:
         text = "maybe true ?= false, " + suffix + " end"
@@ -195,6 +216,18 @@ def skipped_steps():
                 "same(wrap(I))", "first({wrap(I), other(I)})"):
         dump = step(f"maybe X <- {rhs}, save(X) end", extra=PRODUCERS)
         assert dump.count(" lambda ") == 1, dump
+    for rhs in ("element(2,boxed(fetch(I)))", "head([fetch(I)])", "extract({ok,fetch(I)})",
+                "apply_to(fun(V) -> V end, fetch(I))",
+                "apply_to(fun({A,_}) -> A end, {fetch(I),other(I)})"):
+        dump = step(f"maybe X <- {rhs}, save(X) end", extra=PRODUCERS)
+        assert dump.count("call fetch") == 1 and dump.count("call result:") == 1, dump
+        step(f"maybe true ?= false, X <- {rhs.replace('fetch', 'other')}, save(X) end",
+             "E_HKT_MISMATCH", extra=PRODUCERS)
+    for rhs in ("apply_to(fun({ok,V}) -> V end, layered(I))", "extract(layered(I))"):
+        dump = step(f"maybe X <- {rhs}, save(X) end", extra=PRODUCERS)
+        assert dump.count("call layered") == 1 and dump.count("call result:") == 1, dump
+    step("maybe true ?= false, X <- apply_to(fun(_) -> I end, fetch(I)), save(X) end",
+         "E_MONAD_CONTEXT", output="false | result:result(boolean())", extra=PRODUCERS)
     # The assignment hides the expected result. Later step declarations
     # can select the named receiver for an earlier generic producer.
     for rhs in ("case I of 0 -> wrap(X); _ -> fetch(X) end", "same(fetch(X))",

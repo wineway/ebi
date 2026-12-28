@@ -58,8 +58,12 @@ struct Checker::StepDeclarations {
             auto shape = base(type);
             total = shape->kind == (pattern->op == Op::Tuple ? K::Product : K::Cons) &&
                     shape->args.size() == pattern->args.size();
+            // A tagged pattern can project its payload only from
+            // matching alternatives. The tag cannot supply a receiver.
+            if (shape->kind == K::Union)
+                shape = meet(shape, checker.shape(pattern, env, false));
             for (size_t i = 0; i < pattern->args.size(); ++i)
-                total &= remember(pattern->args[i], patternField(type, i));
+                total &= remember(pattern->args[i], patternField(shape, i));
         }
         return total;
     }
@@ -97,12 +101,14 @@ struct Checker::StepDeclarations {
         }
     }
 
-    Ty lambda(const Node& x, bool producer = false) {
+    Ty lambda(const Node& x, bool producer = false, const Ty& expected = {}) {
         Types results;
         for (auto& clause : x->clauses) {
             auto inner = *this;
-            for (auto& pattern : clause.patterns)
-                inner.remember(pattern, ty(K::Any), true);
+            for (size_t i = 0; i < clause.patterns.size(); ++i) {
+                auto t = expected && i + 1 < expected->args.size() ? expected->args[i] : ty(K::Any);
+                inner.remember(clause.patterns[i], t, true);
+            }
             auto t = inner.sequence(clause.body, producer);
             if (!t)
                 return {};
@@ -116,7 +122,7 @@ struct Checker::StepDeclarations {
     // tuple or a callback result. Only positions contributing the entire
     // step result can pass the layer's receiver to a generic producer.
     Ty returned(const Node& call, const Signature& sig, const Ty& output, bool producer,
-                size_t first = 0) {
+                size_t first = 0, const Types& known = {}) {
         if (!contains(output, K::Var) || sig.inputs.size() + first != call->args.size())
             return output;
         Subst actual;
@@ -127,21 +133,29 @@ struct Checker::StepDeclarations {
         auto collect = [&](this auto&& self, const Ty& formal, const Ty& value) -> void {
             if (!value)
                 return;
-            if (formal->kind == K::Var) {
-                auto [it, inserted] = actual.try_emplace(formal->name, value);
-                if (!inserted)
-                    it->second = unionOf({it->second, value});
+            if (formal->kind == K::Hkt) {
+                auto head = value->application ? value->application : value;
+                if (head->kind == K::Hkt && head->args.size() == 1)
+                    self(formal->args.at(0), head->args.front());
                 return;
             }
             auto input = base(formal), arg = base(value);
-            if (input->kind != arg->kind || input->args.size() != arg->args.size())
-                return;
-            if (input->kind == K::Fun && !input->args.empty())
-                self(input->args.back(), arg->args.back());
-            else if (input->kind == K::Product)
-                for (size_t i = 0; i < input->args.size(); ++i)
-                    self(input->args[i], arg->args[i]);
+            if (input->kind == arg->kind && input->args.size() == arg->args.size()) {
+                if (input->kind == K::Fun && !input->args.empty())
+                    return self(input->args.back(), arg->args.back());
+                if (input->kind == K::Product) {
+                    for (size_t i = 0; i < input->args.size(); ++i)
+                        self(input->args[i], arg->args[i]);
+                    return;
+                }
+            }
+            // Reuse argument inference for data, including lists and
+            // tagged unions. Index proofs and open receiver constraints
+            // belong to the ordered checker, even on an unreachable edge.
+            if (!dependent(formal) && !contains(formal, K::Value) && !contains(formal, K::Hkt))
+                checker.unify(formal, value, call, actual, env);
         };
+        std::vector<std::pair<Ty, Node>> callbacks;
         auto argument = [&](this auto&& self, const Ty& formal, const Node& arg) -> void {
             if (!contains(formal, K::Var))
                 return;
@@ -151,12 +165,19 @@ struct Checker::StepDeclarations {
                 for (size_t i = 0; i < arg->args.size(); ++i)
                     self(input->args[i], arg->args[i]);
             } else if (input->kind == K::Fun && !input->args.empty() && arg->op == Op::Lambda)
-                collect(input, lambda(arg, selected(input->args.back())));
+                callbacks.emplace_back(input, arg);
             else
                 collect(input, expression(arg, selected(input)));
         };
         for (size_t i = 0; i < sig.inputs.size(); ++i)
-            argument(sig.inputs[i], call->args[i + first]);
+            if (i < known.size() && known[i])
+                collect(sig.inputs[i], known[i]);
+            else
+                argument(sig.inputs[i], call->args[i + first]);
+        // A callback can return an input unchanged. Its parameter types
+        // can be fixed by data arguments on either side of the callback.
+        for (auto& [input, arg] : callbacks)
+            collect(input, lambda(arg, selected(input->args.back()), substitute(input, actual)));
         return actual.empty() ? output : substitute(output, actual);
     }
 
@@ -210,19 +231,21 @@ struct Checker::StepDeclarations {
             }
             if (!x->target && !x->abstractCall && (x->module.empty() || x->module == "erlang"))
                 return primitive(x, producer);
-            if (x->target && x->target->sig && x->target->sig->output->kind == K::Hkt) {
+            if (x->target && x->target->sig && !x->target->sig->constructors.empty() &&
+                contains(x->target->sig->output, K::Hkt)) {
                 const auto& sig = *x->target->sig;
                 Types arguments(x->args.size());
                 for (size_t i = 0; i < arguments.size(); ++i)
                     if (contains(sig.inputs.at(i), K::Hkt))
                         arguments[i] = expression(x->args[i]);
                 auto it = sig.interfaces.find(sig.output->name);
-                bool constrained =
-                    producer && it != sig.interfaces.end() && monadInterface(it->second);
+                bool constrained = producer && sig.output->kind == K::Hkt &&
+                                   it != sig.interfaces.end() && monadInterface(it->second);
                 if (constrained)
                     checker.maybe->producers.insert(x);
-                if (auto t = declaredCallType(x, env, arguments); t || !constrained)
-                    return t;
+                if (auto t = declaredCallType(x, env, arguments, &checker.program);
+                    t || !constrained)
+                    return returned(x, sig, t, producer, 0, arguments);
                 if (auto hint = checker.maybeStepHint(x))
                     return hint;
                 // An open producer contributes no head of its own. A
