@@ -113,6 +113,19 @@ Ty heapPayload(const Ty& result, const Ty& first, bool allocation) {
     if (allocation)
         return allocationHint(result);
     auto cell = base(first);
+    // Joining the old record with a rebuilt version can retain both
+    // unique(cell(T)) and cell(T). They have one storage layout. Keep
+    // the original alternatives for the permission and ownership checks.
+    if (cell->kind == K::Union) {
+        Ty common;
+        for (const auto& arm : cell->args) {
+            auto payload = heapPayload({}, arm, false);
+            if (!payload || (common && !equal(common, payload)))
+                return {};
+            common = payload;
+        }
+        return common;
+    }
     return heapCell(cell) ? cell->args[0] : Ty{};
 }
 

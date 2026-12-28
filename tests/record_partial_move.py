@@ -250,6 +250,40 @@ def selected_owners():
         check(text.replace(UPDATE, "R := R#r{t = f(C)}"), "E_RESOURCE_VERSION")
 
 
+def joined_cells():
+    # A fresh unique cell and a helper's plain return can have the same
+    # storage. Local modes can also survive a join as distinct alternatives.
+    # Keep each path's permissions when identifying the common payload.
+    template = """-module(field_move).
+-type cell() :: ebi_heap:cell(u32()).
+-export_ebi([run/3]).
+-spec run(boolean(), FIRST, SECOND) -> u32().
+run(B, C, D) ->
+    X = case B of true -> C; false -> D end,
+    BODY.
+"""
+    actions = ("ebi_heap:load(X)", "ok = ebi_heap:store(X, 3), ebi_heap:load(X)",
+               "ebi_heap:take(X)")
+    owner, local = "unique(cell())", "local(cell())"
+    permission = "E_PERMISSION"
+    read_only = (None, permission, permission)
+    incompatible = ("E_HEAP_CELL",) * 3
+    for left, right, results in (
+        (owner, "cell()", read_only),
+        (owner, "borrow(cell())", read_only),
+        (owner, "borrow_mut(cell())", (None, None, permission)),
+        (owner, owner, (None, None, None)),
+        (local, "borrow(local(cell()))", read_only),
+        (owner, "unique(ebi_heap:cell(u8()))", incompatible),
+        (owner, "unique(buffer())", incompatible),
+        (owner, "u32()", incompatible),
+    ):
+        for first, second in sorted({(left, right), (right, left)}):
+            src = template.replace("FIRST", first).replace("SECOND", second)
+            for action, error in zip(actions, results, strict=True):
+                check(src.replace("BODY", action), error, action)
+
+
 def conditional_match():
     for template in ("maybe {}, 1 end", "{}, 1"):
         for expression in ("V", "f(R#r.t)", "unknown(Unknown)"):
@@ -288,4 +322,5 @@ with TemporaryDirectory(prefix="ebi-field-move-") as tmp:
     buffers()
     plain_record()
     selected_owners()
+    joined_cells()
     conditional_match()
