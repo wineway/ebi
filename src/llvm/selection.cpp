@@ -1,4 +1,5 @@
 #include "emitter.hpp"
+#include "runtime_visit.hpp"
 
 #include <llvm/IR/CFG.h>
 

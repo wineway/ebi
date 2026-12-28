@@ -44,13 +44,6 @@ Status errorCode(const std::map<std::string, Status>& extra, const std::string& 
 }
 } // namespace
 
-bool Emitter::isLiteralError(const RuntimeNode& node) {
-    return node->op == Op::Call && !node->target && node->text == "error" &&
-           (node->module.empty() || node->module == "erlang") && node->type &&
-           node->type->kind == K::Bottom && node->args.size() == 1 &&
-           node->args.front()->op == Op::Atom && !node->stack && !node->gc;
-}
-
 void Emitter::collectErrorAtoms() {
     // Each output module can contain a different subset of the reachable
     // functions. Number reasons from the complete checked batch before

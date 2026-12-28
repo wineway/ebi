@@ -1,5 +1,6 @@
 #include "binding.hpp"
 #include "ebi/contracts.hpp"
+#include "entry_contracts.hpp"
 #include "lower.hpp"
 #include "stack_contracts.hpp"
 #include "stack_variants.hpp"
@@ -24,6 +25,8 @@
 #include <llvm/TargetParser/Host.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
+#include <charconv>
+
 namespace ebi::aot {
 namespace {
 constexpr auto triple = "x86_64-unknown-linux-gnu";
@@ -41,6 +44,8 @@ struct Plan final : TargetPlan {
     std::optional<HostInteger> host;
     bool ir{}, assembly{}, layout{}, allocation{}, optimization{}, versionLoops{true}, stack{}, cells{};
     bool standalone{};
+    bool fixedEntries{};
+    std::optional<uint64_t> noGcBudget;
     std::string cpu{"x86-64"};
     std::string features;
     std::string runtime, linkInputs;
@@ -61,7 +66,7 @@ std::unique_ptr<llvm::TargetMachine> makeMachine(const Plan& plan) {
         throw Error("E_LLVM_TARGET: " + reason);
     llvm::TargetOptions opts;
     opts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
-    opts.EmitStackSizeSection = plan.stack;
+    opts.EmitStackSizeSection = plan.stack || plan.fixedEntries;
     constexpr llvm::CodeGenOptLevel levels[] = {
         llvm::CodeGenOptLevel::None, llvm::CodeGenOptLevel::Less, llvm::CodeGenOptLevel::Default,
         llvm::CodeGenOptLevel::Aggressive};
@@ -265,6 +270,14 @@ FrameSizes inspectFrames(const fs::path& path) {
     return machineFrameSizes(*file->getBinary());
 }
 
+llvm::json::Array inspectEntries(const RuntimeModule& source, const fs::path& path,
+                                 std::optional<uint64_t> budget) {
+    auto file = llvm::object::ObjectFile::createObjectFile(path.string());
+    if (!file)
+        throw Error("E_LLVM_ARTIFACT: " + llvm::toString(file.takeError()));
+    return entryContractReport(source, *file->getBinary(), budget);
+}
+
 void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, const fs::path& path,
                   bool probe, bool contextual, const HostInteger* host,
                   const llvm::json::Object* dispatch) {
@@ -422,7 +435,14 @@ public:
                 plan->lowering.dispatch = CpuLimit::Avx512;
             else if (flag == "--cpu-limit")
                 continue; // Validated separately, independent of option order.
-            else if (flag == "--cpu" && value == "native") {
+            else if (flag == "--no-gc-budget") {
+                uint64_t budget{};
+                const auto* end = value.data() + value.size();
+                auto parsed = std::from_chars(value.data(), end, budget);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || !budget)
+                    throw Error("E_LLVM_OPTION: --no-gc-budget requires a positive decimal u64");
+                plan->noGcBudget = budget;
+            } else if (flag == "--cpu" && value == "native") {
                 auto host = llvm::Triple(llvm::sys::getDefaultTargetTriple());
                 if (host.getArch() != llvm::Triple::x86_64 || !host.isOSLinux())
                     throw Error("E_LLVM_OPTION: --cpu native needs a matching Linux x86-64 host");
@@ -465,11 +485,29 @@ public:
             (plan->level < 2 || !plan->versionLoops || needsContext(program)))
             throw Error("E_LLVM_OPTION: --cpu dispatch requires -O2 or -O3, loop versioning "
                         "and a context-free object build");
+        const bool fixedHost = !needsContext(program) &&
+                               !options.nativeOptions.contains("--cpu") &&
+                               link == options.nativeOptions.end();
+        bool needsBudget = false;
         for (const auto& module : program.modules) {
             for (const auto& function : module.functions) {
+                const bool entry = fixedHost && fixedEntryRequest(function) &&
+                                   !fixedEntryClosure(module, function).empty();
                 for (const auto& [requirement, locations] : function.requirements) {
                     if (requirement == "pure" || requirement == "total")
                         continue;
+                    if (entry && fixedEntryProperty(requirement)) {
+                        if (requirement == "no_gc") {
+                            needsBudget = true;
+                            if (!plan->noGcBudget)
+                                fail(locations.empty() ? function.loc : locations.front(),
+                                     "E_TARGET_CAPABILITY: llvm/" + target.name +
+                                         " cannot verify no_gc for " + module.name + ":" +
+                                         label(function.sourceKey) + " without --no-gc-budget");
+                        }
+                        plan->fixedEntries = true;
+                        continue; // Conditional on both IR checks and the emitted ELF.
+                    }
                     if (requirement == "in_place" || requirement == "no_copy") {
                         requireUpdateProof(program, module, function, requirement,
                                            locations.empty() ? function.loc : locations.front(),
@@ -514,6 +552,8 @@ public:
             if (plan->optimization)
                 add(".opt.json");
         }
+        if (plan->noGcBudget && !needsBudget)
+            throw Error("E_LLVM_OPTION: --no-gc-budget needs an entry requiring no_gc");
         // Reject unsupported runtime shapes before staging any artifacts.
         auto machine = makeMachine(*plan);
         bool usedHost{}, dispatched{};
@@ -526,6 +566,8 @@ public:
                 translate(program, source, *ir, probe, plan->versionLoops && plan->level >= 2,
                           plan->lowering, plan->host ? &*plan->host : nullptr);
             dispatched |= report.getObject("cpu_dispatch") != nullptr;
+            if (plan->fixedEntries)
+                prepareEntryContracts(source, *ir);
             if (plan->host)
                 if (auto* adapter = ir->getFunction(plan->host->symbol))
                     usedHost |= adapter->isDeclaration() && !adapter->use_empty();
@@ -588,6 +630,8 @@ public:
                 writeIr(module, staging / (source.name + ".before.ll"));
             optimize(module, *machine, plan.level, report, source.loc);
             check(module, source.loc);
+            if (plan.fixedEntries)
+                auditEntryContracts(source, module);
             auto path = staging / (source.name + ".o");
             // Codegen mutates its input. Keep the IR intact while binding
             // each interval's stack check to actual post-optimization frames.
@@ -643,6 +687,11 @@ public:
             report["runtime_imports"] = std::move(required);
             if (!plan.stack)
                 generate(module, *machine, path, llvm::CodeGenFileType::ObjectFile);
+            if (plan.fixedEntries) {
+                auto entries = inspectEntries(source, path, plan.noGcBudget);
+                if (!entries.empty())
+                    report["entry_contracts"] = std::move(entries);
+            }
             report["object_bytes"] = fs::file_size(path);
             auto summary = [&](std::string_view suffix, llvm::json::Object extra) {
                 for (auto key : {"schema", "module", "target", "abi", "cpu", "stage", "compiler",
@@ -652,6 +701,8 @@ public:
                 if (!report.getArray("updates")->empty()) extra["updates"] = report["updates"];
                 if (report.get("cpu_dispatch"))
                     extra["cpu_dispatch"] = report["cpu_dispatch"];
+                if (report.get("entry_contracts"))
+                    extra["entry_contracts"] = report["entry_contracts"];
                 extra["backend"] = "llvm";
                 extra["source"] = source.loc.str();
                 if (report.get("mailbox_abi")) {
@@ -767,7 +818,7 @@ public:
         // input. This covers descriptors, strings, code, symbol visibility and
         // relocation addends. Never take the submitted reports as evidence.
         bool batch = stage == ArtifactStage::Compile;
-        const bool verifyHost = plan.host || plan.lowering.dispatch;
+        const bool verifyHost = plan.host || plan.lowering.dispatch || plan.fixedEntries;
         if (!verifyHost && !plan.standalone && !plan.cells &&
             !(batch && !updateReport(program).empty()))
             return;

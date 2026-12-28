@@ -254,7 +254,24 @@ main() -> Pid = self(), Pid ! {step, 1}, 42.
     hard = CHECK / "order.ebi"
     text = (SOURCE / "bench_order.ebi").read_text().replace("bench_order", "order")
     hard.write_text(text.replace("-spec", "-check({value/1,[native,zero_alloc]}).\n-spec"))
-    run(EBI, "build", hard, "--backend", "llvm", error="E_TARGET_CAPABILITY")
+    certified = CHECK / "certified-order"
+    run(EBI, "build", hard, "--backend", "llvm", "-o", certified)
+    contract, = read(certified / "order.abi.json")["entry_contracts"]
+    assert contract["symbol"] == "ebi_5_order_value_1"
+    assert set(contract["requirements"]) == {"native", "zero_alloc"}
+    image = CHECK / "order.so"
+    run(CXX, "-shared", certified / "order.o", "-o", image)
+    value = c.CDLL(str(image)).ebi_5_order_value_1
+    value.argtypes = [c.c_void_p, c.POINTER(Order)]
+    record = checked_order(Order, ("order", 7, 2**64 - 1, 2**32 - 1, 0, 1))
+    assert value(result, c.byref(record)) == 0
+    assert result[0] + (result[1] << 64) == (2**64 - 1) * (2**32 - 1)
+
+    # A checked-only export has no ordinary host entry to certify.
+    before = files(certified)
+    hard.write_text(hard.read_text().replace("-export(", "-export_ebi("))
+    run(EBI, "build", hard, "-o", certified, error="E_TARGET_CAPABILITY")
+    assert files(certified) == before
 
     # The checked cross-module call must stay private after linking.
     caller, callee = CHECK / "customer.ebi", CHECK / "private_calc.ebi"

@@ -23,6 +23,7 @@ void help() {
   --cpu native          Use the local CPU for a matching LLVM target
   --cpu dispatch        Select verified integer reductions at run time (-O2, -O3)
   --cpu-limit LEVEL     Cap dispatch at baseline, avx2 or avx512 (default avx512)
+  --no-gc-budget N      Host instruction budget per fixed no_gc entry
   --host-integer M:F/0  Bind a synchronous external integer source for this build
   --emit-llvm           Save IR before and after optimization
   --link-runtime FILE   Link with this build's native runtime. By default this
@@ -112,7 +113,7 @@ Options parseArgs(int argc, char** argv) {
                  s == "--allocation-report" || s == "-O0" || s == "-O1" || s == "-O2" || s == "-O3")
             opts.nativeOptions.emplace(s, "");
         else if (s == "--cpu" || s == "--cpu-limit" || s == "--lto" || s == "--profile-use" ||
-                 s == "--link-runtime" || s == "--host-integer") {
+                 s == "--link-runtime" || s == "--no-gc-budget" || s == "--host-integer") {
             if (!opts.nativeOptions.emplace(s, value()).second)
                 throw Error("duplicate option " + s);
         } else if (s == "--entry")

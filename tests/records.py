@@ -1,4 +1,5 @@
 """Record lowering, native ABI layouts and proof queries."""
+import json
 import os
 from pathlib import Path
 import re
@@ -92,8 +93,16 @@ with TemporaryDirectory(prefix="ebi-records-") as path:
             }
         }
     """)
-    compile_source("native_order", "-check({value/1,[native,zero_alloc]}).\n" + order,
+    # A valid fixed-layout entry does not grant the neighboring tuple an ABI.
+    requirement = "-check({value/1,[native,zero_alloc]}).\n"
+    compile_source("native_order", requirement + order, "build", error="E_LLVM_UNSUPPORTED",
+                   line=11)
+    compile_source("tuple_order", "-check({main/0,[native]}).\n" + order,
                    "build", error="E_TARGET_CAPABILITY", line=2)
+    compile_source("native_order", requirement + native, "build")
+    contract, = json.loads((root / "out/native_order.abi.json").read_text())["entry_contracts"]
+    assert contract["function"] == "native_order:value/1" and contract["gc_heap_words"] == 0
+    assert set(contract["requirements"]) == {"native", "zero_alloc"}
     body = main_body("record_order", """
         -export([main/0]).
         -record(rec, {left :: integer(), right :: integer()}).

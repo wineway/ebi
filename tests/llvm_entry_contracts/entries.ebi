@@ -1,0 +1,33 @@
+-module(entries).
+-export([choose/3, scale/2, smaller/2, price/1, flip/1, ordinary/1]).
+-record(quote, {units :: u16(), value :: u32(), ratio :: f32(), flag :: u8()}).
+-layout(quote, native).
+
+-check({choose/3, [native]}).
+-zero_alloc([scale/2]).
+-check({smaller/2, [no_alloc]}).
+-no_gc([flip/1]).
+-check({price/1, [no_gc, native, no_alloc]}).
+-no_alloc([price/1]).
+
+-spec choose(boolean(), i32(), u16()) -> i64().
+choose(true, A, B) -> A + B;
+choose(false, A, B) -> A - B.
+
+-spec scale(f32(), f32()) -> f32().
+scale(A, B) -> A * B.
+
+-spec smaller(f64(), f64()) -> boolean().
+smaller(A, B) -> A < B.
+
+%% The unused fields still impose a finite value and an exact integer domain.
+-spec price(borrow(#quote{flag :: 1})) -> u64().
+price(#quote{units = N, value = V}) -> V * N.
+
+-spec flip(boolean()) -> boolean().
+flip(false) -> true;
+flip(true) -> false.
+
+%% A neighbor's requirements cannot certify this entry.
+-spec ordinary(u64()) -> u64().
+ordinary(X) -> X.

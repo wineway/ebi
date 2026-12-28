@@ -13,6 +13,13 @@ inline bool spawnPrimitive(const RuntimeExpr& node) {
            (node.module.empty() || node.module == "erlang");
 }
 
+inline bool isLiteralError(const RuntimeNode& node) {
+    return node->op == Op::Call && !node->target && node->text == "error" &&
+           (node->module.empty() || node->module == "erlang") && node->type &&
+           node->type->kind == K::Bottom && node->args.size() == 1 &&
+           node->args.front()->op == Op::Atom && !node->stack && !node->gc;
+}
+
 enum class VisitScope { All, CurrentProcess };
 
 // Include captures' bodies, patterns and guards in target dependency checks.

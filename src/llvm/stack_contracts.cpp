@@ -1,6 +1,7 @@
 #include "stack_contracts.hpp"
 
 #include "ebi/contracts.hpp"
+#include "entry_contracts.hpp"
 #include "frame_audit.hpp"
 
 #include <llvm/IR/Constants.h>
@@ -35,16 +36,17 @@ struct Claim {
     std::string owner;
     const RuntimeFunction& fn;
     Names permitted;
+    const std::string* fixedProperty{};
     std::string name() const { return symbol(owner, fn.key); }
+    std::string property() const { return fixedProperty ? *fixedProperty : "zero_alloc"; }
     const Loc& location() const {
-        auto& places = fn.requirements.at("zero_alloc");
+        auto& places = fn.requirements.at(property());
         return places.empty() ? fn.loc : places.front();
     }
     void require(bool ok, const std::string& why) const {
         if (!ok)
-            fail(location(),
-                 "E_TARGET_CAPABILITY: llvm/linux-x86_64 cannot verify zero_alloc for " + owner +
-                     ":" + label(fn.sourceKey) + " (" + why + ")");
+            fail(location(), "E_TARGET_CAPABILITY: llvm/linux-x86_64 cannot verify " + property() +
+                                 " for " + owner + ":" + label(fn.sourceKey) + " (" + why + ")");
     }
     template <typename T>
     T get(llvm::Expected<T> result) const {
@@ -241,14 +243,15 @@ void verifyIR(const Claim& c, const llvm::Module& module) {
     }
 }
 
-// Direct calls between local functions need no relocation on x86-64. Inspect
-// the actual machine edges, including tail jumps, and match each imported
-// call to one approved relocation. Ignore unrelated functions in this ELF.
+// A direct call within one text section can have no relocation on x86-64.
+// Inspect the actual machine edges, including tail jumps, and match each
+// relocated call to its approved target. Ignore unrelated functions.
 using Address = std::pair<uint64_t, uint64_t>;
 using Symbol = llvm::object::ELFSymbolRef;
 
 struct References {
     std::set<uint64_t> imports, constants;
+    std::map<uint64_t, Address> localTransfers;
 };
 
 References references(const Claim& c, const Object& object, const Symbol& fn, uint64_t start) {
@@ -263,12 +266,34 @@ References references(const Claim& c, const Object& object, const Symbol& fn, ui
             if (offset < start || offset - start >= fn.getSize())
                 continue;
             auto to = rel.getSymbol();
-            c.require(to != object.symbol_end() &&
-                          c.get(llvm::object::ELFRelocationRef(rel).getAddend()) == -4,
+            c.require(to != object.symbol_end(),
                       "invalid machine relocation in " + c.get(fn.getName()).str());
+            const auto addend = c.get(llvm::object::ELFRelocationRef(rel).getAddend());
             auto target = c.get(to->getSection());
+            if (c.fixedProperty && target != object.section_end() && target->isText()) {
+                // A different text section needs a relocation even for a
+                // private callee. The PC follows the four-byte displacement.
+                // A section symbol carries the function offset in its addend.
+                using namespace llvm::ELF;
+                const Symbol local(*to);
+                auto value = c.get(to->getAddress()) - target->getAddress();
+                c.require((rel.getType() == R_X86_64_PC32 || rel.getType() == R_X86_64_PLT32) &&
+                              local.getBinding() == STB_LOCAL &&
+                              ((local.getELFType() == STT_FUNC && addend == -4) ||
+                               (local.getELFType() == STT_SECTION && !value && addend >= -4 &&
+                                addend <= INT64_MAX - 4)),
+                          "unverified machine transfer in " + c.get(fn.getName()).str());
+                value += uint64_t(addend + 4);
+                c.require(value < target->getSize() &&
+                              refs.localTransfers
+                                  .emplace(offset - start, Address{target->getIndex(), value})
+                                  .second,
+                          "invalid machine transfer in " + c.get(fn.getName()).str());
+                continue;
+            }
+            c.require(addend == -4, "invalid machine relocation in " + c.get(fn.getName()).str());
             if (target == object.section_end()) {
-                c.require(rel.getType() == llvm::ELF::R_X86_64_PLT32 &&
+                c.require(!c.fixedProperty && rel.getType() == llvm::ELF::R_X86_64_PLT32 &&
                               !helper(c.get(to->getName())).empty() &&
                               refs.imports.insert(offset - start).second,
                           "unverified machine import " + c.get(to->getName()).str());
@@ -292,6 +317,36 @@ References references(const Claim& c, const Object& object, const Symbol& fn, ui
     return refs;
 }
 
+// Layout can put a cold return block before its predecessors. Check the
+// graph itself rather than rejecting every backward branch. Acyclicity
+// makes the size of the decoded body an upper bound on executed instructions.
+using Edges = std::map<uint64_t, std::vector<uint64_t>>;
+bool acyclic(const Edges& edges) {
+    std::map<uint64_t, size_t> degree;
+    for (const auto& [point, successors] : edges) {
+        degree.try_emplace(point, 0);
+        for (auto target : successors) {
+            if (!edges.contains(target))
+                return false;
+            ++degree[target];
+        }
+    }
+    std::vector<uint64_t> ready;
+    for (const auto& [point, count] : degree)
+        if (!count)
+            ready.push_back(point);
+    size_t visited{};
+    while (!ready.empty()) {
+        auto point = ready.back();
+        ready.pop_back();
+        ++visited;
+        for (auto target : edges.at(point))
+            if (!--degree.at(target))
+                ready.push_back(target);
+    }
+    return visited == edges.size();
+}
+
 struct Code {
     const Object& object;
     const llvm::MCDisassembler& decoder;
@@ -299,19 +354,22 @@ struct Code {
     const llvm::MCInstrInfo& instructions;
     const llvm::MCRegisterInfo& registers;
     std::map<Address, Symbol> functions;
+    std::set<Address> ambiguous;
 
-    void verify(const Claim& c) const {
+    EntryBodies verify(const Claim& c) const {
         auto root = c.name();
         std::vector<Address> queue;
         bool found = false;
         for (const auto& [pc, fn] : functions) {
             auto key = c.get(fn.getName());
             found |= key == root;
-            if (variant(key, root))
+            if (c.fixedProperty ? key == root : variant(key, root))
                 queue.push_back(pc);
         }
         c.require(found, "missing required ELF entry");
+        c.require(!c.fixedProperty || queue.size() == 1, "ambiguous fixed entry");
         std::set<Address> seen;
+        EntryBodies bodies;
         while (!queue.empty()) {
             auto pc = queue.back();
             queue.pop_back();
@@ -322,6 +380,13 @@ struct Code {
             auto name = c.get(fn.getName());
             c.require(c.permitted.contains(name.split('.').first.str()),
                       "unexpected machine target " + name.str());
+            if (c.fixedProperty) {
+                const bool binding = name == root ? fn.getBinding() == llvm::ELF::STB_GLOBAL &&
+                                                        fn.getOther() == llvm::ELF::STV_DEFAULT
+                                                  : fn.getBinding() == llvm::ELF::STB_LOCAL;
+                c.require(!ambiguous.contains(pc) && binding,
+                          "unverified machine binding for " + name.str());
+            }
             auto section = c.get(fn.getSection());
             auto bytes = c.get(section->getContents());
             auto start = pc.second;
@@ -332,6 +397,8 @@ struct Code {
             llvm::ArrayRef<uint8_t> code(data, length);
             auto refs = references(c, object, fn, start);
             std::set<uint64_t> boundaries, branches;
+            Edges edges;
+            EntryBody body;
             bool end = false;
             for (uint64_t at = 0; at < length;) {
                 boundaries.insert(start + at);
@@ -343,6 +410,13 @@ struct Code {
                           "cannot verify machine instruction in " + name.str());
                 auto op = instructions.getName(inst.getOpcode());
                 end = analysis.isReturn(inst) || analysis.isUnconditionalBranch(inst);
+                if (c.fixedProperty) {
+                    c.require(!op.starts_with("REP") && !op.starts_with("LOOP"),
+                              "unsupported native operation " + op.str());
+                    auto& next = edges[start + at];
+                    if (!end)
+                        next.push_back(start + at + n);
+                }
                 if (analysis.isCall(inst) || analysis.isBranch(inst)) {
                     uint64_t destination{};
                     c.require(!analysis.isIndirectBranch(inst) &&
@@ -351,11 +425,33 @@ struct Code {
                     if (n == 5 && (data[at] == 0xe8 || data[at] == 0xe9) &&
                         refs.imports.erase(at + 1)) {
                         c.require(destination == start + at + n, "nonzero import operand");
-                    } else if (!analysis.isCall(inst) && destination >= start &&
-                               destination - start < length) {
-                        branches.insert(destination);
                     } else {
-                        queue.emplace_back(pc.first, destination);
+                        Address target{pc.first, destination};
+                        if (n >= 5) {
+                            auto rel = refs.localTransfers.extract(at + n - 4);
+                            if (rel) {
+                                c.require(destination == start + at + n,
+                                          "nonzero local transfer operand");
+                                target = rel.mapped();
+                            }
+                        }
+                        if (!analysis.isCall(inst) && target.first == pc.first &&
+                            target.second >= start && target.second - start < length) {
+                            branches.insert(target.second);
+                            if (c.fixedProperty)
+                                edges.at(start + at).push_back(target.second);
+                        } else {
+                            if (c.fixedProperty) {
+                                auto callee = functions.find(target);
+                                c.require(callee != functions.end() &&
+                                              callee->second.getBinding() == llvm::ELF::STB_LOCAL,
+                                          "unverified machine call or tail jump in " + name.str());
+                                // Charge each site, even when several reach the
+                                // same helper. Only decoding is deduplicated.
+                                body.calls.push_back(c.get(callee->second.getName()).str());
+                            }
+                            queue.push_back(target);
+                        }
                     }
                 } else if (analysis.isReturn(inst)) {
                     c.require(op == "RET64", "unverified machine return");
@@ -380,9 +476,17 @@ struct Code {
                 at += n;
             }
             c.require(end && refs.imports.empty() && refs.constants.empty() &&
+                          refs.localTransfers.empty() &&
                           std::ranges::includes(boundaries, branches),
                       "unaccounted machine edge in " + name.str());
+            if (c.fixedProperty) {
+                c.require(!edges.empty() && acyclic(edges), "unbounded machine path");
+                body.instructions = edges.size();
+                c.require(bodies.emplace(name.str(), std::move(body)).second,
+                          "ambiguous machine body " + name.str());
+            }
         }
+        return bodies;
     }
 };
 } // namespace
@@ -406,10 +510,11 @@ void auditStackContracts(const RuntimeProgram& program, const llvm::Module& modu
         verifyIR(claim, module);
 }
 
-void auditStackContracts(const RuntimeProgram& program, const Object& object) {
-    auto required = claims(program);
+namespace {
+std::map<std::string, EntryBodies> auditMachine(const std::vector<Claim>& required,
+                                                const Object& object) {
     if (required.empty())
-        return;
+        return {};
     const auto& c = required.front();
     static const bool ready = !llvm::InitializeNativeTargetDisassembler();
     auto triple = object.makeTriple();
@@ -439,10 +544,27 @@ void auditStackContracts(const RuntimeProgram& program, const Object& object) {
         if (section == object.section_end() || !section->isText())
             continue;
         Address address{section->getIndex(), c.get(fn.getAddress()) - section->getAddress()};
-        code.functions.emplace(address, fn);
+        if (!code.functions.emplace(address, fn).second)
+            code.ambiguous.insert(address);
     }
+    std::map<std::string, EntryBodies> result;
     for (const auto& claim : required)
-        code.verify(claim);
+        result.emplace(claim.name(), code.verify(claim));
+    return result;
+}
+} // namespace
+
+void auditStackContracts(const RuntimeProgram& program, const Object& object) {
+    auditMachine(claims(program), object);
+}
+
+std::map<std::string, EntryBodies> entryMachineBodies(const RuntimeModule& source,
+                                                      const Object& object) {
+    std::vector<Claim> required;
+    for (const auto& fn : source.functions)
+        if (auto* property = fixedEntryRequest(fn))
+            required.emplace_back(source.name, fn, fixedEntryClosure(source, fn), property);
+    return auditMachine(required, object);
 }
 
 llvm::json::Array stackContractReport(const RuntimeProgram& program) {

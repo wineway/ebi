@@ -1,0 +1,46 @@
+-module(routes).
+-export([bill/3, gate/3, packed/1, area/2, refuse/1, ordinary/1]).
+-record(order, {units :: u16(), capacity :: u16()}).
+-layout(order, native).
+
+-check({bill/3, [native, no_gc, no_alloc]}).
+-no_gc([gate/3, refuse/1]).
+-native([packed/1]).
+-zero_alloc([area/2]).
+
+-spec unit(u16(), u16()) -> u16().
+unit(X, D) -> X div D.
+-spec left(u16(), u16()) -> u32().
+left(X, D) -> unit(X, D) + 1.
+-spec right(u16(), u16()) -> u32().
+right(X, D) -> unit(X, D) * 3.
+
+%% The first two calls share unit/2. The next two use different divisors.
+-spec bill(u16(), u16(), u16()) -> u64().
+bill(A, B, D) -> left(A, D) + right(B, D) + unit(A, B) + unit(B, A).
+
+-spec choose(boolean(), u16(), u16()) -> u32().
+choose(true, X, D) -> left(X, D);
+choose(false, X, D) -> right(X, D).
+-spec gate(boolean(), u16(), u16()) -> u32().
+gate(Flag, X, D) -> choose(Flag, X, D).
+
+-spec packed(borrow(#order{})) -> u16().
+packed(#order{units = X, capacity = D}) -> unit(X, D).
+
+-spec scale(f32(), f32()) -> f32().
+scale(X, Y) -> X * Y.
+-spec area(f32(), f32()) -> f32().
+area(X, Y) -> scale(X, Y).
+
+%% With inlining disabled the optimized helper can return just a status.
+-spec errors(boolean()) -> u16().
+errors(true) -> erlang:error(badarg);
+errors(false) -> erlang:error(badarith).
+-spec refuse(boolean()) -> u16().
+refuse(X) -> errors(X).
+
+%% This loop belongs to a separate entry with no fixed work guarantee.
+-spec ordinary(u16()) -> u16().
+ordinary(0) -> 0;
+ordinary(X) -> ordinary(X - 1).

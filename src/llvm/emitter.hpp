@@ -229,7 +229,6 @@ class Emitter {
     Value stackArray(const RuntimeNode& node, const Values& evaluated);
     llvm::json::Object describeStack(const Ty& physical, const Loc& loc);
     unsigned atomId(const std::string& name);
-    static bool isLiteralError(const RuntimeNode& node);
     bool literalError(const RuntimeNode& node);
     void collectErrorAtoms();
     Value atomValue(const std::string& name);

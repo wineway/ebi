@@ -39,6 +39,10 @@ ebi_test(llvm_aot llvm_aot.py ${aot_tools})
 ebi_test(llvm_cpu_dispatch llvm_cpu_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
     "${PROJECT_BINARY_DIR}/aot-cpu-dispatch")
 ebi_test(llvm_cpu_features llvm_cpu_features.py "${EBI_BENCH_CLANG}")
+ebi_test(llvm_entry_contracts llvm_entry_contracts.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
+    "${PROJECT_BINARY_DIR}/aot-entry-contracts")
+ebi_test(llvm_entry_helpers llvm_entry_helpers.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
+    "${PROJECT_BINARY_DIR}/aot-entry-helpers")
 add_test(NAME cpu_measurement COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/benchmarks/native/dispatch.py" --smoke
     --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"
