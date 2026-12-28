@@ -15,6 +15,33 @@
 
 namespace ebi {
 namespace {
+bool staticOperation(const Module& m, const Function& f) {
+    const auto& source = f.instanceOf ? *f.instanceOf : f;
+    auto monad = [](const std::string& name) {
+        return name == "monad" || name == "monad_fail";
+    };
+    auto& [name, arity] = source.key;
+    bool operation = (arity == 1 && (name == "pure" || name == "fail")) ||
+                     (arity == 2 && (name == "bind" || name == "map" || name == "ap"));
+    bool registered = operation && std::ranges::any_of(m.behaviours, [&](const Behaviour& impl) {
+        return impl.constructor && monad(impl.name);
+    });
+    bool selected = f.instanceOf && std::ranges::any_of(source.sig->interfaces, [&](auto& item) {
+        return monad(item.second) && f.constructorBindings.contains(item.first);
+    });
+    if (!registered && !selected) return false;
+    // A recursive computation needs its loop or call boundary. Keep
+    // specializing the non-recursive operations it uses.
+    std::set<const Function*> seen;
+    auto reaches = [&](this auto&& self, const Function& node) -> bool {
+        if (!seen.insert(&node).second) return false;
+        for (auto* child : node.calls)
+            if (child == &f || child == &source || self(*child)) return true;
+        return false;
+    };
+    return !reaches(f);
+}
+
 class Lowering {
     RuntimeProgram& program;
     RuntimeFunction& function;
@@ -289,6 +316,7 @@ RuntimeProgram lower(Verified checked) {
             function.output = f.sig->output;
             function.requested = !f.specialization.requests.empty();
             function.instance = f.instanceOf != nullptr;
+            function.monadOperation = staticOperation(m, f);
             if (auto* source = lengthTemplate(p, f))
                 function.indexTemplate = source->runtimeKey();
             function.constructorBindings = f.constructorBindings;

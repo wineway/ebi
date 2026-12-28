@@ -30,7 +30,7 @@ via_hkt(Flag, I) ->
     Next = bind(R, fun nonzero/1),
     case Next of none -> -1; {ok, false} -> 0; {ok, true} -> 1 end.
 
-%% With inlining disabled these two instantiations need distinct private symbols.
+%% With both normalization and inlining disabled these need distinct private symbols.
 -spec via_pure(i32(), i32()) -> i32().
 via_pure(Flag, I) ->
     {ok, X} = bind_option:pure(I),

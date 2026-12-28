@@ -665,7 +665,8 @@ public:
                     usedHost |= adapter->isDeclaration() && !adapter->use_empty();
             check(*ir, source.loc);
             if (program.needsMemory)
-                plan->cells |= auditCells(program, *ir, false);
+                plan->cells |= auditCells(program, *ir, false,
+                                          plan->lowering.layout && plan->lowering.normalize);
             auditTransfers(program, *ir);
             auditUpdates(program, *ir);
             plan->prepared.emplace(
@@ -803,7 +804,7 @@ public:
             auditTransfers(program, module);
             auditUpdates(program, module);
             if (plan.cells)
-                auditCells(program, module, true);
+                auditCells(program, module, true, plan.lowering.layout && plan.lowering.normalize);
             report["transfers"] = transferReport(program);
             report["updates"] = updateReport(program);
             llvm::json::Value after = countSites(module);

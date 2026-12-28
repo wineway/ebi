@@ -95,6 +95,17 @@ std::string canonicalShape(const Ty& type) {
 }
 } // namespace
 
+bool specializeOperation(const RuntimeFunction& fn, bool normalize) {
+    if (!normalize || !fn.monadOperation || fn.exported || fn.requested || mayParkHere(fn) ||
+        !fn.contract || fn.requirements.contains("stack"))
+        return false;
+    const auto& c = *fn.contract;
+    return !c.directForward && !c.update && c.boundCleanups.empty() && c.pendingCleanups.empty() &&
+           std::ranges::all_of(fn.requirements, [](const auto& check) {
+               return check.first == "pure" || check.first == "total";
+           });
+}
+
 bool specializeResource(const RuntimeFunction& fn) {
     const auto& c = fn.contract;
     if (!c || c->events.empty() || fn.exported || fn.requested || !fn.requirements.empty() ||
@@ -250,7 +261,8 @@ void Emitter::planCalls() {
             // A local typed handle can use the checked scalar ABI. Owned
             // aggregates and callback parameters require the actual checked
             // clauses at the call site, even when optional inlining is off.
-            if (!boundary && specializeResource(fn)) {
+            if (!boundary && (specializeResource(fn) ||
+                              specializeOperation(fn, variantLayouts && normalizeMonads))) {
                 inlineBodies.emplace(key, &fn);
                 continue;
             }

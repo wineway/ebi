@@ -35,7 +35,8 @@ enum Status : unsigned {
 
 std::string symbol(const std::string& module, const Key& key);
 Ty scalarDomain(const Ty& source);
-bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized);
+bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized,
+                bool specializeMonads = true);
 bool needsStack(const RuntimeProgram& program);
 bool mayParkHere(const RuntimeFunction& function);
 bool needsMailbox(const RuntimeProgram& program);

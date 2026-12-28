@@ -360,6 +360,10 @@ def direct_calls(out, module, abi, symbols, opt):
         verify("redirect_2", prefix + "redirect_counted_1")
         return
     private = [e for e in abi["entries"] if e["function"].startswith("bind_option:")]
+    if abi["variant_options"]["normalize"]:
+        check(not private, private)
+        check(not rows[prefix + "via_pure_2"]["direct_calls"], rows[prefix + "via_pure_2"])
+        return
     check(len({e["symbol"] for e in private}) == len(private) == 2, private)
     check({e["parameters"][0]["type"] for e in private} == {"ebi:i32()", "true | false"}, private)
     for entry in private:
@@ -433,7 +437,7 @@ def execute(host, tools, src, name, level, *options):
             check(stats["reachable_instances"] > 0 and stats["specialized_calls"] > 0, stats)
             if name == "native":
                 check(not stats["packs"] and not stats["unpacks"], stats)
-            if module == VALUES and not modes["inline"]:
+            if module == VALUES and not modes["inline"] and not modes["normalize"]:
                 check(stats["packs"] and stats["unpacks"], stats)
         for path in out.glob("*.abi.json"):
             for row in json.loads(path.read_text())["entries"]:
@@ -467,7 +471,8 @@ if __name__ == "__main__":
     host.compile(SOURCE / "bind_host.cpp", host.out / "driver.o", "-UNDEBUG")
     modes = {"native": (), "ordinary": ("--no-monad-normalization",),
              "legacy": ("--no-variant-layout",), "both": ("--no-monad-normalization", "--no-variant-layout"),
-             "direct": ("--no-inline",)}
+             "direct": ("--no-inline",),
+             "private": ("--no-inline", "--no-monad-normalization")}
     if frozen:
         source = frozen_controls(host, source)
         modes = {"baseline": ()}

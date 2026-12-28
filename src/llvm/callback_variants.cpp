@@ -487,7 +487,8 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     llvm::SaveAndRestore tail(callbackTail, tailCall && !resources);
     llvm::SaveAndRestore activeFn(innerContract, contract.get());
     llvm::SaveAndRestore path(expansionPath);
-    if (specializeResource(fn) || inlineCallbackBody(fn))
+    if (specializeResource(fn) || inlineCallbackBody(fn) ||
+        specializeOperation(fn, variantLayouts && normalizeMonads))
         expansionPath.push_back(callSite->valueId);
     std::optional<BindVariant> bind;
     if (normalizeMonads && inputs.size() == 2 && inputs[1].kind == Value::Callback &&

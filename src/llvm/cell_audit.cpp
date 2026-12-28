@@ -324,14 +324,16 @@ bool update::Claim::matches(const llvm::CallInst& call) const {
            format.widths == write.widths && format.size == bytes && format.alignment == alignment;
 }
 
-bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized) {
+bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized,
+                bool specializeMonads) {
     // Reconstruct every static invocation from checked calls. A single
     // source operation in two specializations must occur once in each,
     // even when both invocations are inside the same native function.
     Expansions expanded;
     for (auto& module : program.modules)
         for (auto& fn : module.functions)
-            if (specializeResource(fn) || (!fn.exported && !fn.requested && inlineCallbackBody(fn)))
+            if (specializeResource(fn) || specializeOperation(fn, specializeMonads) ||
+                (!fn.exported && !fn.requested && inlineCallbackBody(fn)))
                 expanded.emplace(std::pair{module.name, fn.key}, &fn);
     std::map<SitePath, Site> sites;
     for (auto& module : program.modules)

@@ -1,5 +1,5 @@
 -module(permissions).
--export([main/0]).
+-export([main/0, run/1]).
 -type cell() :: ebi_heap:cell(u32()).
 -type input() :: bind_result:result(cell()).
 -type output() :: bind_result:result(u32()).
