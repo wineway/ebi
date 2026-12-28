@@ -69,9 +69,12 @@ parked(X,Y,N,Finish) ->
         receive
             build -> {A,B} = Temp, {C,D} = make(A,B,1,N), C * 256 + D;
             divide -> X div N;
+            guarded -> if X div N > 0 -> X; true -> Y end;
+            checked -> if N /= 0 andalso X div N > 0 -> X; true -> Y end;
             mismatch -> 1 = N, 73
         end
     catch
+        error:badarith when N /= 0 -> 17;
         error:badarith ->
             receive
                 retry -> {E,F} = Outer, E * 256 + F;

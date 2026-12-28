@@ -119,10 +119,10 @@ class Graph {
         }
         return next;
     }
-    Id guards(const RuntimeClause& row, Id body, Id fallback) {
+    Id guards(const RuntimeClause& row, Id body, Id fallback, Id failure) {
         if (row.guards.empty()) return body;
-        // False or an exception rejects only this conjunction. A semicolon
-        // starts an independent alternative with the original bindings.
+        // Only a normal false result tries the next sequence or clause.
+        // Exceptions use the same enclosing handler as the selected body.
         for (auto it = row.guards.rbegin(); it != row.guards.rend(); ++it) {
             auto next = body;
             for (auto g = it->rbegin(); g != it->rend(); ++g) {
@@ -130,7 +130,7 @@ class Graph {
                 uses(test, *g);
                 edge(test, Edge::Yes, next);
                 edge(test, Edge::No, fallback);
-                next = expr(*g, test, fallback);
+                next = expr(*g, test, failure);
             }
             fallback = next;
         }
@@ -153,7 +153,7 @@ class Graph {
                 uses(exit, row.body.back());
             }
             auto body = sequence(row.body, exit, failure);
-            auto success = guards(row, body, unmatched);
+            auto success = guards(row, body, unmatched, failure);
             if (row.patterns.empty()) {
                 unmatched = success;
                 continue;

@@ -1,6 +1,6 @@
 -module(cell_select).
 -export([record/1, guarded/3, conditional/2, branch/2, consume/2, signed/2, joined/1,
-         after_case/2, nested/2, patterned/1, tagged_record/1]).
+         after_case/2, guarded_after/3, short/3, nested/2, patterned/1, tagged_record/1]).
 -record(sample,{tag :: u8(), count :: u32()}).
 -layout(sample,native).
 -record(ok,{n :: u32()}).
@@ -35,6 +35,26 @@ guarded(B,A,N) ->
         end,
     ok = ebi_heap:store(C,X),
     ebi_heap:take(C).
+
+-spec short(boolean(), u32(), u32()) -> u32().
+short(B,A,N) ->
+    {ok,C} = ebi_heap:alloc(A),
+    (B andalso ebi_heap:load(C) div N > 0) orelse (ebi_heap:store(C,N) =:= ok),
+    ebi_heap:take(C).
+
+-spec guarded_after(u32(), u32(), u32()) -> u32().
+guarded_after(X,Y,Z) ->
+    {ok,C} = ebi_heap:alloc(X),
+    try
+        try
+            if X div Y > 1 -> X; true -> Y end
+        after
+            ok = ebi_heap:store(C,Z),
+            if X div Z > 1 -> ok; true -> 1 = Z end
+        end
+    after
+        ebi_heap:free(C)
+    end.
 
 -spec conditional(u32(), u32()) -> u32().
 conditional(A,N) ->

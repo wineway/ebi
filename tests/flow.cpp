@@ -67,6 +67,26 @@ void validate(const RuntimeFunction& f) {
         auto yes = destination(test, Edge::Yes);
         auto no = destination(test, Edge::No);
         expect(points[yes].step == Step::Evaluate && points[no].step == Step::Result, "short circuit");
+    } else if (f.key.first == "guard_paths") {
+        auto& alternatives = term->args[0]->args.back()->clauses.front().guards;
+        auto& first = alternatives[0][1];
+        auto& second = alternatives[1][0];
+        auto failure = [&](const RuntimeNode& guard) {
+            auto arithmetic = lookup(graph, Step::Evaluate, guard->args[0]->valueId);
+            return destination(points[arithmetic], Edge::Exception);
+        };
+        auto test = lookup(graph, Step::Test, first->valueId);
+        auto retry = destination(points[test], Edge::No);
+        expect(retry == lookup(graph, Step::Evaluate, second->args[0]->args[0]->valueId),
+               "a false guard must start the next sequence");
+        expect(failure(first) == failure(second) && points[failure(first)].step == Step::Handle,
+               "guard exceptions must enter the enclosing handler");
+        auto ofError = failure(term->clauses.front().guards[0][0]);
+        auto catchError = failure(term->args[1]->clauses.front().guards[0][0]);
+        expect(ofError == catchError && points[ofError].step == Step::Pending,
+               "of and catch guards must go through after, outside the handler");
+        auto finalError = failure(term->args[2]->args.back()->clauses.front().guards[0][0]);
+        expect(points[finalError].step == Step::Unwind, "a failing cleanup must not repeat itself");
     } else if (f.key.first == "protected") {
         auto primary = term->args[0]->args.back();
         auto handler = term->args[1]->clauses.front().body.back();

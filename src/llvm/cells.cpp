@@ -12,7 +12,7 @@ namespace ebi::aot {
 Value Emitter::cell(const RuntimeNode& node, const Values& args) {
     auto& loc = node->loc;
     auto& name = node->text;
-    if (!runtimeContext || failedGuard || args.empty())
+    if (!runtimeContext || inGuard || args.empty())
         reject(loc, "typed heap operation outside a resource context");
     bool alloc = name == "alloc";
     bool read = name == "load" || name == "take";

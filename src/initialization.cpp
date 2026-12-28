@@ -95,72 +95,115 @@ struct Analysis {
             return out;
         }
 
-        Flow branches(const Clauses& clauses, Values input, State state, const Node& site = {},
-                      bool exhaustive = true) {
-            Flow out;
-            for (size_t i = 0; i < clauses.size(); ++i) {
-                auto& c = clauses[i];
-                State path = state;
-                PatternMatch patterns;
-                for (size_t j = 0; j < c.patterns.size(); ++j)
-                    patterns.bind(path, c.patterns[j], j < input.size() ? input[j] : Value{});
-                auto match = patterns.outcome;
-                if (match == Match::No)
-                    continue;
-                if (c.guards.empty())
-                    patterns.exclude(state);
-                if (site && site->op == Op::Case && c.patterns.size() == 1 &&
-                    (c.patterns[0]->op == Op::Atom || c.patterns[0]->op == Op::Int)) {
-                    auto literal = state.lookup(c.patterns[0]);
-                    auto& scrutinee = site->args[0];
-                    path.constrain(scrutinee, literal, true);
-                    const bool booleanTag = literal.kind == Value::Atom &&
-                                            (literal.name == "true" || literal.name == "false");
+        // Evaluate guards with the ordinary evaluator. It sends exceptions to
+        // the active handler, so only normal false results reach another test
+        // sequence. Keep the refinements from each short-circuit path.
+        Flow guards(const Clause& clause, State path, const State& outer, Flow& unmatched) {
+            Flow pending;
+            pending.add(std::move(path));
+            if (clause.guards.empty())
+                return pending;
+            Flow accepted;
+            for (const auto& row : clause.guards) {
+                Flow rejected;
+                for (const auto& test : row) {
+                    Flow passed;
+                    for (auto& candidate : pending.paths) {
+                        auto results = eval(test, std::move(candidate));
+                        for (auto& result : results.paths) {
+                            auto yes = compare(result.result, Value::atom("true"));
+                            if (yes == Match::Maybe) {
+                                auto no = result;
+                                assume(no, test, false);
+                                rejected.add(std::move(no));
+                                assume(result, test, true);
+                            }
+                            (yes == Match::No ? rejected : passed).add(std::move(result));
+                        }
+                    }
+                    pending = std::move(passed);
+                }
+                accepted.append(std::move(pending));
+                pending = std::move(rejected);
+            }
+            // Another clause sees the original scrutinee and outer names.
+            // Keep facts about those names, but discard this pattern's locals.
+            for (auto& rejected : pending.paths) {
+                std::erase_if(rejected.bindings, [&](const auto& binding) {
+                    return !outer.bindings.contains(binding.first);
+                });
+                rejected.result = outer.result;
+                unmatched.add(std::move(rejected));
+            }
+            return accepted;
+        }
+
+        Flow select(const Clause& clause, const Values& input, State state, const Node& site,
+                    Flow& unmatched) {
+            State path = state;
+            PatternMatch patterns;
+            for (size_t j = 0; j < clause.patterns.size(); ++j) {
+                // Earlier mismatches may have narrowed a named scrutinee.
+                if (site && site->op == Op::Case && site->args[0]->op == Op::Var)
+                    patterns.bind(path, clause.patterns[j], state.lookup(site->args[0]));
+                else
+                    patterns.bind(path, clause.patterns[j], j < input.size() ? input[j] : Value{});
+            }
+            if (patterns.outcome == Match::No) {
+                unmatched.add(std::move(state));
+                return {};
+            }
+            if (site && site->op == Op::Case && clause.patterns.size() == 1 &&
+                (clause.patterns[0]->op == Op::Atom || clause.patterns[0]->op == Op::Int)) {
+                auto literal = state.lookup(clause.patterns[0]);
+                auto& scrutinee = site->args[0];
+                path.constrain(scrutinee, literal, true);
+                const bool booleanTag = literal.kind == Value::Atom &&
+                                        (literal.name == "true" || literal.name == "false");
+                if (booleanTag)
+                    assume(path, scrutinee, literal.name == "true");
+                if (patterns.outcome == Match::Maybe) {
+                    state.constrain(scrutinee, literal, false);
                     if (booleanTag)
-                        assume(path, scrutinee, literal.name == "true");
-                    if (match == Match::Maybe && c.guards.empty()) {
-                        state.constrain(scrutinee, literal, false);
-                        if (booleanTag)
-                            assume(state, scrutinee, literal.name == "false");
-                        if (scrutinee->op == Op::Var)
-                            input[0] = state.lookup(scrutinee);
+                        assume(state, scrutinee, literal.name == "false");
+                }
+            }
+            auto selected = guards(clause, std::move(path), state, unmatched);
+            if (patterns.outcome == Match::Maybe) {
+                patterns.exclude(state);
+                unmatched.add(std::move(state));
+            }
+            return selected;
+        }
+
+        Flow branches(const Clauses& clauses, const Values& input, State state,
+                      const Node& site = {}, bool exhaustive = true) {
+            Flow out, pending;
+            pending.add(std::move(state));
+            for (size_t i = 0; i < clauses.size() && !pending.paths.empty(); ++i) {
+                const auto& clause = clauses[i];
+                Flow unmatched;
+                for (auto& candidate : pending.paths) {
+                    auto selected = select(clause, input, std::move(candidate), site, unmatched);
+                    for (auto& path : selected.paths) {
+                        auto result = sequence(clause.body, std::move(path));
+                        if (site)
+                            for (auto& row : result.paths)
+                                for (auto& merge : site->merges)
+                                    if (auto src = merge.inputs.find(i); src != merge.inputs.end())
+                                        if (auto v = row.bindings.find(src->second);
+                                            v != row.bindings.end())
+                                            row.bindings.insert_or_assign(merge.binding, v->second);
+                        out.append(std::move(result));
                     }
                 }
-                auto [accepted, mayFail] = guards(c, path);
-                if (accepted == Match::Maybe && c.guards.size() == 1 && c.guards[0].size() == 1) {
-                    auto& test = c.guards[0][0];
-                    // Arithmetic failure skips the guard without establishing
-                    // the negation of its boolean expression.
-                    if (match == Match::Yes && !mayFail) {
-                        // A guard can refer to parameters bound by this clause.
-                        // Preserve the failed test without exporting those names.
-                        State rejected = path;
-                        assume(rejected, test, false);
-                        state.facts = std::move(rejected.facts);
-                        for (auto& [id, value] : state.bindings)
-                            value = std::move(rejected.bindings.at(id));
-                    }
-                    assume(path, test, true);
+                pending = std::move(unmatched);
+            }
+            if (exhaustive)
+                for (auto& remaining : pending.paths) {
+                    auto exception = site && site->op == Op::Catch ? remaining.result : Value{};
+                    raise(std::move(remaining), std::move(exception));
                 }
-                match = both(match, accepted);
-                if (match == Match::No)
-                    continue;
-                auto result = sequence(c.body, std::move(path));
-                if (site)
-                    for (auto& row : result.paths)
-                        for (auto& merge : site->merges)
-                            if (auto src = merge.inputs.find(i); src != merge.inputs.end())
-                                if (auto v = row.bindings.find(src->second);
-                                    v != row.bindings.end())
-                                    row.bindings.insert_or_assign(merge.binding, v->second);
-                out.append(std::move(result));
-                if (match == Match::Yes)
-                    return out;
-            }
-            if (exhaustive) {
-                auto exception = site && site->op == Op::Catch ? state.result : Value{};
-                raise(std::move(state), std::move(exception));
-            }
             return out;
         }
 
@@ -380,10 +423,21 @@ struct Analysis {
             }
             if (x->op == Op::BinaryOp || x->op == Op::Unary) {
                 auto [value, failure] = scalarOp(x, args);
-                if (failure != Match::No)
-                    raise(state, Value::tuple({Value::atom("error"), Value::atom("badarith"), {}}));
-                if (failure == Match::Yes)
-                    return {};
+                if (failure != Match::No) {
+                    // Divisor evaluation has already completed. Integer div
+                    // and rem can now raise badarith only for a zero divisor.
+                    // A floating-point quotient can also overflow.
+                    auto failed = state;
+                    if (failure == Match::Maybe && (x->text == "div" || x->text == "rem")) {
+                        auto zero = Value::scalar(Extent::known(0));
+                        failed.constrain(x->args[1], zero, true);
+                        state.constrain(x->args[1], zero, false);
+                    }
+                    raise(std::move(failed),
+                          Value::tuple({Value::atom("error"), Value::atom("badarith"), {}}));
+                    if (failure == Match::Yes)
+                        return {};
+                }
                 if (value.kind == Value::Unknown && x->type && subtype(base(x->type), boolean())) {
                     auto yes = state;
                     assume(yes, x, true);

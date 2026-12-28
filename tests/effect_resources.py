@@ -60,6 +60,12 @@ later(B,X) -> take(B,1 div X).
 -spec guarded(unique(buffer()), integer()) -> buffer().
 guarded(B,X) when X > 0 -> B;
 guarded(B,_) -> B.
+-spec guarded_pass(unique(buffer()), integer()) -> buffer().
+guarded_pass(B,X) when 10 div X > 0 -> B;
+guarded_pass(B,_) -> B.
+-spec guarded_release(unique(buffer()), integer()) -> ok.
+guarded_release(B,X) when 10 rem X > 0 -> ebi_mem:free(B);
+guarded_release(B,_) -> ebi_mem:free(B).
 -spec guard_entry(unique(buffer()), integer()) -> buffer().
 guard_entry(B,X) -> guarded(B,X).
 -spec fresh() -> buffer().
@@ -167,7 +173,10 @@ def effects(owners, paths, proof):
     assert "implicit drop (operand exception)" in arguments, arguments
     assert re.findall(r"Drop resource=(\d+) value=\d+ before-entry exception",
                       arguments) == ["1", "2"], arguments
+    summary(paths, "paths:guarded/2", "∅")
     for name, now, kind in (("later/2", "{drop}", "scope exception"),
+                            ("guarded_pass/2", "{drop}", "scope exception"),
+                            ("guarded_release/2", "{drop,resource}", "scope exception"),
                             ("guard_entry/2", "{drop}", "scope exception"),
                             ("release_later/2", "{drop,resource}", "scope exception"),
                             ("bound/0", "{drop,resource}", "binding"),

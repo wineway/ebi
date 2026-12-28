@@ -35,9 +35,9 @@ Integer-to-floating-point conversion determines rounding directly from the origi
 
 ## Arithmetic and proof obligations
 
-- Integer addition, subtraction, multiplication, `div`, and `rem` use arbitrary-precision intervals. When a divisor's range includes zero, the analysis treats positive and negative divisors separately. Intervals describe only normal returns. Under Erlang semantics, division by zero still raises `badarith` or causes guard failure. Dividing the minimum signed value by −1 produces a positive number beyond the signed format's upper bound.
+- Integer addition, subtraction, multiplication, `div`, and `rem` use arbitrary-precision intervals. When a divisor's range includes zero, the analysis treats positive and negative divisors separately. Intervals describe only normal returns. A zero divisor raises `badarith` even in a guard. Dividing the minimum signed value by −1 produces a positive number beyond the signed format's upper bound.
 - Floating-point addition, subtraction, multiplication and division round at each step. Arithmetic overflow immediately raises `badarith`. For example, `multiply_add/3` rounds the product to binary32, adds `Z`, and rounds again. A fused multiply-add with a single rounding would change those semantics.
-- Guards use short-circuit evaluation in source order. An arithmetic error fails only the current guard sequence, so other sequences or clauses can still be tried. Exceptions in function bodies and branches propagate normally. If a target cannot preserve evaluation order, rounding at each step, or exception semantics, it must reject the build.
+- [Guards](../spec/01-syntax.md#guard-evaluation) run in source order. A false test tries the next sequence or clause. An exception propagates to the enclosing handler. If a target cannot preserve evaluation order, rounding at each step, or exception semantics, it must reject the build.
 - Checked conversions can appear in runtime expressions in both ordinary and pure functions. Ebi's current Rocq translation lacks a model of floating-point arithmetic and rejects proofs that depend on those results.
 
 ## Dividing numbers
@@ -49,7 +49,19 @@ Use `7.0 / 2.0` for the fractional quotient `3.5`, `7 div 2` for the integer quo
 ratio(X, Y) -> X / Y.
 ```
 
-`ratio/2` uses LLVM `fdiv float` and rounds once to binary32. Both `float()` and `f64()` use `fdiv double`, but each requires its own operand type. Division preserves the sign of a zero result. A divisor of either signed zero or an overflow raises `badarith` in an expression and fails the current guard sequence in a guard. A failed native call leaves the result slot unchanged.
+`ratio/2` uses LLVM `fdiv float` and rounds once to binary32. Both `float()` and `f64()` use `fdiv double`, but each requires its own operand type. Division preserves the sign of a zero result. Dividing by either signed zero or overflowing the result raises `badarith` in expressions and guards. A failed native call leaves the result slot unchanged.
+
+## Protecting a division in a guard
+
+A later clause cannot recover from a guard exception. Write the check before the division if zero should select another branch.
+
+```erlang
+-spec safe_positive(i32()) -> boolean().
+safe_positive(X) when X /= 0 andalso 10 div X > 0 -> true;
+safe_positive(_) -> false.
+```
+
+For `X = 0`, `andalso` skips the division and the second clause returns `false`. Without the zero check, the division raises `error:badarith`. An enclosing `try` can catch it. Putting `orelse true` after the division cannot prevent the exception. The strict operators `and` and `or` evaluate the right operand even when the left operand already determines the boolean result.
 
 ## Comparing numbers
 
@@ -104,4 +116,4 @@ Each directory contains `numeric.o`, `numeric.abi.json`, and two IR files. Inspe
 
 The host allocates the result slot according to the ABI report from the same build and calls the symbol using the parameter formats listed in `entries`. Expect `byte_value(255)` to return `status.ok` with the single byte `ff`. For `byte_value(256)`, expect `atoms.overflow` and leave the result slot unread. For `multiply_add/3`, nonfinite input gives `status.nonfinite`. Arithmetic overflow with finite inputs gives `status.badarith`.
 
-After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|numeric_comparisons|llvm_numeric_comparisons|numeric_division|llvm_numeric_division|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [comparison types](../tests/numeric_comparisons.py), [native comparisons](../tests/llvm_numeric_comparisons.py), [division types](../tests/numeric_division.py), [native division](../tests/llvm_numeric_division.py) and [native arithmetic and IR checks](../tests/llvm_aot.py).
+After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|numeric_comparisons|llvm_numeric_comparisons|numeric_division|llvm_numeric_division|llvm_guards|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [comparison types](../tests/numeric_comparisons.py), [native comparisons](../tests/llvm_numeric_comparisons.py), [division types](../tests/numeric_division.py), [native division](../tests/llvm_numeric_division.py), [guard exceptions](../tests/llvm_guards.py) and [native arithmetic and IR checks](../tests/llvm_aot.py).

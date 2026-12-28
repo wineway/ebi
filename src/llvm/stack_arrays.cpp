@@ -41,7 +41,7 @@ Value Emitter::stackArray(const RuntimeNode& node, const Values& evaluated) {
     const bool bytes = buffer(physical);
     const bool tuple = node->module == "ebi_array" && node->text == "from_tuple";
     const bool fill = node->module == "ebi_array" && node->text == "fill";
-    if (!node->stack || !runtimeContext || failedGuard ||
+    if (!node->stack || !runtimeContext || inGuard ||
         (bytes ? node->module != "ebi_mem" || node->text != "buffer" : !tuple && !fill))
         reject(loc, "expected an explicit stack array or buffer constructor");
 

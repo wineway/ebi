@@ -26,7 +26,7 @@ bool needsProcesses(const RuntimeProgram& program) {
 }
 
 Value Emitter::processId(const RuntimeNode& node) {
-    if (failedGuard || !runtimeContext)
+    if (inGuard || !runtimeContext)
         reject(node->loc, "self/0 requires an active process group");
     auto* dest = temporary(b.getInt64Ty());
     auto* status = runtimeCall("self_pid", {dest, runtimeContext});
@@ -38,7 +38,7 @@ Value Emitter::processId(const RuntimeNode& node) {
 
 Value Emitter::spawnProcess(const RuntimeNode& node, Env& env) {
     const auto& loc = node->loc;
-    if (failedGuard || !runtimeContext)
+    if (inGuard || !runtimeContext)
         reject(loc, "spawn/1 requires an active process group");
     const auto& source = node->args.front();
     RuntimeNode reference;

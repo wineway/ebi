@@ -53,7 +53,7 @@ bool listLookupBody(const std::string& module, const RuntimeFunction& fn) {
 
 Value Emitter::listLookup(const RuntimeNode& node, Env& env) {
     const auto& loc = node->loc;
-    if (node->args.size() != 2 || failedGuard)
+    if (node->args.size() != 2 || inGuard)
         reject(loc, "invalid list lookup operands");
     auto tail = node->args.front();
     Values elements;

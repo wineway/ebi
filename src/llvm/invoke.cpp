@@ -9,7 +9,7 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
                      Env& env) {
     const auto& loc = call->loc;
     const auto& callee = target(call, true);
-    if (!runtimeContext || failedGuard || callee.tagged)
+    if (!runtimeContext || inGuard || callee.tagged)
         reject(loc, "waiting calls require a process and an untagged result");
     for (const auto& input : callee.source.inputs) {
         auto domain = scalarDomain(input);

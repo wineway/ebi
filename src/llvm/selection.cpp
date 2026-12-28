@@ -8,7 +8,7 @@
 namespace ebi::aot {
 
 Value Emitter::selection(const RuntimeNode& node, Env& env) {
-    if (failedGuard || node->clauses.empty())
+    if (inGuard || node->clauses.empty())
         reject(node->loc, "invalid selection in a guard or empty selection");
     auto outer = env;
     Values inputs;

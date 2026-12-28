@@ -84,7 +84,7 @@ def reject(host):
         "wildcard": "try X catch error:_ -> 7 end",
         "wrongclass": "try X catch throw:map_second -> 7 end",
         "trace": "try X catch error:map_second:T -> 7 end",
-        "guarded": "try X catch error:map_second when X > 0 -> 7 end",
+        "guarded_trace": "try X catch error:map_second:T when X > 0 -> 7 end",
     }.items():
         source = host.out / f"{name}.ebi"
         source.write_text(f"-module({name}).\n-export([go/1]).\n-spec go(u8()) -> u8().\n"

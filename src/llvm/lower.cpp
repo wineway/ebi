@@ -102,10 +102,6 @@ void Emitter::branch(V* condition, Block* failure) {
 void Emitter::require(V* condition, unsigned status) {
     if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(condition); known && known->isOne())
         return;
-    if (failedGuard) {
-        branch(condition, failedGuard);
-        return;
-    }
     auto* failure = block("reject");
     branch(condition, failure);
     failBlock(failure, b.getInt32(status));

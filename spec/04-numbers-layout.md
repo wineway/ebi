@@ -28,7 +28,7 @@ product(P, Q) -> P * Q.
 ```
 
 - Integer `+`, `-`, and `*` compute the mathematical result at each step. Adding two maximum `u32` values yields `8589934590`. Changing the result of `sum32/2` to `u32()` requires stronger input constraints. Otherwise the compiler must reject it. The maximum result of `product/2` is less than 2^96.
-- Ordinary integer results can grow or become negative. The operators `div` and `rem` follow Erlang integer semantics. For example, `7 div 2` yields `3` and `7 rem 2` yields `1`. The context determines how to handle division by zero. Dividing the minimum signed value by −1 yields a positive result that requires widening or a check. No intermediate machine operation may wrap around, even when the final result is representable. See [Floating-point division](#floating-point-division) for `/`.
+- Ordinary integer results can grow or become negative. The operators `div` and `rem` follow Erlang integer semantics. For example, `7 div 2` yields `3` and `7 rem 2` yields `1`. A zero divisor raises `badarith`, including in [guards](01-syntax.md#guard-evaluation). Dividing the minimum signed value by −1 yields a positive result that requires widening or a check. No intermediate machine operation may wrap around, even when the final result is representable. See [Floating-point division](#floating-point-division) for `/`.
 - Machine integers can participate in ordinary integer arithmetic. Writing a literal, a value from a range, or another machine integer to a different machine format requires it to fall within the destination domain. For dynamic inputs, first narrow the value with a guard or use a checked conversion specifying the target. The conversion returns `{ok, Value}` on success and `{error, overflow}` outside the range. The main plan leaves the conversion function names open. By default, conversions never truncate, wrap, or saturate.
 - Validate unchecked external values before relying on their format. The type `usize()` alone cannot establish that an access falls within a particular buffer. Subtraction of natural number indices also requires a proof that the result is nonnegative. See [Dependent types](08-dependent-types.md).
 
@@ -50,7 +50,7 @@ Both operands of `/` and its result have the same floating-point type `T`. After
 | `7 / 2`, `7 / 2.0`, `2.0 / 7`, `i32() / i32()` | Type error. Integer operands require an explicit conversion for `/` |
 | `f32() / f64()`, `float() / f64()` | Type error. Both operands must have the same type |
 
-Evaluate each operand once, left to right. Round the quotient once to the precision of `T`, using round-to-nearest with ties to even. Preserve the sign of a zero quotient. A divisor of either `0.0` or `-0.0`, or a nonfinite result, raises `badarith` in an ordinary expression and fails the current guard sequence in a guard. A failed division must leave the native result slot untouched.
+Evaluate each operand once, left to right. Round the quotient once to the precision of `T`, using round-to-nearest with ties to even. Preserve the sign of a zero quotient. A divisor of either `0.0` or `-0.0`, or a nonfinite result, raises `badarith` in expressions and [guards](01-syntax.md#guard-evaluation) alike. A failed division must leave the native result slot untouched.
 
 ### Numeric comparisons
 

@@ -124,7 +124,7 @@ struct AfterScope {
     V* error{};
     // A handler survives suspension, but each continuation has its own
     // basic blocks and owner identities. Only the prefix length is shared.
-    std::map<Status, const RuntimeClause*> handlers;
+    std::map<Status, std::vector<const RuntimeClause*>> handlers;
     size_t protectedDepth{};
     std::map<std::pair<llvm::Function*, Status>, Block*> catchBlocks;
 };
@@ -188,7 +188,7 @@ class Emitter {
     std::map<size_t, llvm::PHINode*> sequenceLengths;
     Definition* current{};
     Block* head{};
-    Block* failedGuard{};
+    bool inGuard{};
     std::vector<llvm::PHINode*> loopArgs;
     llvm::json::Array reports;
     llvm::json::Array operations;

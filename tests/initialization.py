@@ -367,7 +367,9 @@ def integer_paths():
                   helpers=divide, bad=gap if n == 4 else None)
     for guard in ("1 div 0 =:= 0", "not (1 rem 0 =:= 0)"):
         run_check(alloc + f"if {guard}->{read}; true->ok end")
-        run_check(alloc + f"if {guard}->ok; true->{read} end", bad=gap)
+        run_check(alloc + f"if {guard}->ok; true->{read} end")
+        run_check(alloc + f"try if {guard}->ok; true->ok end catch error:badarith->{read} end",
+                  bad=gap)
         run_check(alloc + f"if true orelse ({guard})->ok; true->{read} end")
     for n, bad in ((1, None), (2, gap)):
         run_check(alloc + f"if byte_size(<<1>>) =:= {n}->ok; true->{read} end", bad=bad)
@@ -394,12 +396,60 @@ def division_paths():
     for kind, bad in (("f32", gap), ("f64", None)):
         run_check(alloc + f"try large(), ok catch error:badarith->{read} end",
                   helpers=f"-spec large() -> {kind}().\nlarge() -> 3.0e38 / 0.25.", bad=bad)
-    # An exception in the left condition skips the rest of the guard.
+    # Only normal failure reaches the next clause. A zero divisor throws.
     run_check(alloc + f"if (1.0 / X == 0.0) orelse true->ok; true->{read} end",
-              args="X", sig="float()", bad=gap)
+              args="X", sig="float()")
     run_check(alloc + "if (1.0 / X == 0.0) orelse F->ok; "
               f"true->case F of true->{read}; false->ok end end",
-              args="{X,F}", sig="{float(),boolean()}", bad=gap)
+              args="{X,F}", sig="{float(),boolean()}")
+
+
+def guard_paths():
+    alloc = "{ok,B}=heap:alloc(2), "
+    read = "{ok,_}=ebi_mem:read(B,0,1),ok"
+    gap = "[0, 1)"
+
+    def probe(expr, bad=None, sig="i32()"):
+        run_check(alloc + expr, args="X", sig=sig, bad=bad)
+
+    # A skipped test cannot throw. A later true test cannot mask an exception.
+    for safe in ("X /= 0 andalso 10 div X > 0", "X == 0 orelse 10 div X > 0",
+                 "X /= 0, 10 div X > 0; X == 0", "X == 0; 10 rem X /= 0"):
+        probe(f"try if {safe}->ok; true->ok end catch error:badarith->{read} end")
+    for risky in ("10 div X > 0; X == 0", "not (1 rem X =:= 0)",
+                  "10 div X > 0 orelse true", "10 div X > 0, X /= 0"):
+        probe(f"try if {risky}->ok; true->ok end catch error:badarith->{read} end", gap)
+    for op in ("div", "rem"):
+        protected = f"try if 10 {op} X > 0 -> ok; true -> ok end catch error:badarith -> "
+        probe(protected + f"if X == 0 -> ok; true -> {read} end end")
+        probe(protected + f"if X /= 0 -> ok; true -> {read} end end", gap)
+        probe(f"try 10 {op} X, 1 div X, ok catch error:badarith when X == 0 -> ok; "
+              f"error:badarith -> {read} end")
+    for test in ("X + X", "X * X", "1.0e308 - -1.0e308", "1.0e308 / X"):
+        probe(f"try if {test} > 0.0->ok; true->ok end catch error:badarith->{read} end",
+              gap, "float()")
+    probe(f"try if 1.0e308 / X > 0.0 -> ok; true -> ok end "
+          f"catch error:badarith when X == 0.0 -> ok; error:badarith -> {read} end",
+          gap, "float()")
+    probe(f"try if X + 1.0 > 0.0 -> ok; true -> ok end catch error:badarith->{read} end",
+          sig="float()")
+
+    # A failed pattern skips its guard. Matching and then raising skips the fallback.
+    probe(f"try case X of 0 when 10 div X > 0 -> ok; _ -> ok end "
+          f"catch error:badarith->{read} end", gap)
+    probe(f"try case X of 0 -> ok; N when 10 div N > 0 -> ok; _ -> ok end "
+          f"catch error:badarith->{read} end")
+    for local, outer, bad in ((read, "ok", None), ("ok", read, gap)):
+        probe(f"try try X of K when 1 div K > 0 -> ok; _ -> ok catch error:badarith -> {local} "
+              f"end catch error:badarith -> {outer} end", bad)
+        probe(f"try try erlang:error(first) catch error:first when 10 div X > 0 -> ok; "
+              f"error:badarith -> {local}; error:first -> ok end "
+              f"catch error:badarith -> {outer} end", bad)
+    probe(f"try try erlang:error(first) catch error:first when 1 div X > 0 -> ok end "
+          f"catch error:first -> {read}; error:badarith -> ok end", gap)
+    probe(f"try try if 1 div 0 > 0 -> ok; true -> ok end after erlang:error(second) end "
+          f"catch error:badarith -> {read}; error:second -> ok end")
+    probe(f"try if 1 div 0 > 0 -> ok; true -> ok end after {read} end", gap)
 
 
 def portable_contract():
@@ -474,6 +524,7 @@ with TemporaryDirectory(prefix="ebi-initialization-") as tmp:
     late_constraints()
     integer_paths()
     division_paths()
+    guard_paths()
     portable_contract()
     runtime_off()
     print("Static initialization, transfers, joins, bounds, portable contracts passed.")

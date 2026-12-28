@@ -30,7 +30,7 @@ In `bounds.ebi`, each argument to `sum/2` ranges from 0 to 255. The result may e
 | `-check` | Combines effect and target requirements as described below. `native` constrains the calling convention and grants no export privileges |
 | `-proof`, `-layout`, `-derive`, `-specialize` | Specify proofs, layouts, derivations, and instances, respectively. Each has its own syntax. None is a `-check` property |
 
-Ordinary function bodies follow Erlang semantics for variable binding, function calls, recursion, patterns, guards, branches, exceptions, and messages. The static restrictions and evaluation order in this specification also apply. Omitting a private function’s signature grants no permission to write to a resource or take ownership of it. See [Resource contracts](05-ownership.md).
+Ordinary function bodies follow Erlang semantics for variable binding, function calls, recursion, patterns, branches, exceptions, and messages, subject to Ebi’s static restrictions, evaluation order and [guard semantics](#guard-evaluation). Omitting a private function’s signature grants no permission to write to a resource or take ownership of it. See [Resource contracts](05-ownership.md).
 
 ## Shorthand in type positions
 
@@ -122,9 +122,31 @@ A compiler may share a decision tree across explicit `case` and conditional matc
 ## Evaluation, extensions, and parsing rules
 
 1. Wherever Erlang permits a choice of evaluation order, Ebi evaluates subexpressions **left to right, once each**. [Automatic effect inference](07-functions-effects.md#inference) collects an upper bound on possible effects. Checking the right-hand side first during inference leaves the execution order unchanged. In `f(left(), right())`, `left()` runs first. If it throws, neither `right()` nor `f` runs.
-2. Select clauses, patterns, guards, and branches using Erlang’s conditions and order. Short-circuit operators, `receive`, and `try … after` retain their respective control flow. The expression `false andalso work()` never calls `work/0`. Optimizations must not move a potentially throwing expression onto a path where it would otherwise never execute.
+2. Try clauses in source order. After a pattern matches, apply the [guard evaluation rules](#guard-evaluation). Optimizations must not move a potentially throwing expression onto a path where it would otherwise never execute.
 3. Resource creation and reclamation are observable. If an expression in a sequence does not retain a temporary resource, its cleanup must finish before the next expression runs. For named owners, consuming calls, exceptions, and tail calls, see [Destruction rules](05-ownership.md).
 4. `stack:hint(Expr)` is a [stack placement declaration](06-regions.md) and needs no extension flag. The [explicit allocation operations](10-library.md#placement) are `heap:new/1`, `heap:alloc/1`, `heap:zalloc/1`, `arena:alloc/2`, and `arena:zalloc/2`. The only supported use of `gc:hint/1` is for [local read-only byte literals](06-regions.md#gc-bytes), as in `B = gc:hint(<<7,9>>)`. These qualified built-in names are reserved. Check their arity and reject attempts to use them through fabricated external declarations, imports, function references, or dynamic dispatch. Only `arena N of A -> ... end` still requires `-ebi([arena]).`.
 5. `-check` takes a single attribute value. The Ebi frontend parses extensions such as `M(A)`, kinds and generic behaviors, specialization, layouts, and regions. After checking attributes, types, and proofs, the compiler applies the [erasure rules](09-proof-erasure.md).
 
 The attribute `-lawful(monad, [option/1]).` requests proofs for the specified local unary constructor in a module with a corresponding `-behaviour` declaration. Write one request per constructor. A header cannot request or certify these laws. See [interface laws](09-proof-erasure.md#interface-laws).
+
+## Guard evaluation
+
+A pattern mismatch advances to the next clause without evaluating its guards. After a match, try guard sequences in source order. Evaluate comma-separated tests from left to right. A `false` result skips the rest of that sequence and tries the next sequence (separated by `;`), or the next clause if none remain. The first sequence whose tests all return `true` selects the body. An unguarded match selects its body immediately.
+
+An exception while evaluating a guard **propagates** with its original class and reason. Do not try another sequence, clause, body or default on that path. This rule applies wherever a guard is allowed. It differs from Erlang's treatment of guard errors. Guard restrictions on allowed operations remain in force.
+
+Both in guards and in expressions, `false andalso R` and `true orelse R` skip `R`. In the other cases evaluate `R` once. Both operands must type-check. The strict operators `and`, `or` and `xor` evaluate both operands in order unless the first throws. A reached exception is never converted to a boolean, including under `not`.
+
+```erlang
+-spec positive(i32()) -> boolean().
+positive(X) when 10 div X > 0 -> true;
+positive(_) -> false.
+
+-spec safe_positive(i32()) -> boolean().
+safe_positive(X) when X /= 0 andalso 10 div X > 0 -> true;
+safe_positive(_) -> false.
+```
+
+`positive(0)` raises `error:badarith`. In `safe_positive(0)` the comparison rejects the first clause before division, so the second clause returns `false`.
+
+A surrounding `try` can catch an exception from a guard in its protected expression. Guards in its own `of` or `catch` clauses are outside that protection. On normal or exceptional exit, run the corresponding `after` once, from innermost to outermost. If cleanup throws, its exception replaces the pending outcome. Preserve [ownership and result delivery](05-ownership.md) on each path.

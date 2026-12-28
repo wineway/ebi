@@ -60,7 +60,7 @@ Value Emitter::sequenceCallback(const RuntimeNode& operation, const Value& fn, V
 Value Emitter::numericSequence(const RuntimeNode& node, const Values& args) {
     const auto& loc = node->loc;
     const auto& name = node->text;
-    if (failedGuard || !node->type || node->stack || node->gc)
+    if (inGuard || !node->type || node->stack || node->gc)
         reject(loc, "unsupported sequence construction or guard");
     const bool vector = node->module == "ebi_vector";
     if (vector && (name == "at" || name == "length")) {

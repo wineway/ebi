@@ -202,10 +202,12 @@ def exercise(lib, report, cases):
     # binary64 before binary32 would drop the last digit and round down.
     test("direct", f, (), [("ok", 1.0 + 2.0**-23)])
     test("third", f, (f,), [(1.0, "ok", 0.3333333432674408), (6.0, "ok", 2.0)])
-    test("positive", b, (f, f), [(1, 2, "ok", 1), (1, -0.0, "ok", 0), (large, 0.5, "ok", 0)])
-    test("alternative", b, (d, d), [(1, 0, "ok", 1), (-1, -0.0, "ok", 1),
-                                     (-1, 2, "ok", 0), (1e308, 0.1, "ok", 0)])
-    test("reverse_guard", b, (d, d), [(-1, 2, "ok", 1), (1, 0, "ok", 0), (1e308, 0.1, "ok", 0)])
+    test("positive", b, (f, f), [(1, 2, "ok", 1), (1, -0.0, "badarith", 97),
+                                 (large, 0.5, "badarith", 97)])
+    test("alternative", b, (d, d), [(1, 0, "badarith", 97), (-1, -0.0, "badarith", 97),
+                                     (-1, 2, "ok", 0), (1e308, 0.1, "badarith", 97)])
+    test("reverse_guard", b, (d, d), [(-1, 2, "ok", 1), (1, 0, "badarith", 97),
+                                      (1e308, 0.1, "badarith", 97)])
     test("short", b, (b, f, f), [(0, 1, -0.0, "ok", 0), (1, 1, -0.0, "badarith", 97)])
     test("either", b, (b, d, d), [(1, 1, 0, "ok", 1), (0, 1, 0, "badarith", 97)])
     test("caught", f, (f, f), [(7, 2, "ok", 3.5), (1, 0, "ok", -1), (large, 0.5, "ok", -1)])

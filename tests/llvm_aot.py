@@ -429,7 +429,8 @@ def abi_checks():
         assert api.ebi_8_test_abi_score_1(c.byref(out), c.byref(Item(17, 2, 1.25))) == 2
         assert api.ebi_8_test_abi_score_1(c.byref(out), c.byref(Item(17, 1, float("inf")))) == 6
         assert out.value == 42
-        assert api.ebi_8_test_abi_guarded_2(c.byref(ok), 1, 0) == 0 and ok.value == 0
+        assert api.ebi_8_test_abi_guarded_2(c.byref(ok), 1, 0) == 1 and ok.value == 7
+        assert api.ebi_8_test_abi_guarded_2(c.byref(ok), 1, 2) == 0 and ok.value == 0
         assert api.ebi_8_test_abi_guarded_2(c.byref(ok), 6, 2) == 0 and ok.value == 1
         wide = (c.c_uint64 * 2)(999, 3)
         assert api.ebi_8_test_abi_quotient_2(wide, 10, 0) == 1 and list(wide) == [999, 3]

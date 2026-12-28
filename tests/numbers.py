@@ -227,7 +227,8 @@ def arithmetic(s):
                 uint8_t byte = 0;
                 assert(!ebi_5_arith_mask_1(&byte, -1) && byte == 255);
                 assert(ebi_5_arith_unsigned_1(&byte, -1) == overflow && byte == 255);
-                assert(!ebi_5_arith_guarded_divide_2(&byte, 1, 0) && !byte);
+                assert(ebi_5_arith_guarded_divide_2(&byte, 1, 0) == badarith && byte == 255);
+                assert(!ebi_5_arith_guarded_divide_2(&byte, -7, 2) && !byte);
                 assert(!ebi_5_arith_guarded_divide_2(&byte, 7, 2) && byte);
             }
         """)

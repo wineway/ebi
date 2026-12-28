@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 namespace ebi::initialization {
 Value Value::literal(const Node& node) {
@@ -302,12 +303,18 @@ Value scalarValue(const Node& x, const Values& args) {
         (op == "-" || op == "+" || op == "bnot"))
         return Value::fromType(integerResult(op, integer(*args[0].size.lo)));
     if (args.size() == 2) {
-        if (op == "orelse" || op == "andalso") {
-            auto neutral = op == "orelse" ? "false" : "true";
-            if (args[0].kind == Value::Atom)
-                return args[0].name == neutral ? args[1] : args[0];
-            if (args[1].kind == Value::Atom)
-                return args[1].name == neutral ? args[0] : args[1];
+        if ((op == "and" || op == "or" || op == "xor") && args[0].kind == Value::Atom &&
+            args[1].kind == Value::Atom) {
+            bool a = args[0].name == "true", b = args[1].name == "true";
+            bool result = op == "and" ? a && b : op == "or" ? a || b : a != b;
+            return Value::atom(result ? "true" : "false");
+        }
+        if (args[0].kind == Value::Float && args[1].kind == Value::Float &&
+            (op == "<" || op == ">" || op == "=<" || op == ">=")) {
+            auto a = std::bit_cast<double>(args[0].floatBits);
+            auto b = std::bit_cast<double>(args[1].floatBits);
+            bool result = op == "<" ? a < b : op == ">" ? a > b : op == "=<" ? a <= b : a >= b;
+            return Value::atom(result ? "true" : "false");
         }
         if (op == "=:=" || op == "=/=" || op == "==" || op == "/=") {
             auto cmp = compare(args[0], args[1], op == "=:=" || op == "=/=");
@@ -337,31 +344,41 @@ Value scalarValue(const Node& x, const Values& args) {
     }
     return Value::fromType(x->type);
 }
+
+// Use the declared precision at every step. Unknown inputs can attain
+// either finite extreme, so the largest magnitude bounds possible overflow.
+template <class T>
+ScalarResult floatingOp(const std::string& op, const Values& args) {
+    auto operand = [](const Value& v) {
+        return v.kind == Value::Float ? static_cast<T>(std::bit_cast<double>(v.floatBits))
+                                      : std::numeric_limits<T>::max();
+    };
+    T a = operand(args[0]), b = operand(args[1]);
+    if (op == "/") {
+        if (args[1].kind != Value::Float)
+            return {{}, Match::Maybe};
+        if (b == 0)
+            return {{}, Match::Yes};
+    }
+    if (args[0].kind != Value::Float || args[1].kind != Value::Float) {
+        T bound = op == "/" ? a / b : op == "*" ? a * b : std::abs(a) + std::abs(b);
+        return {{}, std::isfinite(bound) ? Match::No : Match::Maybe};
+    }
+    T value = op == "/" ? a / b : op == "*" ? a * b : op == "+" ? a + b : a - b;
+    if (!std::isfinite(value))
+        return {{}, Match::Yes};
+    Value result;
+    result.kind = Value::Float;
+    result.floatBits = std::bit_cast<uint64_t>(static_cast<double>(value));
+    return {result, Match::No};
+}
 } // namespace
 
 ScalarResult scalarOp(const Node& x, const Values& args) {
-    if (x->text == "/") {
-        // An unknown divisor may be either signed zero. Even a known
-        // nonzero divisor smaller than one in magnitude can cause overflow.
-        if (args[1].kind != Value::Float)
-            return {{}, Match::Maybe};
-        auto divisor = std::bit_cast<double>(args[1].floatBits);
-        if (divisor == 0.0)
-            return {{}, Match::Yes};
-        if (args[0].kind != Value::Float)
-            return {{}, std::abs(divisor) < 1.0 ? Match::Maybe : Match::No};
-        auto dividend = std::bit_cast<double>(args[0].floatBits);
-        // Divide at the declared precision before storing the exact result
-        // in the analysis's binary64 representation.
-        double quotient =
-            x->type->name == "f32" ? float(dividend) / float(divisor) : dividend / divisor;
-        if (!std::isfinite(quotient))
-            return {{}, Match::Yes};
-        Value result;
-        result.kind = Value::Float;
-        result.floatBits = std::bit_cast<uint64_t>(quotient);
-        return {result, Match::No};
-    }
+    const auto& op = x->text;
+    if (args.size() == 2 && (op == "/" || op == "+" || op == "-" || op == "*") && x->type &&
+        x->type->kind == K::Float)
+        return x->type->name == "f32" ? floatingOp<float>(op, args) : floatingOp<double>(op, args);
     Match failure = Match::No;
     if (x->text == "div" || x->text == "rem") {
         failure = compare(args.back(), Value::scalar(Extent::known(0)), false);
@@ -371,65 +388,25 @@ ScalarResult scalarOp(const Node& x, const Values& args) {
     return {scalarValue(x, args), failure};
 }
 
-namespace {
-// A definite exception rejects this guard alternative even inside "not".
-// An unknown value still permits either branch.
-std::optional<Value> guardValue(const Node& x, const State& state, bool& mayFail) {
-    if (x->op != Op::Unary && x->op != Op::BinaryOp && x->op != Op::Call && x->op != Op::Tuple)
-        return state.lookup(x);
-    Values args;
-    for (const auto& operand : x->args) {
-        if (args.size() == 1 && x->op == Op::BinaryOp &&
-            ((x->text == "orelse" && args[0].name == "true") ||
-             (x->text == "andalso" && args[0].name == "false")))
-            return args[0];
-        auto arg = guardValue(operand, state, mayFail);
-        if (!arg) {
-            if (args.size() == 1 && x->op == Op::BinaryOp &&
-                (x->text == "orelse" || x->text == "andalso") && args[0].kind == Value::Unknown) {
-                mayFail = true;
-                return Value{};
-            }
-            return {};
-        }
-        args.push_back(std::move(*arg));
-    }
-    if (x->op == Op::Tuple)
-        return Value::tuple(std::move(args));
-    if (x->op == Op::Unary || x->op == Op::BinaryOp) {
-        auto [value, failure] = scalarOp(x, args);
-        if (failure == Match::Yes)
-            return {};
-        mayFail |= failure == Match::Maybe;
-        return value;
-    }
-    if (auto value = scalarBuiltin(x, args))
-        return value;
-    return state.lookup(x);
-}
-} // namespace
-
 void assume(State& state, const Node& guard, bool positive) {
     if (guard->op == Op::Var) {
         if (guard->type && subtype(base(guard->type), boolean()))
             state.constrain(guard, Value::atom("true"), positive);
     } else if (guard->op == Op::Unary && guard->text == "not")
         assume(state, guard->args[0], !positive);
-    else if (guard->op == Op::BinaryOp && (guard->text == "=:=" || guard->text == "=/=")) {
+    else if (guard->op == Op::BinaryOp && (guard->text == "=:=" || guard->text == "=/=" ||
+                                           guard->text == "==" || guard->text == "/=")) {
         for (size_t i = 0; i < 2; ++i) {
             auto& literal = guard->args[i];
             if (literal->op == Op::Atom || literal->op == Op::Int)
                 state.constrain(guard->args[1 - i], state.lookup(literal),
-                                positive == (guard->text == "=:="));
+                                positive == (guard->text == "=:=" || guard->text == "=="));
         }
     } else if (guard->op == Op::BinaryOp && (guard->text == "andalso" || guard->text == "orelse")) {
         bool conjunction = guard->text == "andalso";
         for (size_t i = 0; i < 2; ++i) {
-            bool mayFail = false;
             if (conjunction == positive ||
-                (guardValue(guard->args[1 - i], state, mayFail).value_or(Value{}).name ==
-                     (conjunction ? "true" : "false") &&
-                 !mayFail))
+                state.lookup(guard->args[1 - i]).name == (conjunction ? "true" : "false"))
                 assume(state, guard->args[i], positive);
         }
     } else if (guard->op == Op::BinaryOp && (guard->text == "<" || guard->text == "=<" ||
@@ -449,30 +426,6 @@ void assume(State& state, const Node& guard, bool positive) {
             state.bindings.insert_or_assign(variable->binding, v);
         }
     }
-}
-
-GuardMatch guards(const Clause& clause, const State& state) {
-    if (clause.guards.empty())
-        return {Match::Yes, false};
-    auto result = Match::No;
-    bool possibleFailure = false;
-    for (auto& row : clause.guards) {
-        auto accepted = Match::Yes;
-        for (auto& cond : row) {
-            bool mayFail = false;
-            auto value = guardValue(cond, state, mayFail);
-            accepted = value ? both(accepted, compare(*value, Value::atom("true"))) : Match::No;
-            // Even an expression ending in "orelse true" can fail earlier.
-            if (mayFail) {
-                possibleFailure = true;
-                accepted = both(accepted, Match::Maybe);
-            }
-            if (accepted == Match::No)
-                break;
-        }
-        result = std::max(result, accepted);
-    }
-    return {result, possibleFailure};
 }
 
 } // namespace ebi::initialization

@@ -22,6 +22,7 @@ CASES = """success before_write after_write slot_short retry_exact retry_short o
            masked_success skip_handler unmatched after_replaces_match
            once many long_success long_fault long_short
            body_success body_after_fails body_match body_divide body_slot_after body_slot_short
+           guard_raise guard_queued guard_after guard_short guard_false guard_true
            body_temp_short handler_fault handler_after_fails replace_fault cancel_handler queued
            stage_body stage_inner stage_fault stage_after""".split()
 COLUMNS = """mode status value process_pushes native_pushes peak_bytes limit_failures
@@ -96,7 +97,7 @@ def verify_abi(out, level):
         if patterns[0] in {"retry", "quota"}:
             check("@ebi_rt_v1_stack_push(" not in functions[callback], callback)
     # Several error edges may lead to the same source handler.
-    check(reached == {("parked_4", ("build", "divide", "mismatch"), 2, 2),
+    check(reached == {("parked_4", ("build", "divide", "guarded", "checked", "mismatch"), 2, 2),
                       ("parked_4", ("retry", "again"), 1, 1), ("parked_4", ("quota",), 1, 1),
                       ("layers_4", ("stage",), 2, 3),
                       ("layers_4", ("inner_ok", "inner_fault"), 2, 2)}, reached)
@@ -144,9 +145,10 @@ with TemporaryDirectory(prefix="catch-", dir=DEST) as directory:
     work = Path(directory)
     for name, flags in (("direct", []), ("audit", ["-DEBI_CATCH_AUDIT"])):
         host.compile(SOURCE.with_name("driver.cpp"), work / f"{name}.o", *flags)
-    results = [exercise(work, level) for level in ("O0", "O3")]
-check(results[0]["observed"] == results[1]["observed"], "catch observations differ by level")
+    results = [exercise(work, f"O{level}") for level in range(4)]
+for result in results[1:]:
+    check(result["observed"] == results[0]["observed"], "catch observations differ by level")
 report = {"schema": "ebi.native-catch.v1", "source": str(SOURCE.relative_to(ROOT)),
           "source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(), "results": results}
 (DEST / "catch.json").write_text(json.dumps(report, indent=2) + "\n")
-print(f"PASS AOT try/catch, caller slots and fiber ownership, {len(CASES)} cases x 2 modes O0/O3")
+print(f"PASS AOT try/catch, caller slots and fiber ownership, {len(CASES)} cases x 2 modes O0-O3")

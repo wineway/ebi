@@ -28,7 +28,7 @@ std::optional<Status> builtinError(std::string_view reason) {
 }
 
 const std::string* caughtReason(const RuntimeClause& arm) {
-    if (!arm.guards.empty() || arm.patterns.size() != 1 || arm.patterns.front()->op != Op::Tuple)
+    if (arm.patterns.size() != 1 || arm.patterns.front()->op != Op::Tuple)
         return nullptr;
     const auto& fields = arm.patterns.front()->args;
     if (fields.size() != 3 || fields[0]->op != Op::Atom || fields[0]->text != "error" ||
@@ -105,17 +105,17 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
     const auto& parts = node->args;
     const auto& loc = node->loc;
     if (parts.size() < 2 || parts.size() > 3 || parts[0]->op != Op::Block ||
-        parts[1]->op != Op::Catch || !parts[1]->args.empty() || !node->clauses.empty() ||
+        parts[1]->op != Op::Catch || !parts[1]->args.empty() ||
         (parts.size() == 3 && (parts[2]->op != Op::Block || parts[2]->args.empty())))
-        reject(loc, "expected a terminal try without of");
+        reject(loc, "expected a terminal try with a protected block");
     const auto& handlers = parts[1]->clauses;
     const bool finalizer = parts.size() == 3;
     if (finalizer) {
         const auto& close = parts[2]->args.front();
         if (close->op == Op::Call && close->module == "ebi_mem" && close->text == "__close_arena") {
             // The synthetic finalizer is already an owner on every exit.
-            if (!handlers.empty() || parts[2]->args.size() != 1 || close->args.size() != 1 ||
-                close->args.front()->op != Op::Var || owners.empty())
+            if (!handlers.empty() || !node->clauses.empty() || parts[2]->args.size() != 1 ||
+                close->args.size() != 1 || close->args.front()->op != Op::Var || owners.empty())
                 reject(loc, "malformed arena finalizer");
             auto it = env.find(close->args.front()->binding);
             if (it == env.end() || it->second.kind != Value::Arena ||
@@ -149,10 +149,11 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
         for (const auto& arm : handlers) {
             auto* name = caughtReason(arm);
             if (!name)
-                reject(arm.loc,
-                       "catch requires a literal error:Atom without guards or trace bindings");
-            if (scope.handlers.emplace(errorCode(errorAtoms, *name), &arm).second)
+                reject(arm.loc, "catch requires a literal error:Atom without trace bindings");
+            auto& choices = scope.handlers[errorCode(errorAtoms, *name)];
+            if (choices.empty())
                 reasons.push_back(*name);
+            choices.push_back(&arm);
         }
         // Stack slots and immutable byte roots cannot be transferred. Other
         // outer owners could have been consumed before the body failed.
@@ -177,9 +178,18 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
         afterScopes.push_back(std::move(scope));
     }
     auto local = env;
-    sequence(parts[0]->args, local);
-    if (!handlers.empty())
-        afterScopes.pop_back();
+    if (node->clauses.empty()) {
+        sequence(parts[0]->args, local);
+        if (!handlers.empty())
+            afterScopes.pop_back();
+    } else {
+        // Only the scrutinee is protected. An exception in an of guard
+        // or body runs this after and propagates to an outer handler.
+        auto value = blockValue(parts[0]->args, local);
+        if (!handlers.empty())
+            afterScopes.pop_back();
+        clauses(node->clauses, {value}, local);
+    }
     if (finalizer)
         afterScopes.pop_back();
 }
@@ -196,30 +206,40 @@ void Emitter::handleError(AfterScope& scope, V* error) {
 
     // Every failure edge in the same segment shares a handler body.
     // A resumed segment gets new blocks and the reloaded bindings.
-    auto handler = [&](Status code, const RuntimeClause& clause) {
+    auto handler = [&](Status code, const auto& choices) {
         auto& arm = scope.catchBlocks[{current->function, code}];
-        if (!arm) {
-            llvm::IRBuilderBase::InsertPointGuard saved(b);
-            auto incoming = owners;
+        if (arm)
+            return arm;
+        llvm::IRBuilderBase::InsertPointGuard saved(b);
+        auto incoming = owners;
+        arm = block("catch.arm");
+        b.SetInsertPoint(arm);
+        // The dispatch already matched the literal class and reason. Only
+        // a false guard retries the next handler for that same reason.
+        for (const auto* choice : choices) {
             auto locals = scope.bindings;
-            arm = block("catch.arm");
-            b.SetInsertPoint(arm);
-            sequence(clause.body, locals);
-            owners = std::move(incoming);
+            auto* next = choice->guards.empty() ? nullptr : block("catch.next");
+            guards(*choice, locals, next);
+            sequence(choice->body, locals);
+            owners = incoming;
+            if (!next)
+                return arm;
+            b.SetInsertPoint(next);
         }
+        stop(b.getInt32(code));
         return arm;
     };
     if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(error)) {
-        for (auto [code, clause] : scope.handlers)
+        for (const auto& [code, choices] : scope.handlers)
             if (known->equalsInt(static_cast<uint32_t>(code))) {
-                b.CreateBr(handler(code, *clause));
+                b.CreateBr(handler(code, choices));
                 return;
             }
     } else {
         auto* unhandled = block("catch.unhandled");
         auto* dispatch = b.CreateSwitch(error, unhandled, scope.handlers.size());
-        for (auto [code, clause] : scope.handlers)
-            dispatch->addCase(b.getInt32(code), handler(code, *clause));
+        for (const auto& [code, choices] : scope.handlers)
+            dispatch->addCase(b.getInt32(code), handler(code, choices));
         b.SetInsertPoint(unhandled);
     }
     stop(error);

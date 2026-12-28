@@ -106,10 +106,5 @@ struct ScalarResult {
 };
 ScalarResult scalarOp(const Node& x, const Values& args);
 void assume(State& state, const Node& guard, bool positive);
-struct GuardMatch {
-    Match accepted;
-    bool mayFail;
-};
-GuardMatch guards(const Clause& clause, const State& state);
 
 } // namespace ebi::initialization

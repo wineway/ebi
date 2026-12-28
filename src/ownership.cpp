@@ -2,6 +2,7 @@
 #include "ebi/heap.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/generic_resources.hpp"
+#include "guard_effects.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -493,7 +494,7 @@ class Ownership {
     }
 
     Value sequence(const Nodes& source, State& state, std::vector<Anchor> anchors = {},
-                   ExitPlan* deferred = nullptr, bool onlyAliases = false) {
+                   ExitPlan* deferred = nullptr, bool onlyAliases = false, const Clause* clause = nullptr) {
         auto body = statements(source);
         scopes.push_back({std::move(anchors), body});
         Value result;
@@ -518,7 +519,8 @@ class Ownership {
             }
         }
         ExitPlan plan{std::move(scopes.back().anchors)};
-        plan.canFail = !onlyAliases && !plan.anchors.empty() && throws(body);
+        plan.canFail = !onlyAliases && !plan.anchors.empty() &&
+                       (throws(body) || (clause && guardMayThrow(*clause)));
         scopes.pop_back();
         if (deferred) *deferred = std::move(plan);
         else close(plan, state, result);
@@ -679,7 +681,7 @@ class Ownership {
                 for (auto& g : guard) eval(g, conditional);
             }
             ExitPlan plan;
-            auto value = sequence(c.body, inside, std::move(anchors), &plan);
+            auto value = sequence(c.body, inside, std::move(anchors), &plan, false, &c);
             if (inside.reachable)
                 paths.push_back({std::move(inside), std::move(value), std::move(plan)});
             else close(plan, inside, value);
@@ -1023,7 +1025,7 @@ class Ownership {
                             reject(y, state.vars.at(y->text).front().id,
                                    "E_RESOURCE_CAPTURE: resource captured without a lifetime contract");
                     });
-                auto result = sequence(c.body, inner, anchors);
+                auto result = sequence(c.body, inner, std::move(anchors), nullptr, false, &c);
                 deliver(result, inner, c.body.back(), t->args.back());
             }
             return {};
@@ -1067,7 +1069,7 @@ public:
                 auto branch = state;
                 for (auto& g : guard) eval(g, branch);
             }
-            auto result = sequence(c.body, state, std::move(anchors), nullptr, onlyAliases);
+            auto result = sequence(c.body, state, std::move(anchors), nullptr, onlyAliases, &c);
             if (state.reachable) deliver(result, state, c.body.back(), fn.sig->output);
         }
     }

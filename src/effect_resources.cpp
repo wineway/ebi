@@ -1,6 +1,7 @@
 #include "ebi/effects.hpp"
 
 #include "ebi/slice_loans.hpp"
+#include "guard_effects.hpp"
 
 #include <algorithm>
 
@@ -42,7 +43,7 @@ bool immediateHandoff(const FunctionContract& contract, const Clauses& rows, con
         if (std::ranges::find(row.patterns, parameter) == row.patterns.end() || row.body.empty())
             continue;
         auto& call = *row.body.front();
-        if (call.op != Op::Call || call.erased || call.moduleVariable ||
+        if (guardMayThrow(row) || call.op != Op::Call || call.erased || call.moduleVariable ||
             !unconditionalEntry(call) ||
             !std::ranges::all_of(call.args, [](const Node& arg) { return arg->op == Op::Var; }))
             return false;

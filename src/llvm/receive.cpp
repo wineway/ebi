@@ -4,7 +4,7 @@
 namespace ebi::aot {
 void Emitter::yield(const RuntimeNode& node, const RuntimeNode& match, const RuntimeNodes& rest,
                     const Env& env) {
-    if (!runtimeContext || failedGuard)
+    if (!runtimeContext || inGuard)
         reject(node->loc, "erlang:yield/0 requires an active process");
     Continuation saved(*this, node, env);
     auto* ptr = b.getPtrTy();
@@ -34,7 +34,7 @@ void Emitter::yield(const RuntimeNode& node, const RuntimeNode& match, const Run
 
 void Emitter::receive(const RuntimeNode& node, const Env& env) {
     const auto& loc = node->loc;
-    if (!runtimeContext || failedGuard)
+    if (!runtimeContext || inGuard)
         reject(loc, "receive requires an active process");
     auto* ptr = b.getPtrTy();
     auto* status = b.getInt32Ty();

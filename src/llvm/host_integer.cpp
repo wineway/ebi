@@ -26,7 +26,7 @@ HostInteger hostInteger(std::string_view selection) {
 Value Emitter::hostCall(const RuntimeNode& node) {
     const auto& target = *node->target;
     if (!host || !target.external || target.checked || target.module != host->module ||
-        target.key != Key{host->name, 0} || !node->args.empty() || contextual || failedGuard)
+        target.key != Key{host->name, 0} || !node->args.empty() || contextual || inGuard)
         reject(node->loc, "cannot call an unverified external function");
     // The adapter is effectful. Neither the header nor a previous successful
     // call justifies a range, reordering, or reuse of this result.

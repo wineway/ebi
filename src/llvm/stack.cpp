@@ -62,7 +62,7 @@ llvm::json::Object Emitter::describeStack(const Ty& physical, const Loc& loc) {
 
 V* Emitter::stackDestination(const RuntimeNode& node, const Ty& physical) {
     const auto& loc = node->stack.value_or(node->loc);
-    if (!runtimeContext || !current->slots || failedGuard)
+    if (!runtimeContext || !current->slots || inGuard)
         reject(loc, "stack construction requires an active runtime region");
     bool forwarded = current->slots->forwarded.contains(node.get());
     if (forwarded && (!current->callerSlot() || !equal(physical, current->payload)))

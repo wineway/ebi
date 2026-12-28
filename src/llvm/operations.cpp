@@ -218,7 +218,7 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
         // Only the unshadowed primitive denotes this process. A function
         // named self can have its own effects and return a different pid.
         const bool self = selfPrimitive(*destination);
-        if (!runtimeContext || failedGuard || (!self && !processes))
+        if (!runtimeContext || inGuard || (!self && !processes))
             reject(destination->loc, "native send requires self() as the destination");
         if (message->op != Op::Atom || message->text.find('\0') != std::string::npos)
             reject(message->loc, "native send requires a literal atom without NUL");
@@ -239,7 +239,18 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
         propagate(processStatus(status), false);
         return atomValue(message->text);
     }
-    auto lhs = expression(node->args[0], env);
+    const bool shortCircuit = op == "andalso" || op == "orelse";
+    const bool boolean = shortCircuit || op == "not" || op == "and" || op == "or" || op == "xor";
+    auto operand = [&](const RuntimeNode& arg, Env& local) {
+        if (boolean && literalError(arg)) {
+            // The throw has no normal successor. The surrounding boolean
+            // expression needs a typed operand only in this dead block.
+            b.SetInsertPoint(block("unreachable.bool"));
+            return Value{Value::Bool, llvm::PoisonValue::get(b.getInt1Ty())};
+        }
+        return expression(arg, local);
+    };
+    auto lhs = operand(node->args[0], env);
     if (node->op == Op::Unary) {
         if (op == "+")
             return lhs;
@@ -251,7 +262,7 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
             return {Value::Float, b.CreateFNeg(lhs.data)};
         reject(loc, "unsupported unary operator " + op);
     }
-    if (op == "andalso" || op == "orelse") {
+    if (shortCircuit) {
         if (lhs.kind != Value::Bool)
             reject(loc, "expected a boolean condition");
         auto* left = b.GetInsertBlock();
@@ -261,7 +272,7 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
         b.CreateCondBr(lhs.data, conjunction ? right : join, conjunction ? join : right);
         b.SetInsertPoint(right);
         auto branchEnv = env;
-        auto rhs = expression(node->args[1], branchEnv);
+        auto rhs = operand(node->args[1], branchEnv);
         if (rhs.kind != Value::Bool)
             reject(loc, "expected a boolean result");
         auto* end = b.GetInsertBlock();
@@ -272,7 +283,7 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
         phi->addIncoming(rhs.data, end);
         return {Value::Bool, phi};
     }
-    auto rhs = expression(node->args[1], env);
+    auto rhs = operand(node->args[1], env);
     if (op == "=:=" || op == "==" || op == "=/=" || op == "/=" || op == "<" || op == ">" ||
         op == "=<" || op == ">=")
         return {Value::Bool, compare(op, lhs, rhs, loc)};
@@ -369,7 +380,7 @@ Value Emitter::collection(const RuntimeNode& node, const Values& args) {
         reject(node->loc, "requires a live input view for " + node->module + ":" + name);
     if ((store || writable) &&
         (node->module != "ebi_slice" || (!root && data.kind != Value::BufferView) ||
-         !data.writableBytes || args.size() != 3 || failedGuard))
+         !data.writableBytes || args.size() != 3 || inGuard))
         reject(node->loc, "requires an exclusive checked byte view for " + name);
     if (name == "length")
         return {Value::Int, data.length};

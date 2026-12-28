@@ -7,6 +7,8 @@
 #include "ebi/heap.hpp"
 #include "emitter.hpp"
 
+#include <llvm/Support/SaveAndRestore.h>
+
 #include <algorithm>
 #include <array>
 
@@ -157,6 +159,8 @@ void Emitter::unwind() {
 // Branch-local cleanup preserves the original failure and the successful
 // path's compile-time ownership map.
 void Emitter::stop(V* status) {
+    // A handler or finalizer reached from a guard runs in its own context.
+    llvm::SaveAndRestore guard(inGuard, false);
     if (!afterScopes.empty())
         return completeScope(nullptr, status, current->source.loc);
     unwind();
@@ -258,7 +262,7 @@ V* Emitter::resourceStatus(V* raw, bool alloc, bool bounds, bool regional) {
 Value Emitter::memory(const RuntimeNode& node, const Values& args) {
     const auto& loc = node->loc;
     const auto& name = node->text;
-    if (!runtimeContext || failedGuard)
+    if (!runtimeContext || inGuard)
         reject(loc, "native resource operation outside its context");
     auto argument = [&](size_t index, Value::Kind kind) -> const Value& {
         if (index >= args.size() || args[index].kind != kind)

@@ -16,6 +16,19 @@ choose(T) ->
     G().
 -spec guarded(boolean(),integer()) -> boolean().
 guarded(T,N) -> T andalso (id(N) > 0).
+-spec guard_paths(integer(), integer()) -> integer().
+guard_paths(X,Y) ->
+    try
+        if X /= 0, 8 div X > 0; 2 rem Y =:= 1 -> 1; true -> 2 end
+    of
+        N when N div Y > 0 -> N;
+        _ -> 3
+    catch
+        error:badarith when 3 div X > 0 -> 4;
+        error:badarith -> 5
+    after
+        if 4 div X > 0 -> ok; true -> ok end
+    end.
 -spec protected(integer()) -> integer().
 protected(N) ->
     try id(7 div N) of
@@ -56,5 +69,5 @@ parameter(_) ->
 -spec main() -> term().
 main() ->
     {ok, Buffer} = ebi_mem:alloc(1),
-    {order(7),choose(false),guarded(true,1),protected(0),wait(),items([1,0,3]),
+    {order(7),choose(false),guarded(true,1),guard_paths(1,2),protected(0),wait(),items([1,0,3]),
      hold(),expire(),parameter(Buffer),repeated(74),earlier(75),nested(76),captures([7,8])}.

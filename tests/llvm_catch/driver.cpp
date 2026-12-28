@@ -269,6 +269,12 @@ void delivery(uint64_t mode) {
     run("body_after_fails", 6, 1, 0, "build", nullptr, noMatch, unset, "+++RRO");
     run("body_match", 6, 0, 1, "mismatch", nullptr, noMatch, unset, "++RO");
     run("body_divide", 6, 0, 1, "divide", "retry", ok, original, "++RO");
+    run("guard_raise", 6, 0, 1, "guarded", "retry", ok, original, "++RO");
+    run("guard_queued", 6, 0, 1, "guarded", "retry", ok, original, "++RO", Path::queued);
+    run("guard_after", 6, 0, 0, "guarded", "retry", noMatch, unset, "++RO");
+    run("guard_short", 6, 0, 1, "checked", nullptr, ok, y, "++RO");
+    run("guard_false", 6, 255, 1, "guarded", nullptr, ok, y, "++RO");
+    run("guard_true", 6, 1, 1, "guarded", nullptr, ok, x, "++RO");
     run("body_slot_after", 6, 0, 1, "build", "retry", ok, original, "+++RRO");
     run("body_slot_short", 5, 0, 1, "build", "quota", ok, sum, "++!RO");
     run("body_temp_short", 3, 1, 1, nullptr, "quota", ok, sum, "+!O");

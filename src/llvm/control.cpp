@@ -5,6 +5,7 @@
 #include "runtime_visit.hpp"
 
 #include <llvm/IR/CFG.h>
+#include <llvm/Support/SaveAndRestore.h>
 
 #include <cstdlib>
 
@@ -138,17 +139,16 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
 void Emitter::guards(const RuntimeClause& clause, Env& env, Block* failure) {
     if (clause.guards.empty())
         return;
+    llvm::SaveAndRestore guard(inGuard, true);
     auto* matched = block("guard.match");
     for (const auto& conjunction : clause.guards) {
         auto* next = &conjunction == &clause.guards.back() ? failure : block("guard.next");
-        failedGuard = next;
         for (const auto& test : conjunction) {
             auto result = expression(test, env);
             if (result.kind != Value::Bool)
                 reject(test->loc, "expected a boolean guard");
             branch(result.data, next);
         }
-        failedGuard = nullptr;
         b.CreateBr(matched);
         if (next != failure)
             b.SetInsertPoint(next);
