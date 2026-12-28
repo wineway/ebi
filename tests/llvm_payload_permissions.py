@@ -20,7 +20,11 @@ def publish(host, work):
     (work / "monad.ebi").write_text(MONAD)
     package = work / "lib"
     error = RESULT.replace("bind_result", "error_result").replace("atom()", "ebi_heap:cell(u32())")
-    for name, text in (("bind_result", RESULT), ("error_result", error)):
+    capable = RESULT.replace("bind/2]", "bind/2, fail/1]") + """
+-spec fail(atom()) -> result(A).
+fail(E) -> {error,E}.
+"""
+    for name, text in (("bind_result", capable), ("error_result", error)):
         source = work / f"{name}.ebi"
         source.write_text(text)
         host.run(host.ebi, "check", source, "--emit-interface", "-o", package)
@@ -35,7 +39,7 @@ def run():
     host.compile(Path(__file__).with_suffix(".cpp"), root / "test.o")
     package = publish(host, root)
     inputs = []
-    for name in ("higher", "errors", "permissions"):
+    for name in ("higher", "errors", "permissions", "pats"):
         path = root / f"{name}.ebi"
         path.write_bytes((CASES / path.name).read_bytes())
         inputs.append(path)
@@ -54,7 +58,9 @@ def run():
               abi["handoffs"][:2])
         host.link(root / "run", root / "test.o", *sorted(out.glob("*.o")),
                   flags=["-Wl,--wrap=ebi_rt_v1_drop"])
-        host.run(root / "run", str(abi["status"]["resource_trap"]))
+        pats = json.loads((out / "pats.abi.json").read_bytes())
+        host.run(root / "run", str(abi["status"]["resource_trap"]),
+                 str(pats["atoms"]["pattern_mismatch"]))
         compare(SimpleNamespace(objdump=sys.argv[5]), out, "higher", DIRECT, level, arity=1)
 
 

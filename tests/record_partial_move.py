@@ -132,6 +132,44 @@ def composition():
           "E_USE_AFTER_MOVE", "X :=")
 
 
+def adjacent():
+    text = """-module(field_move).
+-type cell() :: ebi_heap:cell(u32()).
+-record(r, {t :: cell(), other :: u32()}).
+-record(x, {left :: #r{}, right :: #r{}}).
+-spec f(unique(cell())) -> cell().
+f(C) -> N = ebi_heap:load(C), ok = ebi_heap:store(C,N div 2 + 1), C.
+-export([run/1]).
+-spec run(u32()) -> u32().
+run(N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(N),
+    X = #x{left=#r{t=C,other=7}, right=#r{t=D,other=8}},
+    Old = X,
+    L = X#x.left,
+    Q = X#x.right,
+    X := X#x{left = L#r{t = f(L#r.t)}},
+    R = X#x.right,
+    X := X#x{right = R#r{t = f(R#r.t)}},
+    #x{left=Left,right=Right} = X,
+    7 = Old#x.left#r.other, 8 = Old#x.right#r.other,
+    V = ebi_heap:take(Left#r.t),
+    V = ebi_heap:take(Right#r.t), V.
+"""
+    check(text)
+    for value in ("Saved = Old#x.left", "N = ebi_heap:load(Old#x.left#r.t)",
+                  "N = ebi_heap:load(Q#r.t)", "7 = erlang:element(3, Old#x.left)",
+                  "7 = (erlang:element(2, Old))#r.other"):
+        check(text.replace("7 = Old#x.left#r.other", value), "E_USE_AFTER_MOVE", value)
+    # An intermediate projection of another field or an older version
+    # cannot stand in for the checked path even when the values alias.
+    check(text.replace("R#r{t = f(R#r.t)}", "Q#r{t = f(Q#r.t)}"),
+          "intermediate binding", "right = Q#r")
+    check(text.replace("L#r{t = f(L#r.t)}", "Q#r{t = f(Q#r.t)}"),
+          "intermediate binding", "left = Q#r")
+    check(text.replace("take(Left#r.t)", "take(L#r.t)"), "E_USE_AFTER_MOVE", "take(L#r.t)")
+
+
 def permissions():
     check(source(f"{UPDATE}, {TAKE}", function=PASS.replace(f"unique({CELL})", CELL)),
           "E_PERMISSION", "f(C) -> C")
@@ -226,6 +264,7 @@ with TemporaryDirectory(prefix="ebi-field-move-") as tmp:
     versions()
     invalid_versions()
     composition()
+    adjacent()
     permissions()
     buffers()
     plain_record()

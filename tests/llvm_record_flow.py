@@ -10,13 +10,14 @@ from llvm_record_partial_move import instructions
 
 
 HEADER = """-module(flow).
--export([chain/1, nested/1, pair/1, swapped/1]).
+-export([chain/1, nested/1, pair/1, swapped/1, adjacent/1]).
 -type cell() :: ebi_heap:cell(u32()).
 -record(r, {t :: cell(), other :: u32()}).
 -record(a, {r :: #r{}}).
 -record(w, {a :: #a{}}).
 -record(x, {w :: #w{}}).
 -record(pair, {t :: cell(), other :: cell()}).
+-record(both, {left :: #r{}, right :: #r{}}).
 
 -spec f(unique(cell())) -> cell().
 f(C) ->
@@ -46,6 +47,20 @@ nested(N) ->
     NESTED,
     7 = OUTER#x.w#w.a#a.r#r.other,
     ebi_heap:take(OUTER#x.w#w.a#a.r#r.t).
+
+-spec adjacent(u32()) -> u32().
+adjacent(N) ->
+    {ok, A} = heap:new(N),
+    {ok, B} = heap:new(N),
+    X = #both{left = #r{t = A, other = 7}, right = #r{t = B, other = 8}},
+    Old = X,
+    L = X#both.left,
+    ADJACENT,
+    7 = Old#both.left#r.other,
+    8 = Old#both.right#r.other,
+    #both{left = P, right = Q} = OUTER,
+    V = ebi_heap:take(P#r.t),
+    V = ebi_heap:take(Q#r.t), V.
 """
 
 PAIR = """
@@ -72,11 +87,16 @@ def program(explicit):
                             "T2 = g(T1, 1 div N), R1 = #r{t = T2, other = O}")
                 .replace("NESTED", "#r{t = T0, other = O} = R0, T1 = f(T0), "
                          "X1 = #x{w = #w{a = #a{r = #r{t = T1, other = O}}}}")
+                .replace("ADJACENT", "R = X#both.right, #r{t = Left, other = O1} = L, A1 = f(Left), "
+                         "#r{t = Right, other = O2} = R, B1 = f(Right), "
+                         "X1 = #both{left = #r{t = A1, other = O1}, right = #r{t = B1, other = O2}}")
                 .replace("PAIR", "#pair{t = T0, other = O} = R, T1 = f(T0), "
                          "R1 = #pair{t = T1, other = O}")
                 .replace("RESULT", "R1").replace("OUTER", "X1"))
     return (src.replace("CHAIN", "R := R#r{t = g(f(R#r.t), 1 div N)}")
             .replace("NESTED", "X := X#x{w = W0#w{a = A0#a{r = R0#r{t = f(R0#r.t)}}}}")
+            .replace("ADJACENT", "X := X#both{left = L#r{t = f(L#r.t)}}, "
+                     "R = X#both.right, X := X#both{right = R#r{t = f(R#r.t)}}")
             .replace("PAIR", "R := R#pair{t = f(R#pair.t)}")
             .replace("RESULT", "R").replace("OUTER", "X"))
 

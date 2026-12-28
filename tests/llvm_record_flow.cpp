@@ -10,6 +10,7 @@ static std::string drops;
 extern "C" {
 int32_t ebi_4_flow_chain_1(uint32_t*, Context*, uint32_t);
 int32_t ebi_4_flow_nested_1(uint32_t*, Context*, uint32_t);
+int32_t ebi_4_flow_adjacent_1(uint32_t*, Context*, uint32_t);
 int32_t ebi_4_flow_pair_1(uint32_t*, Context*, uint32_t);
 int32_t ebi_4_flow_swapped_1(uint32_t*, Context*, uint32_t);
 int32_t __real_ebi_rt_v1_drop(Context*, ebi_rt_handle);
@@ -45,6 +46,8 @@ int main(int argc, char** argv) {
     run(ebi_4_flow_chain_1, 82, 0, 19, 1, 3, 2, 1, "");
     run(ebi_4_flow_chain_1, 0, badarith, 99, 1, 2, 1, 0, "1");
     run(ebi_4_flow_nested_1, 82, 0, 42, 1, 2, 1, 1, "");
+    run(ebi_4_flow_adjacent_1, 82, 0, 42, 2, 2, 2, 2, "");
+    run(ebi_4_flow_adjacent_1, UINT32_MAX, 0, 2147483648u, 2, 2, 2, 2, "");
     for (auto pair : {ebi_4_flow_pair_1, ebi_4_flow_swapped_1}) {
         run(pair, 82, 0, 42, 2, 1, 1, 2, "");
         // The updated field was delivered last in either allocation order.

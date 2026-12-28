@@ -795,16 +795,18 @@ class Ownership {
         return result;
     }
 
-    Value variable(const Node& e, const State& state, const RecordFieldAccess* field = nullptr) const {
+    Value variable(const Node& e, const State& state, const Path& readPath = {}) const {
         auto it = state.vars.find(e->text);
         if (it == state.vars.end()) return {};
         for (auto& ref : it->second) {
             // A static read of a plain field does not use an owner moved
             // out of a different field. Unknown paths still need the root.
-            if (field && state.moved.contains(ref.id) && !ref.path.empty()) {
-                auto& first = ref.path.front();
-                if (first.tag == field->record && first.arity == field->arity &&
-                    first.field != field->slot) continue;
+            if (!readPath.empty() && state.moved.contains(ref.id)) {
+                auto [field, held] = std::ranges::mismatch(readPath, ref.path);
+                if (field != readPath.end() && held != ref.path.end() && field->tag &&
+                    held->tag == field->tag && held->arity == field->arity &&
+                    held->field != field->field)
+                    continue;
             }
             live(ref, state, e);
             for (auto* environment : environments) {
@@ -817,6 +819,31 @@ class Ownership {
             }
         }
         return it->second;
+    }
+
+    // Only source record projections have a checked literal index at
+    // every step and can be viewed as a single path. Passing an enclosing
+    // record, projecting another owner or using element/2 still needs the
+    // entire operand to be live. A computed base must be evaluated normally.
+    std::optional<Value> plainProjection(const Node& source, const State& state) const {
+        if (!source->recordField || !plainField(source->type))
+            return {};
+        auto e = source;
+        Path path;
+        while (e->op == Op::Call && e->recordField && !e->target && e->module == "erlang" &&
+               e->text == "element" && e->args.size() == 2 && e->args[0]->op == Op::Int &&
+               e->args[0]->text == std::to_string(e->recordField->slot + 1)) {
+            const auto& field = *e->recordField;
+            path.push_back({field.slot, field.arity, field.record});
+            e = e->args[1];
+        }
+        if (path.empty() || e->op != Op::Var)
+            return {};
+        std::ranges::reverse(path);
+        auto refs = variable(e, state, path);
+        for (const auto& step : path)
+            refs = project(refs, step.field);
+        return refs;
     }
 
     void conflict(Id id, Permission mode, const Node& at, const State& state) const {
@@ -988,6 +1015,8 @@ class Ownership {
     }
 
     Value call(const Node& e, State& state, const Value& replacing = {}) {
+        if (auto projection = plainProjection(e, state))
+            return *projection;
         auto sig = memorySignature(e);
         if (e->target) sig = e->target->sig;
         if (!e->target && e->op == Op::Call && e->module == "ebi_slice" &&
@@ -1069,9 +1098,7 @@ class Ownership {
                            (e->module.empty() || e->module == "erlang") && e->args.size() == 2 &&
                            e->args[0]->type->kind == K::Integer;
             auto field = element ? lower(e->args[0]->type)->get_ui() : 0;
-            bool plain = element && e->recordField && field == e->recordField->slot + 1 &&
-                         arg->op == Op::Var && plainField(e->type);
-            auto refs = plain ? variable(arg, state, e->recordField.get()) : eval(arg, state);
+            auto refs = eval(arg, state);
             if (refs.empty()) continue;
             if (element) {
                 if (start < resources.size())
