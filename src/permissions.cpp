@@ -320,6 +320,22 @@ struct Requirements {
         }
     }
 };
+
+bool refineInputs(const Clauses& clauses, Types& inputs, const Ty& output, const Types& parameters) {
+    Requirements requirements(inputs.size(), false);
+    requirements.check(clauses, inputs, output);
+    bool changed = false;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (!parameters[i] || requirements.needs[i] <= convention(inputs[i]))
+            continue;
+        auto refined = requireMode(parameters[i], requirements.needs[i]);
+        if (refined != inputs[i]) {
+            inputs[i] = std::move(refined);
+            changed = true;
+        }
+    }
+    return changed;
+}
 } // namespace
 
 Subst callbackModes(const Node& call, const Signature& sig, const Types& concrete) {
@@ -334,22 +350,43 @@ Subst callbackModes(const Node& call, const Signature& sig, const Types& concret
     return result;
 }
 
-void inferPayloadModes(const Clauses& clauses, Types& inputs, const Ty& output,
-                       const Types* generic) {
-    auto eligible = [&](size_t i) {
-        return resourceType(inputs[i]) && !modeType(inputs[i]) &&
-               (!generic || (i < generic->size() && genericData(generic->at(i))));
-    };
+Types inferPayloadModes(const Clauses& clauses, Types& inputs, const Ty& output,
+                        const Types* generic) {
+    Types parameters;
     for (size_t i = 0; i < inputs.size(); ++i) {
-        if (!eligible(i))
+        if (!resourceType(inputs[i]) || modeType(inputs[i]) ||
+            (generic && (i >= generic->size() || !genericData(generic->at(i)))))
             continue;
-        Requirements requirements(inputs.size(), false);
-        requirements.check(clauses, inputs, output);
-        for (; i < inputs.size(); ++i)
-            if (eligible(i))
-                inputs[i] = requireMode(inputs[i], requirements.needs[i]);
-        break;
+        if (parameters.empty())
+            parameters.resize(inputs.size());
+        parameters[i] = inputs[i];
     }
+    if (!parameters.empty())
+        refineInputs(clauses, inputs, output, parameters);
+    return parameters;
+}
+
+// A recursive instance can see its callee before the latter's body has
+// been checked. Propagate requirements back through the concrete call
+// graph, including permutations of arguments and mutually recursive calls.
+// Only the originally unannotated inputs can rise, from Read to Write to Own.
+void propagatePayloadModes(std::map<Function*, Types>& parameters) {
+    std::map<Function*, std::set<Function*>> callers;
+    std::set<Function*> pending;
+    for (auto& [caller, _] : parameters)
+        for (auto* callee : caller->calls)
+            if (parameters.contains(callee)) {
+                callers[callee].insert(caller);
+                pending.insert(caller);
+            }
+    while (!pending.empty()) {
+        auto* f = pending.extract(pending.begin()).value();
+        if (refineInputs(f->clauses, f->sig->inputs, f->sig->output, parameters.at(f))) {
+            auto& users = callers[f];
+            pending.insert(users.begin(), users.end());
+        }
+    }
+    parameters.clear();
 }
 
 std::set<std::string> permissionRelations(const Function& f) {

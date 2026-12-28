@@ -146,6 +146,72 @@ use(C) -> read(C, fun(X) -> ebi_heap:load(X) end).
           error="E_PERMISSION")
 
 
+def recursive_modes():
+    # The callback receives X, but either input can occupy that position.
+    # Rechecking the selected reader must not infer the writer's or the
+    # consumer's convention, including for privately forwarded arguments.
+    direct = """-module(looping).
+-export_ebi([swap/4]).
+-spec swap(A,A,fun((A) -> B),boolean()) -> B.
+swap(X,Y,F,true) -> swap(Y,X,F,false);
+swap(X,_,F,false) -> F(X).
+"""
+    mutual = direct.replace("swap(Y,X,F,false)", "again(Y,X,F)") + """
+-spec again(A,A,fun((A) -> B)) -> B.
+again(X,Y,F) -> swap(X,Y,F,false).
+"""
+    client = """-module(reader).
+-type cell() :: ebi_heap:cell(u32()).
+-spec take(unique(cell())) -> u32().
+take(C) -> ebi_heap:take(C).
+-spec get(cell()) -> u32().
+get(C) -> ebi_heap:load(C).
+-spec modify(borrow_mut(cell())) -> u32().
+modify(C) -> ok = ebi_heap:store(C,7), 7.
+-spec run(unique(cell()),unique(cell()),boolean()) -> u32().
+run(X,Y,B) -> looping:swap(X,Y,fun take/1,B).
+"""
+    for group, impl in enumerate((direct, mutual)):
+        package = f"rec{group}"
+        check("looping", impl, "--emit-interface", "-o", package)
+        (root / "looping.ebi").unlink()
+        archive = root / package / "looping.ebii"
+        for callback, mode in (("fun take/1", "unique"), ("fun modify/1", "borrow_mut"),
+                               ("fun(C) -> ebi_heap:take(C) end", "unique")):
+            called = client.replace("fun take/1", callback)
+            dump = check("reader", called, archive)
+            for pos in (1, 2):
+                assert dump.count(f"parameter {pos} inferred {mode}") == group + 1, dump
+            check("reader", called.replace(",unique(cell()),boolean", ",cell(),boolean"),
+                  archive, error="E_PERMISSION")
+        read = client.replace("fun take/1", "fun get/1").replace(
+            "unique(cell()),unique(cell())", "cell(),cell()")
+        check("reader", read, archive)
+        check("reader", client.replace("fun take/1,B).", "fun take/1,B), get(Y)."), archive,
+              error="E_USE_AFTER_MOVE")
+        once = impl.replace("fun((A) -> B)", "once(fun((A) -> B))")
+        check("looping", once)
+        check("looping", once.replace("true) -> ", "true) -> F(X), "), error="E_ONCE")
+
+    # Y is written locally and passed to a consuming parameter on the
+    # recursive edge. Only its inferred permission can be strengthened.
+    source = """-module(reader).
+-type cell() :: ebi_heap:cell(u32()).
+-spec take(unique(cell())) -> u32().
+take(C) -> ebi_heap:take(C).
+-spec modify(borrow_mut(cell())) -> ok.
+modify(C) -> ebi_heap:store(C,7).
+-spec swap(A,A,fun((A) -> B),fun((A) -> ok),boolean()) -> B.
+swap(X,Y,F,G,true) -> G(Y), swap(Y,X,F,G,false);
+swap(X,_,F,_,false) -> F(X).
+-spec run(unique(cell()),unique(cell()),boolean()) -> u32().
+run(X,Y,B) -> swap(X,Y,fun take/1,fun modify/1,B).
+"""
+    dump = check("reader", source)
+    assert "parameter 2 inferred unique" in dump, dump
+    check("reader", source.replace("swap(A,A", "swap(A,borrow_mut(A)"), error="E_PERMISSION")
+
+
 def forwarding():
     check("forward", FORWARD, "--emit-interface", "-o", "lib")
     archive = root / "lib/forward.ebii"
@@ -175,4 +241,5 @@ with TemporaryDirectory(prefix="ebi-payload-") as folder:
     modes()
     fields()
     paths()
+    recursive_modes()
     forwarding()

@@ -1124,10 +1124,14 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
     inGuard = inProof = 0;
     instanceStack.push_back(source);
     check(f);
-    inferPayloadModes(f.clauses, f.sig->inputs, f.sig->output, &sig.inputs);
+    auto parameters = inferPayloadModes(f.clauses, f.sig->inputs, f.sig->output, &sig.inputs);
+    if (!parameters.empty())
+        payloadParameters.emplace(&f, std::move(parameters));
     captureLimit = callerLimit;
     maybe = callerMaybe;
     instanceStack.pop_back();
+    if (instanceStack.empty())
+        propagatePayloadModes(payloadParameters);
     inGuard = guardDepth;
     inProof = proofDepth;
     normalizations = std::move(savedCache);

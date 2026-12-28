@@ -141,6 +141,7 @@ class Checker {
                  bool allowHint = false, IndexCheck check = IndexCheck::InContext);
     void unify(const Ty& formal, const Ty& actual, const Node& expr, Subst& subst, Env& env);
     std::vector<const Function*> instanceStack;
+    std::map<Function*, Types> payloadParameters;
     Ty genericCall(const Node& e, Env& env, const Ty& hint);
     Ty moduleCall(const Node& e, Env& env, const Ty& hint);
     Ty tupleCall(const Node& e, Env& env, const Ty& hint);
