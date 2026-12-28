@@ -209,6 +209,9 @@ class Comparison:
         self.batch("specialization", [weights], ["--no-inline"])
         self.batch("entry", [Path("tests/llvm_entry_helpers/routes.ebi")],
                    ["--no-inline", "--no-gc-budget", "4096", "--allocation-report"])
+        self.batch("entry-peer", [Path("tests/llvm_entry_helpers", m + ".ebi")
+                                  for m in ("supplier", "invoice")],
+                   ["--no-inline", "--no-gc-budget", "4096", "--allocation-report"])
         dynamic = Path("tests/placement/sequences_dynamic.ebi")
         self.batch("fused", [dynamic])
         self.batch("staged", [dynamic], ["--no-sequence-fusion"])

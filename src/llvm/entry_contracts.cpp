@@ -112,24 +112,32 @@ const std::string* fixedEntryRequest(const RuntimeFunction& fn) {
     return nullptr;
 }
 
-std::set<std::string> fixedEntryClosure(const RuntimeModule& source, const RuntimeFunction& root) {
+namespace {
+using Definitions = std::map<EntryClosures::key_type, const RuntimeFunction*>;
+
+std::set<std::string> closure(const Definitions& definitions, Definitions::const_iterator entry) {
+    const auto& object = entry->first.first;
+    const auto& root = *entry->second;
     if (!root.exported || !scalar(root.output) || !std::ranges::all_of(root.inputs, fixedParameter))
         return {};
 
-    std::map<Key, const RuntimeFunction*> definitions;
-    for (const auto& fn : source.functions)
-        definitions.emplace(fn.key, &fn);
     Calls graph;
     std::set<std::string> permitted;
-    std::vector<const RuntimeFunction*> pending{&root};
+    std::vector<Definitions::const_iterator> pending{entry};
     while (!pending.empty()) {
-        const auto& fn = *pending.back();
+        const auto current = pending.back();
         pending.pop_back();
-        auto name = symbol(source.name, fn.key);
+        const auto& [owner, key] = current->first;
+        const auto& fn = *current->second;
+        auto name = symbol(owner, key);
         if (!permitted.insert(name).second)
             continue;
-        if (&fn != &root && (fn.exported || fn.checkedExport || !scalar(fn.output) ||
-                             !std::ranges::all_of(fn.inputs, scalar)))
+        if (fn.clauses.empty() || fn.checkedExport)
+            return {};
+        // Only exports of the object being audited have public linkage.
+        // This also excludes a call back from a copy to a second host entry.
+        if (current != entry && ((owner == object && fn.exported) || !scalar(fn.output) ||
+                                 !std::ranges::all_of(fn.inputs, scalar)))
             return {};
         auto& calls = graph[name];
         bool valid = true;
@@ -143,14 +151,15 @@ std::set<std::string> fixedEntryClosure(const RuntimeModule& source, const Runti
             if (!node->target)
                 return;
             const auto& to = *node->target;
-            auto callee = definitions.find(to.key);
-            if (node->op != Op::Call || to.external || to.checked || to.module != source.name ||
-                callee == definitions.end()) {
+            auto callee = definitions.find({to.module, to.key});
+            if (node->op != Op::Call || to.external || to.checked || callee == definitions.end() ||
+                !callee->second || callee->second->inputs.size() != node->args.size() ||
+                (to.module != owner && !callee->second->exported)) {
                 valid = false;
                 return;
             }
-            calls.push_back(symbol(source.name, to.key));
-            pending.push_back(callee->second);
+            calls.push_back(symbol(to.module, to.key));
+            pending.push_back(callee);
         });
         if (!valid)
             return {};
@@ -159,25 +168,51 @@ std::set<std::string> fixedEntryClosure(const RuntimeModule& source, const Runti
         return {};
     return permitted;
 }
+} // namespace
 
-void prepareEntryContracts(const RuntimeModule& source, llvm::Module& module) {
+EntryClosures fixedEntryClosures(const RuntimeProgram& program) {
+    if (std::ranges::none_of(program.modules, [](const RuntimeModule& module) {
+            return std::ranges::any_of(module.functions, fixedEntryRequest);
+        }))
+        return {};
+    Definitions definitions;
+    for (const auto& module : program.modules)
+        for (const auto& fn : module.functions) {
+            auto [it, unique] = definitions.emplace(std::pair{module.name, fn.key}, &fn);
+            if (!unique)
+                it->second = nullptr;
+        }
+    EntryClosures closures;
+    for (auto it = definitions.cbegin(); it != definitions.cend(); ++it)
+        if (it->second && fixedEntryRequest(*it->second)) {
+            auto permitted = closure(definitions, it);
+            if (!permitted.empty())
+                closures.emplace(it->first, std::move(permitted));
+        }
+    return closures;
+}
+
+void prepareEntryContracts(const RuntimeModule& source, const EntryClosures& closures,
+                           llvm::Module& module) {
     for (const auto& fn : source.functions) {
-        auto* property = fixedEntryRequest(fn);
-        if (!property)
+        const auto root = closures.find({source.name, fn.key});
+        if (root == closures.end())
             continue;
         // Give each emitted frame an explicit stack-size record for spills.
-        for (const auto& name : fixedEntryClosure(source, fn))
+        for (const auto& name : root->second)
             if (auto* body = module.getFunction(name))
                 body->addFnAttr(llvm::Attribute::NoRedZone);
     }
-    auditEntryContracts(source, module);
+    auditEntryContracts(source, closures, module);
 }
 
-void auditEntryContracts(const RuntimeModule& source, const llvm::Module& module) {
+void auditEntryContracts(const RuntimeModule& source, const EntryClosures& closures,
+                         const llvm::Module& module) {
     for (const auto& fn : source.functions) {
-        const auto* property = fixedEntryRequest(fn);
-        if (!property)
+        const auto root = closures.find({source.name, fn.key});
+        if (root == closures.end())
             continue;
+        const auto* property = fixedEntryRequest(fn);
         auto check = [&](bool condition, const std::string& reason) {
             require(source, fn, *property, condition, reason);
         };
@@ -193,7 +228,7 @@ void auditEntryContracts(const RuntimeModule& source, const llvm::Module& module
         for (unsigned i = 0; i < fn.inputs.size(); ++i)
             check(parameterMatches(fn.inputs[i], entry->getArg(i + 1)->getType()),
                   "incorrect parameter representation");
-        const auto permitted = fixedEntryClosure(source, fn);
+        const auto& permitted = root->second;
         Calls graph;
         std::vector<const llvm::Function*> pending{entry};
         while (!pending.empty()) {
@@ -235,18 +270,18 @@ void auditEntryContracts(const RuntimeModule& source, const llvm::Module& module
     }
 }
 
-llvm::json::Array entryContractReport(const RuntimeModule& source,
+llvm::json::Array entryContractReport(const RuntimeModule& source, const EntryClosures& closures,
                                       const llvm::object::ObjectFile& object,
                                       std::optional<uint64_t> budget) {
     llvm::json::Array report;
-    const auto entries = entryMachineBodies(source, object);
+    const auto entries = entryMachineBodies(source, closures, object);
     if (entries.empty())
         return report;
     const auto frames = machineFrameSizes(object);
     for (const auto& fn : source.functions) {
-        const auto* property = fixedEntryRequest(fn);
-        if (!property)
+        if (!closures.contains({source.name, fn.key}))
             continue;
+        const auto* property = fixedEntryRequest(fn);
         auto name = symbol(source.name, fn.key);
         const auto& bodies = entries.at(name);
         Calls graph;

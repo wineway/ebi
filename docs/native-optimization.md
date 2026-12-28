@@ -12,7 +12,7 @@ build/native/ebi build tests/llvm_entry_contracts/entries.ebi -O2 \
 python3 -c 'import json; print(json.load(open("build/entries/entries.abi.json"))["entry_contracts"])'
 ```
 
-The compiler accepts scalar arguments and flat native records of machine numbers, including borrowed records and refined fields. An entry can call private scalar helpers in its own module. The compiler checks the baseline ABI, LLVM before and after optimization, frame sizes and all branches in the emitted ELF. It rejects recursion, dynamic stack storage, context-dependent builds, exported callees and outside helpers. An operation may satisfy a contract at one optimization level and require an external helper at another.
+The compiler accepts scalar arguments and flat native records of machine numbers, including borrowed records and refined fields. An entry can call private scalar helpers in its own module and locally compiled copies of ordinary scalar exports from other modules in the same build. The compiler checks the baseline ABI, LLVM before and after optimization, frame sizes and all branches in the emitted ELF. It rejects recursion, dynamic stack storage, context-dependent builds, calls to other public symbols in the same object and unresolved or replaceable helpers. An operation may satisfy a contract at one optimization level and require an external helper at another.
 
 | Requirement | What to check in `entry_contracts` |
 |---|---|
@@ -32,6 +32,16 @@ python3 -c 'import json; rows = json.load(open("build/routes/routes.abi.json"))[
 ```
 
 In `machine_bodies`, start at the entry symbol. Add its `instructions` to the bounds for each symbol in `calls`. Repeated calls and tail jumps count at every site. The upper bound includes cold branches and error paths. Each `frame_bytes` describes one emitted function. Run the same example without `--no-inline` to see which calls remain. The compiler counts instructions from inlined helpers as part of their caller.
+
+For a cross-module example, build [invoice](../tests/llvm_entry_helpers/invoice.ebi) with [supplier](../tests/llvm_entry_helpers/supplier.ebi).
+
+```sh
+build/native/ebi build tests/llvm_entry_helpers/invoice.ebi \
+    tests/llvm_entry_helpers/supplier.ebi -O3 --no-inline \
+    --no-gc-budget 4096 --allocation-report -o build/invoice
+```
+
+The `bill/3` entry calls a local `unit/2` once and `supplier:unit/2` twice. The two functions divide their arguments in opposite orders. The compiler resolves each by its module and function key. You can link `invoice.o` on its own. A different definition of the public supplier symbol cannot change these calls. The private copy contributes to the caller's instruction bound at both call sites. The independently exported `supplier:unit/2` needs its own contract to receive a guarantee.
 
 For the order example, [measure direct calls and host conversion](../benchmarks/native/entries/README.md) using the same generated function and the same orders. The converted path includes validation of the tag and all five fields.
 

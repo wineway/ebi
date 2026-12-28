@@ -9,7 +9,7 @@ import re
 import sys
 
 from llvm_cpu_dispatch import disassemble
-from llvm_entry_contracts import BUDGET, MAX, REPORTS, frames, reject, run
+from llvm_entry_contracts import BUDGET, MAX, OPTION, REPORTS, frames, reject, run
 from llvm_host import check
 
 
@@ -23,18 +23,27 @@ CLAIMS = {BILL: {"no_gc", "native", "no_alloc", "zero_alloc"}, GATE: {"no_gc"},
 EDGES = {BILL: [LEFT, RIGHT, UNIT, UNIT], GATE: [CHOOSE], CHOOSE: [LEFT, RIGHT],
          LEFT: [UNIT], RIGHT: [UNIT], PACKED: [UNIT], AREA: [SCALE], REFUSE: [ERRORS],
          UNIT: [], SCALE: [], ERRORS: []}
+INVOICE, SINGLE, LOCAL = ("ebi_7_invoice_" + name for name in ("bill_3", "single_2", "unit_2"))
+PEER, QUOTIENT = "ebi_8_supplier_unit_2", "ebi_8_supplier_quotient_2"
+PEER_CLAIMS = {INVOICE: {"native", "no_gc", "no_alloc", "zero_alloc"}, SINGLE: {"native"}}
+PEER_EDGES = {INVOICE: [LOCAL, PEER, PEER], SINGLE: [PEER], LOCAL: [], PEER: [QUOTIENT],
+              QUOTIENT: []}
+OBJECTS = {
+    "routes": (CLAIMS, EDGES, {ORDINARY}),
+    "invoice": (PEER_CLAIMS, PEER_EDGES, set()),
+    "supplier": ({PEER: {"no_gc"}}, {PEER: [QUOTIENT], QUOTIENT: []}, set()),
+}
 
 
-def machine(objdump, obj, inline, tail):
+def machine(objdump, obj, expected, roots, neighbors, tail):
     code, public = disassemble(objdump, obj)
-    check(public == CLAIMS.keys() | {ORDINARY}, public)
+    check(public == roots | neighbors, public)
     sizes = frames(objdump, obj)
     symbols = re.findall(r"^([0-9a-f]+)\s+[gl]\s+F\s+\.text\s+[0-9a-f]+\s+(\S+)$",
                          run(objdump, "-t", obj), re.M)
     starts = {name: int(pc, 16) for pc, name in symbols}
     targets = {pc: name for name, pc in starts.items() if name not in public}
-    expected = {name: [] for name in CLAIMS} if inline else EDGES
-    check(code.keys() == expected.keys() | {ORDINARY}, code.keys())
+    check(code.keys() == expected.keys() | neighbors, code.keys())
     jumps, bodies = [], {}
     for name, callees in expected.items():
         graph, calls = {}, []
@@ -69,19 +78,22 @@ def machine(objdump, obj, inline, tail):
     return bodies
 
 
-def audit(objdump, dest, budget, level, no_inline):
+def audit(objdump, dest, budget, level, no_inline, module):
+    claims, source_edges, neighbors = OBJECTS[module]
     inline = level > 0 and not no_inline
-    bodies = machine(objdump, dest / "routes.o", inline, level == 3 and no_inline)
+    expected = {name: [] for name in claims} if inline else source_edges
+    bodies = machine(objdump, dest / f"{module}.o", expected, claims.keys(), neighbors,
+                     REFUSE in claims and level == 3 and no_inline)
     bounds, reachable = {}, {}
     calls = {name: body["calls"] for name, body in bodies.items()}
     for name in TopologicalSorter(calls).static_order():
         reachable[name] = {name}.union(*(reachable[c] for c in calls[name]))
         bounds[name] = bodies[name]["instructions"] + sum(bounds[c] for c in calls[name])
-    abi = json.loads((dest / "routes.abi.json").read_text())
+    abi = json.loads((dest / f"{module}.abi.json").read_text())
     rows = abi["entry_contracts"]
-    allocation = json.loads((dest / "routes.allocation.json").read_text())
+    allocation = json.loads((dest / f"{module}.allocation.json").read_text())
     check(rows == allocation["entry_contracts"], rows)
-    check(len(rows) == len(CLAIMS) and {r["symbol"] for r in rows} == CLAIMS.keys(), rows)
+    check(len(rows) == len(claims) and {r["symbol"] for r in rows} == claims.keys(), rows)
     check(abi["variant_options"]["inline"] != no_inline and abi["optimization"] == level, abi)
     for row in rows:
         name = row["symbol"]
@@ -89,38 +101,33 @@ def audit(objdump, dest, budget, level, no_inline):
         measured = row["machine_bodies"]
         check(len(measured) == len(expected) and {b["symbol"]: b for b in measured} == expected,
               (row, expected))
-        check(set(row["requirements"]) == CLAIMS[name] and row["evidence"], row)
+        check(set(row["requirements"]) == claims[name] and row["evidence"], row)
         check(row["frame_bytes"] == bodies[name]["frame_bytes"] and
               row["instruction_bound"] == bounds[name], (row, bounds))
-        check(row["instruction_budget"] == (budget if "no_gc" in CLAIMS[name] else None), row)
-        check(row.get("gc_heap_words") == (0 if "zero_alloc" in CLAIMS[name] else None), row)
-        check(row.get("native_allocations") == (0 if "no_alloc" in CLAIMS[name] else None), row)
+        check(row["instruction_budget"] == (budget if "no_gc" in claims[name] else None), row)
+        check(row.get("gc_heap_words") == (0 if "zero_alloc" in claims[name] else None), row)
+        check(row.get("native_allocations") == (0 if "no_alloc" in claims[name] else None), row)
 
-    for suffix, expected in (("before.ll", EDGES), ("ll", calls)):
-        ir = (dest / f"routes.{suffix}").read_text()
+    for suffix, expected in (("before.ll", source_edges), ("ll", calls)):
+        ir = (dest / f"{module}.{suffix}").read_text()
         attrs = dict(re.findall(r"^attributes #(\d+) = \{ (.*) \}$", ir, re.M))
         for name, callees in expected.items():
             match = re.search(rf"^define ([^\n]*)@{name}\([^\n]+#(\d+) \{{\n(.*?)^\}}", ir,
                               re.M | re.S)
             check(match and "noredzone" in attrs[match[2]].split(), (name, suffix))
-            check(("internal" in match[1]) == (name not in CLAIMS), (name, match[1]))
+            check(("internal" in match[1]) == (name not in claims), (name, match[1]))
             targets = re.findall(r"\bcall\b[^\n@]*@(ebi_\w+)\(", match[3])
             check(Counter(targets) == Counter(callees), (name, targets, callees))
-    return max(bounds[name] for name in CLAIMS if "no_gc" in CLAIMS[name])
+    return max(bounds[name] for name in claims if "no_gc" in claims[name])
 
 
-def exercise(cxx, dest, image):
-    run(cxx, "-fno-lto", "-shared", "-nostdlib", "-Wl,--no-undefined", dest / "routes.o",
-        "-o", image)
+def link(cxx, image, *objects):
+    run(cxx, "-fno-lto", "-shared", "-nostdlib", "-Wl,--no-undefined", *objects, "-o", image)
     lib = c.CDLL(str(image))
-    u8, u16, u32, u64, real = c.c_uint8, c.c_uint16, c.c_uint32, c.c_uint64, c.c_float
-
-    class Order(c.Structure):
-        _fields_ = [("units", u16), ("capacity", u16)]
 
     def entry(name, result, *types):
         fn = getattr(lib, name)
-        fn.argtypes, fn.restype = (c.POINTER(result), *types), u32
+        fn.argtypes, fn.restype = (c.POINTER(result), *types), c.c_uint32
 
         def invoke(status, expected, *args):
             slot = result(97)
@@ -129,6 +136,16 @@ def exercise(cxx, dest, image):
                   (name, args, actual, slot.value))
             check(fn(None, *args) == 2, (name, "null output"))
         return invoke
+
+    return lib, entry
+
+
+def exercise(cxx, dest, image):
+    _, entry = link(cxx, image, dest / "routes.o")
+    u8, u16, u32, u64, real = c.c_uint8, c.c_uint16, c.c_uint32, c.c_uint64, c.c_float
+
+    class Order(c.Structure):
+        _fields_ = [("units", u16), ("capacity", u16)]
 
     bill = entry(BILL, u64, u16, u16, u16)
     for a, b, d in ((17, 53, 4), (65535, 1, 1), (1, 65535, 65535)):
@@ -152,6 +169,41 @@ def exercise(cxx, dest, image):
     refuse(1, None, 0)
     refuse(2, None, 1)
     entry(ORDINARY, u16, u16)(0, 0, 11)
+
+
+def substitute(ebi, work):
+    folder = work / "substitute"
+    folder.mkdir(exist_ok=True)
+    src = folder / "supplier.ebi"
+    src.write_text("""-module(supplier).
+-export([unit/2]).
+-spec unit(u16(), u16()) -> u16().
+unit(_, _) -> 65535.
+""")
+    run(ebi, "build", src, "-o", folder)
+    return folder / "supplier.o"
+
+
+def exercise_peer(cxx, dest, replacement):
+    # The supplier's own public symbol receives no claim from its private copy.
+    for suffix in ("abi", "allocation"):
+        report = json.loads((dest / f"supplier.{suffix}.json").read_text())
+        check("entry_contracts" not in report, report)
+    u16 = c.c_uint16
+    for objects in ((), (replacement,)):
+        image = dest.with_suffix(".substitute.so" if objects else ".so")
+        lib, entry = link(cxx, image, dest / "invoice.o", *objects)
+        check(hasattr(lib, PEER) == bool(objects), image)
+        if objects:
+            entry(PEER, u16, u16, u16)(0, 65535, 17, 0)
+        bill = entry(INVOICE, c.c_uint32, u16, u16, u16)
+        single = entry(SINGLE, u16, u16, u16)
+        for a, b, d in ((17, 53, 4), (2, 1, 65535), (65535, 65535, 1)):
+            bill(0, d // a + a // d + b // d, a, b, d)
+            single(0, a // d, a, d)
+        bill(1, None, 0, 2, 1)
+        bill(1, None, 2, 3, 0)
+        single(1, None, 17, 0)
 
 
 def negatives(ebi, work):
@@ -181,9 +233,21 @@ def negatives(ebi, work):
     direct = sig + "f(X) -> hidden(X).\n"
     invalid("public", "-export([hidden/1]).\n" + direct + hidden)
     invalid("checked", "-export_ebi([hidden/1]).\n" + direct + hidden)
-    # Both targets have the same name, arity, signature and implementation.
-    invalid("import", sig + "f(X) -> supplier:hidden(hidden(X)).\n" + hidden,
-            "-module(supplier).\n-export([hidden/1]).\n" + hidden)
+    # A same-named private helper cannot justify a checked peer or mask a
+    # cycle. An ordinary export of the caller is public even on a return edge.
+    peer = sig + "f(X) -> supplier:hidden(X).\n"
+    supplier = "-module(supplier).\n-export([hidden/1]).\n-spec hidden(u16()) -> u16().\n"
+    invalid("checked-import", sig + "f(X) -> supplier:hidden(hidden(X)).\n" + hidden,
+            "-module(supplier).\n-export_ebi([hidden/1]).\n" + hidden)
+    invalid("peer-cycle", peer, supplier + "hidden(X) -> risk:f(X).\n")
+    invalid("peer-public", "-export([hidden/1]).\n" + peer + hidden,
+            supplier + "hidden(X) -> risk:hidden(X).\n")
+    invalid("peer-indirect", peer, supplier + "hidden(X) -> F = fun id/1, F(X).\n"
+            "-spec id(u16()) -> u16().\nid(X) -> X.\n")
+    invalid("peer-wide", peer, supplier.replace("hidden(u16())", "hidden(integer())")
+            + "hidden(_) -> 0.\n")
+    invalid("peer-external", peer, supplier + '-include("ext.hrl").\nhidden(X) -> ext:pos(), X.\n',
+            ("-O3", "-I", SOURCE.parent.parent / "repair" / "cases", "--host-integer", "ext:pos/0"))
     invalid("indirect", sig + "f(X) -> F = fun hidden/1, F(X).\n" + hidden)
     invalid("recursive", direct + """-spec hidden(u16()) -> u16().
 hidden(0) -> 0;
@@ -250,23 +314,45 @@ hidden(X, Y) -> X div Y.
         check(fn(c.byref(result), MAX, 3) == 0 and result.value == MAX // 3, level)
 
 
+def verify(ebi, objdump, dest, files, level, no_inline, *owners):
+    args = [*files, f"-O{level}", *REPORTS]
+    if no_inline:
+        args.append("--no-inline")
+
+    def build(budget):
+        run(ebi, "build", *args, BUDGET, str(budget), "-o", dest)
+        return max(audit(objdump, dest, budget, level, no_inline, owner) for owner in owners)
+
+    bound = build(MAX)
+    check(build(bound) == bound, dest)
+    error = reject(ebi, "build", dest, *args, BUDGET, str(bound - 1))
+    check("no_gc" in error and str(bound) in error, error)
+    print(dest.name, "verified helper graph and instruction budget", bound, flush=True)
+
+
 def main(ebi, cxx, objdump, work):
     work.mkdir(exist_ok=True, parents=True)
+    replacement = substitute(ebi, work)
+    # The owner of the requested contract deliberately comes second.
+    files = (SOURCE.with_name("supplier.ebi"), SOURCE.with_name("invoice.ebi"))
     for level in range(4):
         for no_inline in (False, True):
             name = f"O{level}" + ("-calls" if no_inline else "")
             dest = work / name
-            args = [SOURCE, f"-O{level}", *REPORTS]
-            if no_inline:
-                args.append("--no-inline")
-            run(ebi, "build", *args, BUDGET, str(MAX), "-o", dest)
-            bound = audit(objdump, dest, MAX, level, no_inline)
-            run(ebi, "build", *args, BUDGET, str(bound), "-o", dest)
-            check(audit(objdump, dest, bound, level, no_inline) == bound, name)
-            error = reject(ebi, "build", dest, *args, BUDGET, str(bound - 1))
-            check("no_gc" in error and str(bound) in error, error)
+            verify(ebi, objdump, dest, (SOURCE,), level, no_inline, "routes")
             exercise(cxx, dest, work / f"{name}.so")
-            print(name, "verified helper graph and instruction budget", bound, flush=True)
+            dest = work / f"peer-{name}"
+            verify(ebi, objdump, dest, files, level, no_inline, "invoice")
+            exercise_peer(cxx, dest, replacement)
+    for flags in (("--lto", "thin"), ("--lto", "full"), ("--profile-generate",)):
+        reject(ebi, "build", dest, *files, "-O3", *flags, error=OPTION)
+    # A separate request for the supplier's real host entry includes its
+    # boundary checks. Audit both objects independently in the reverse order.
+    supplier = work / "supplier.ebi"
+    invoice = work / "invoice.ebi"
+    supplier.write_text(files[0].read_text().replace("-spec unit", "-no_gc([unit/2]).\n-spec unit"))
+    invoice.write_text(files[1].read_text())
+    verify(ebi, objdump, work / "both", (invoice, supplier), 3, True, "invoice", "supplier")
     negatives(ebi, work)
     division(ebi, cxx, objdump, work)
     print("verified ineligible helpers, budget overflow and native division")

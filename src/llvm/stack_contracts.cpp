@@ -559,11 +559,12 @@ void auditStackContracts(const RuntimeProgram& program, const Object& object) {
 }
 
 std::map<std::string, EntryBodies> entryMachineBodies(const RuntimeModule& source,
+                                                      const EntryClosures& closures,
                                                       const Object& object) {
     std::vector<Claim> required;
     for (const auto& fn : source.functions)
-        if (auto* property = fixedEntryRequest(fn))
-            required.emplace_back(source.name, fn, fixedEntryClosure(source, fn), property);
+        if (auto root = closures.find({source.name, fn.key}); root != closures.end())
+            required.emplace_back(source.name, fn, root->second, fixedEntryRequest(fn));
     return auditMachine(required, object);
 }
 

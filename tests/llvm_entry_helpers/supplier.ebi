@@ -1,0 +1,9 @@
+-module(supplier).
+-export([unit/2]).
+
+%% A caller can verify its copy without granting a contract to this export.
+-spec unit(u16(), u16()) -> u16().
+unit(X, D) -> quotient(X, D).
+
+-spec quotient(u16(), u16()) -> u16().
+quotient(X, D) -> X div D.

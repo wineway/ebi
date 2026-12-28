@@ -46,7 +46,7 @@ struct Plan final : TargetPlan {
     std::optional<HostInteger> host;
     bool ir{}, assembly{}, layout{}, allocation{}, optimization{}, versionLoops{true}, stack{}, cells{};
     bool standalone{};
-    bool fixedEntries{};
+    EntryClosures fixedEntries;
     std::string lto;
     std::optional<ProfileInput> profile;
     std::optional<uint64_t> noGcBudget;
@@ -70,7 +70,7 @@ std::unique_ptr<llvm::TargetMachine> makeMachine(const Plan& plan) {
         throw Error("E_LLVM_TARGET: " + reason);
     llvm::TargetOptions opts;
     opts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
-    opts.EmitStackSizeSection = plan.stack || plan.fixedEntries;
+    opts.EmitStackSizeSection = plan.stack || !plan.fixedEntries.empty();
     constexpr llvm::CodeGenOptLevel levels[] = {
         llvm::CodeGenOptLevel::None, llvm::CodeGenOptLevel::Less, llvm::CodeGenOptLevel::Default,
         llvm::CodeGenOptLevel::Aggressive};
@@ -276,11 +276,11 @@ FrameSizes inspectFrames(const fs::path& path) {
 }
 
 llvm::json::Array inspectEntries(const RuntimeModule& source, const fs::path& path,
-                                 std::optional<uint64_t> budget) {
+                                 const Plan& plan) {
     auto file = llvm::object::ObjectFile::createObjectFile(path.string());
     if (!file)
         throw Error("E_LLVM_ARTIFACT: " + llvm::toString(file.takeError()));
-    return entryContractReport(source, *file->getBinary(), budget);
+    return entryContractReport(source, plan.fixedEntries, *file->getBinary(), plan.noGcBudget);
 }
 
 void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, const fs::path& path,
@@ -534,13 +534,15 @@ public:
         const bool fixedHost = !profiling && plan->lto.empty() && !needsContext(program) &&
                                !options.nativeOptions.contains("--cpu") &&
                                link == options.nativeOptions.end();
+        if (fixedHost)
+            plan->fixedEntries = fixedEntryClosures(program);
         bool needsBudget = false;
         for (const auto& module : program.modules) {
             if (profiling && std::ranges::none_of(module.functions, &RuntimeFunction::exported))
                 throw Error("E_LLVM_OPTION: profiling requires public entries in each module");
             for (const auto& function : module.functions) {
-                const bool entry = fixedHost && fixedEntryRequest(function) &&
-                                   !fixedEntryClosure(module, function).empty();
+                const bool entry = fixedEntryRequest(function) &&
+                                   plan->fixedEntries.contains({module.name, function.key});
                 for (const auto& [requirement, locations] : function.requirements) {
                     if (requirement == "pure" || requirement == "total")
                         continue;
@@ -556,7 +558,6 @@ public:
                                          " cannot verify no_gc for " + module.name + ":" +
                                          label(function.sourceKey) + " without --no-gc-budget");
                         }
-                        plan->fixedEntries = true;
                         continue; // Conditional on both IR checks and the emitted ELF.
                     }
                     if (requirement == "in_place" || requirement == "no_copy") {
@@ -642,8 +643,8 @@ public:
                 translate(program, source, *ir, probe, plan->versionLoops && plan->level >= 2,
                           plan->lowering, plan->host ? &*plan->host : nullptr);
             dispatched |= report.getObject("cpu_dispatch") != nullptr;
-            if (plan->fixedEntries)
-                prepareEntryContracts(source, *ir);
+            if (!plan->fixedEntries.empty())
+                prepareEntryContracts(source, plan->fixedEntries, *ir);
             if (plan->host)
                 if (auto* adapter = ir->getFunction(plan->host->symbol))
                     usedHost |= adapter->isDeclaration() && !adapter->use_empty();
@@ -756,8 +757,8 @@ public:
                 writeIr(module, staging / (source.name + ".before.ll"));
             optimize(module, *machine, plan.level, report, source.loc);
             check(module, source.loc);
-            if (plan.fixedEntries)
-                auditEntryContracts(source, module);
+            if (!plan.fixedEntries.empty())
+                auditEntryContracts(source, plan.fixedEntries, module);
             auto path = staging / (source.name + ".o");
             // Codegen mutates its input. Keep the IR intact while binding
             // each interval's stack check to actual post-optimization frames.
@@ -813,8 +814,8 @@ public:
             report["runtime_imports"] = std::move(required);
             if (!plan.stack)
                 generate(module, *machine, path, llvm::CodeGenFileType::ObjectFile);
-            if (plan.fixedEntries) {
-                auto entries = inspectEntries(source, path, plan.noGcBudget);
+            if (!plan.fixedEntries.empty()) {
+                auto entries = inspectEntries(source, path, plan);
                 if (!entries.empty())
                     report["entry_contracts"] = std::move(entries);
             }
@@ -950,7 +951,7 @@ public:
         // input. This covers descriptors, strings, code, symbol visibility and
         // relocation addends. Never take the submitted reports as evidence.
         bool batch = stage == ArtifactStage::Compile;
-        const bool verifyHost = plan.host || plan.lowering.dispatch || plan.fixedEntries ||
+        const bool verifyHost = plan.host || plan.lowering.dispatch || !plan.fixedEntries.empty() ||
                                 !plan.lto.empty() || plan.profile;
         if (!verifyHost && !plan.standalone && !plan.cells &&
             !(batch && !updateReport(program).empty()))

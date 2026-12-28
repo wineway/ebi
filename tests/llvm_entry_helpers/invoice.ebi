@@ -1,0 +1,14 @@
+-module(invoice).
+-export([bill/3, single/2]).
+-check({bill/3, [native, no_gc, no_alloc]}).
+-native([single/2]).
+
+%% The local and remote unit/2 have identical types but different behavior.
+-spec unit(u16(), u16()) -> u16().
+unit(X, D) -> D div X.
+
+-spec bill(u16(), u16(), u16()) -> u32().
+bill(A, B, D) -> unit(A, D) + supplier:unit(A, D) + supplier:unit(B, D).
+
+-spec single(u16(), u16()) -> u16().
+single(X, D) -> supplier:unit(X, D).
