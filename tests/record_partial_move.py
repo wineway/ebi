@@ -60,6 +60,10 @@ def versions():
         assert re.search(r"Move resource=2 value=\d+ ebi_heap:take", dump)
         check(source(f"Old = R, {EXPLICIT}, 7 = Old#r.other, ebi_heap:take(S#r.t)", reverse=reverse))
         check(source(f"Old = R, {UPDATE}, 7 = Old#r.other, {TAKE}", reverse=reverse))
+        fresh = "S = R#r{t = f(R#r.t)}"
+        check(source(f"{fresh}, 7 = R#r.other, 7 = S#r.other, ebi_heap:take(S#r.t)",
+                     reverse=reverse))
+        check(source(f"{fresh},\n    {TAKE}", reverse=reverse), "E_USE_AFTER_MOVE", TAKE)
 
     check(source(f"Alias = R#r.t, {UPDATE}, {TAKE}"))
     check(source(f"_EbiRecord1 = N, {UPDATE}, {UPDATE}, N = _EbiRecord1, {TAKE}"))

@@ -1,4 +1,4 @@
-"""Compare direct operations, explicit record reconstruction and a field version."""
+"""Compare direct operations, explicit rebuilding, a fresh record and a field version."""
 
 from itertools import product
 import json
@@ -52,7 +52,7 @@ def function(form, name, record, call):
     fields = f"other = {other}, t = C" if record == "rev" else f"t = C, other = {other}"
     body = [f"{{ok, C}} = {new}"]
     if form == "direct":
-        # Give all three modules the same atom IDs, including 'bounds'.
+        # Give all four modules the same atom IDs, including 'bounds'.
         body += [f"_Tag = {record}", f"Other = {other}"]
         old, current, keep = "C", "T1", "Other"
     else:
@@ -65,8 +65,9 @@ def function(form, name, record, call):
     if form == "explicit":
         body += [f"#{record}{{t = T0, other = Other}} = R", "T1 = " + call.format("T0"),
                  f"S = #{record}{{t = T1, other = Other}}"]
-    elif form == "version":
-        body.append(f"R := R#{record}{{t = {call.format(old)}}}")
+    elif form in ("fresh", "version"):
+        binding = "S =" if form == "fresh" else "R :="
+        body.append(f"{binding} R#{record}{{t = {call.format(old)}}}")
     else:
         body.append("T1 = " + call.format(old))
     if not buffer:
@@ -126,7 +127,7 @@ def run(root):
     src = root / "move.ebi"
     for level, reverse, no_inline in product(range(4), (False, True), (False, True)):
         flags = [f"-O{level}", "--emit-llvm"] + (["--no-inline"] if no_inline else [])
-        for form in ("direct", "explicit", "version"):
+        for form in ("direct", "explicit", "fresh", "version"):
             src.write_text(program(form, reverse))
             dest = root / form
             host.run(host.ebi, "build", src, *flags, "-o", dest)
