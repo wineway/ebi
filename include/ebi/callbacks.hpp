@@ -48,6 +48,15 @@ struct CallbackUse {
     std::set<CallbackResult> retained;
     std::set<CallbackAccess> access;
 };
+// Concrete closure produced by a call, possibly by invoking a callback
+// through one or more forwarding functions. This is local evidence only.
+struct CallbackCreation {
+    const Function* owner;
+    unsigned lambda;
+    std::vector<unsigned> fields;
+    auto operator<=>(const CallbackCreation&) const = default;
+};
+using CallbackCreations = std::map<unsigned, std::set<CallbackCreation>>;
 struct CallbackContract {
     std::vector<CallbackRequirement> requirements;
     std::vector<CallbackEvidence> evidence;
@@ -60,6 +69,9 @@ struct CallbackContract {
     // Instantiated uses of local closures, including indirect calls to a
     // known receiver. Value IDs are local to the rechecked program.
     std::map<unsigned, std::map<CallbackSlot, CallbackUse>> sites;
+    CallbackCreations created;
+    std::map<size_t, CallbackCreations> instantiated;
+    std::set<unsigned> returnedByLambda;
     CallbackUse use(unsigned site, const CallbackSlot& slot,
                     const CallbackContract* receiver) const;
     std::set<unsigned> escapingLambdas, uncheckedLambdas;

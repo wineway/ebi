@@ -655,6 +655,33 @@ class Analysis {
     // nested wrappers and returned fields, independently of F's own count.
     void resolvedUses(const Context& call, const Expr& site) {
         using enum CallbackAccess;
+        // A callback may itself produce a fresh callable. Its captures
+        // belong to that result, independently of the number of times the
+        // producing callback can run. A returned argument is accounted for
+        // separately below, with the caller's existing identity.
+        for (const auto& result : results[call]) {
+            if (result.kind != Source::Lambda || result.anyField)
+                continue;
+            auto route = retainedIn({}, result);
+            // A wrapper can capture a newly produced closure. This value
+            // has a holder of its own, even when the generic wrapper has
+            // no captured resources in its abstract signature.
+            if (route.captured && !result.holder)
+                continue;
+            auto forwarded = [&](const Value& argument) {
+                return std::ranges::any_of(argument, [&](const Source& s) {
+                    return s.kind == Source::Lambda && s.origin == result.origin;
+                });
+            };
+            if (std::ranges::any_of(call.arguments, forwarded))
+                continue;
+            auto& contract = contracts[current->function];
+            auto& instances = current->lambda || currentId == graph.roots.at(current->function)
+                                  ? contract.created
+                                  : contract.instantiated[currentId];
+            instances[site.valueId].insert(
+                {result.owner, result.origin->valueId, std::move(route.fields)});
+        }
         const auto& formals =
             call.lambda ? unmode(call.lambda->type)->args : call.function->sig->inputs;
         const auto& counts = summaries[call];
@@ -1692,6 +1719,10 @@ class Analysis {
             auto old = result.size();
             joinInto(result, returned);
             changed |= old != result.size();
+            if (current->lambda)
+                for (const auto& item : result)
+                    if (item.kind == Source::Lambda && item.owner == &f)
+                        contracts[&f].returnedByLambda.insert(item.origin->valueId);
             if (current->observing)
                 continue;
             if (currentId == graph.roots.at(&f))

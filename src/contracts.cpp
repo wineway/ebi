@@ -322,6 +322,10 @@ void checkContracts(Program& program) {
         f->contract = std::move(c);
         if (!flow.results.empty()) flows.emplace(f, std::move(flow));
     }
+    // A factory supplied by the caller can be checked after its generic
+    // receiver. Validate uses once all producer contracts are available.
+    for (auto f : program.order)
+        checkCallbackResults(*f, localSources);
     inferOwnerOrigins(flows);
     inferUpdates(program);
 }

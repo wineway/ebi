@@ -1,7 +1,8 @@
 -module(captures).
 -export([reader/1, writer/1, mixed/2, keep_take/1, borrowed/1, unused/1,
          conditional/2, ignored/1, deferred/1, unwind/1, nested/1, temporary/1,
-         before_entry/1, make_late/1, chain/1, delayed_run/1, fields/1]).
+         before_entry/1, make_late/1, chain/1, delayed_run/1, fields/1,
+         factories/1, factory_read/1, factory_take/1, factory_borrow/1]).
 -type cell() :: ebi_heap:cell(u32()).
 -type cb() :: fun(() -> u32()).
 
@@ -172,4 +173,41 @@ fields(N) ->
     end,
     N = run(F),
     N = ebi_heap:take(B),
+    ebi_heap:take(A).
+
+-spec apply_to(A,fun((A) -> B)) -> B.
+apply_to(X,K) -> K(X).
+
+-spec make_take(unique(cell())) -> cb().
+make_take(X) -> fun() -> ebi_heap:take(X) end.
+
+-spec factories(u32()) -> u32().
+factories(N) ->
+    {ok,A} = heap:new(N),
+    {ok,B} = heap:new(N),
+    F = apply_to(A, fun make_take/1),
+    G = apply_to(B, fun make_take/1),
+    N = F(),
+    G().
+
+-spec factory_read(u32()) -> u32().
+factory_read(N) ->
+    {ok,A} = heap:new(N),
+    F = apply_to(A,fun(X) -> fun() -> ebi_heap:load(X) end end),
+    N = F(),
+    F().
+
+-spec factory_take(u32()) -> u32().
+factory_take(N) ->
+    {ok,A} = heap:new(N),
+    F = fun() -> fun() -> ebi_heap:take(A) end end,
+    G = F(),
+    G().
+
+-spec factory_borrow(u32()) -> u32().
+factory_borrow(N) ->
+    {ok,A} = heap:new(N),
+    F = fun() -> fun() -> ebi_heap:load(A) end end,
+    G = F(),
+    N = G(),
     ebi_heap:take(A).

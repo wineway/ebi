@@ -135,6 +135,7 @@ struct Requirements {
     std::vector<Permission> needs;
     std::map<unsigned, Sources> bindings;
     std::set<std::string> relations;
+    std::vector<Sources> environments;
     bool symbolic;
 
     Requirements(size_t size, bool symbolic) : needs(size, Read), symbolic(symbolic) {}
@@ -177,6 +178,11 @@ struct Requirements {
             if (source.callable)
                 continue;
             auto mode = at(formal, source.path, result ? Own : Read);
+            if (mode != Value && !environments.empty()) {
+                auto capture = source;
+                capture.path.clear();
+                environments.back().insert(std::move(capture));
+            }
             needs[source.parameter] = std::max(needs[source.parameter], mode);
             if (symbolic && mode != Value)
                 relations.insert(source.origin + " -> " + dest + ownerPosition(source.path) + " " +
@@ -274,6 +280,8 @@ struct Requirements {
             if (e->op == Op::Try && (i == 1 || (!i && e->clauses.empty())))
                 merge(result, value);
         }
+        if (e->op == Op::Lambda)
+            environments.emplace_back();
         for (auto& row : e->clauses) {
             if ((e->op == Op::Case || e->op == Op::Try) && !row.patterns.empty())
                 bind(row.patterns.front(), input);
@@ -286,6 +294,12 @@ struct Requirements {
                     demand(value, type->args.back(), true, "closure.result");
             } else
                 merge(result, value);
+        }
+        // A nested reader uses a shared loan when invoked locally. If the
+        // reader is delivered instead, its argument must outlive this call.
+        if (e->op == Op::Lambda) {
+            result = std::move(environments.back());
+            environments.pop_back();
         }
         for (auto& join : e->merges)
             for (auto& [_, source] : join.inputs)

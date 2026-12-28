@@ -46,7 +46,9 @@ def publish(host, root):
 
 def audit(host, root, probe):
     out = root / "probe"
-    host.run(probe, SOURCE, out, "-O2")
+    # Replay the production object input. Internal generic instances are
+    # specialized, and never need an externally callable test entry.
+    host.run(host.ebi, "build", SOURCE, "--emit-llvm", "-O2", "-o", out)
     path = out / "captures.before.ll"
     host.run(probe, SOURCE, path, "-O2", "--verify-cell-ir")
     ir = path.read_text()

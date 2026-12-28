@@ -38,4 +38,5 @@ using OwnerFlows = std::map<const Function*, OwnerFlow>;
 // comparable, including equal field indices on distinct tuple alternatives.
 std::string ownerPosition(const Path& path);
 void inferOwnerOrigins(OwnerFlows& flows);
+void checkCallbackResults(const Function& f, const LocalResults& locals);
 } // namespace ebi

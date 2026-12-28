@@ -150,8 +150,76 @@ def uses():
         check(HELPERS + "    " + prefix + body + ".", error)
 
 
+def factories():
+    common = """-spec get(unique(cell())) -> cb().
+get(X) -> fun() -> ebi_heap:take(X) end.
+-spec other(u32()) -> cb().
+other(X) -> {ok,C} = heap:new(X),fun() -> ebi_heap:take(C) end.
+-spec apply_to(A,fun((A) -> B)) -> B.
+apply_to(X,K) -> K(X).
+-spec call(fun(() -> cb())) -> cb().
+call(F) -> F().
+-spec keep(cb()) -> cb().
+keep(F) -> F.
+-spec use(unique(cell())) -> u32().
+use(C) -> BODY.
+"""
+    for source, error in (
+        ("G = apply_to(C,fun get/1), G()", None),
+        ("G = apply_to(C,fun get/1), G(), G()", MOVED),
+        ("G = apply_to(C,fun(X) -> fun() -> ebi_heap:take(X) end end), G(), G()", MOVED),
+        ("G = apply_to(C,fun(X) -> fun() -> ebi_heap:load(X) end end), G(), G()", None),
+        ("G = apply_to(C,fun(X) -> fun() -> ebi_heap:load(X) end end), ebi_heap:take(C)", MOVED),
+        ("G = call(fun() -> get(C) end), G(), G()", MOVED),
+        ("G = call(fun() -> fun() -> ebi_heap:take(C) end end), G(), G()", MOVED),
+        ("F = fun() -> get(C) end, G = F(), H = F(), G(), H()", MOVED),
+        ("F = fun() -> other(6) end, G = F(), H = F(), G(), H()", None),
+        ("F = fun() -> other(6) end, G = F(), G(), G()", MOVED),
+    ):
+        check(common.replace("BODY", source), error)
+    borrowed = "F = fun() -> fun() -> ebi_heap:load(C) end end, G = F(), "
+    check(common.replace("BODY", borrowed + "G(), ebi_heap:take(C)"))
+    check(common.replace("BODY", borrowed + "ebi_heap:take(C), G()"), MOVED)
+    check(common.replace("BODY", borrowed + "ebi_heap:store(C,8), G()"), CONFLICT)
+
+    # The receiver can use the produced value without returning it, or
+    # forward it in another closure. Verify each instantiated body.
+    code = """-spec use_factory(A,fun((A) -> cb())) -> RET.
+use_factory(X,F) -> G = F(X), BODY.
+-spec take(unique(cell())) -> cb().
+take(X) -> fun() -> ebi_heap:take(X) end.
+-spec reader(unique(cell())) -> cb().
+reader(X) -> fun() -> ebi_heap:load(X) end.
+-spec keep(cb()) -> cb().
+keep(F) -> F.
+-spec twice(cb()) -> u32().
+twice(F) -> F(), F().
+-spec use(unique(cell())) -> u32().
+use(C) -> DEST = use_factory(C, fun FUNC/1), CALL.
+"""
+
+    def user(body, output="u32()", call="H", target="take", pattern="H"):
+        return (code.replace("RET", output).replace("BODY", body).replace("DEST", pattern)
+                .replace("FUNC", target).replace("CALL", call))
+
+    check(user("G()"))
+    check(user("G(), G()"), MOVED)
+    check(user("G(), G()", target="reader"))
+    check(user("twice(G)"), "E_ONCE")
+    check(user("twice(G)", target="reader"))
+    check(user("G(), G", "cb()", "H()"), MOVED)
+    check(user("G(), keep(G)", "cb()", "H()"), MOVED)
+    check(user("J = keep(G), J()"))
+    check(user("J = keep(G), G(), J()"), MOVED)
+    check(user("J = keep(G), G(), J()", target="reader"), MOVED)
+    check(user("{G,G}", "{cb(),cb()}", "H(), I()", pattern="{H,I}"), "E_DUPLICATE_OWNER")
+    check(user("fun() -> G() end", "cb()", "H(), H()"), MOVED)
+    check(user("fun() -> G() end", "cb()", "H(), H()", "reader"))
+
+
 with TemporaryDirectory(prefix="ebi-closure-") as tmp:
     root = Path(tmp)
     permissions()
     returned_fields()
     uses()
+    factories()

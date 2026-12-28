@@ -278,6 +278,7 @@ class Ownership {
     OwnerFlow& flow;
     const LocalResults& locals;
     const bool trackOwners;
+    const CallbackCreations* instantiation;
     // One stable identity can pass through multiple ownership bindings.
     // The old binding is dead after a move, even if the callee returns it.
     std::vector<Resource> resources{{}};
@@ -297,10 +298,12 @@ class Ownership {
     struct Environment {
         const State& outer;
         size_t firstLocal;
+        bool escapes;
         std::map<Id, Permission> required;
         std::map<Id, std::set<std::pair<unsigned, Path>>> positions;
     };
     std::vector<Environment*> environments;
+    std::map<unsigned, Value> closureValues;
 
     void requireCapture(Id id, Permission mode) {
         if (environments.empty() || id >= environments.back()->firstLocal)
@@ -554,6 +557,14 @@ class Ownership {
             if (r.invocation != Permission::Value) {
                 if (!callablePath(resultType, positions(ref.path)))
                     reject(site, ref.id, "E_RESOURCE_CAPTURE: cannot hide a closure environment");
+                if (r.borrowedFrom && !environments.empty() &&
+                    holder(ref.id) < environments.back()->firstLocal) {
+                    // A local factory can return a loan from its enclosing
+                    // scope. The resulting closure must keep the same loan.
+                    event(r.permission == read ? Action::Read : Action::Write, ref.id, site,
+                          "returned closure borrow");
+                    continue;
+                }
                 if (r.permission != own || r.borrowedFrom)
                     reject(site, ref.id, "E_RESOURCE_CAPTURE: captured borrow outlives its source");
                 event(Action::Return, ref.id, site, r.source);
@@ -856,7 +867,12 @@ class Ownership {
     Value closure(const Node& e, State& state) {
         // Check every body in its own state. Only the inferred acquisition
         // below takes place now. The body can still be skipped entirely.
-        Environment frame{state, resources.size()};
+        const bool returned = !environments.empty() && contract.callbacks &&
+                              contract.callbacks->returnedByLambda.contains(e->valueId);
+        const bool escapes =
+            (contract.callbacks && contract.callbacks->escapingLambdas.contains(e->valueId)) ||
+            (returned && environments.back()->escapes);
+        Environment frame{state, resources.size(), escapes};
         environments.push_back(&frame);
         auto type = base(e->type);
         for (auto& row : e->clauses) {
@@ -890,12 +906,11 @@ class Ownership {
             contract.callbacks->uncheckedLambdas.contains(e->valueId))
             reject(e, frame.required.begin()->first,
                    "E_RESOURCE_CAPTURE: resource captured by an unchecked callback");
-        const bool escapes =
-            contract.callbacks && contract.callbacks->escapingLambdas.contains(e->valueId);
         Value result;
         for (auto& [id, invocation] : frame.required) {
             live({id}, state, e);
-            auto storage = escapes ? own : invocation;
+            const bool local = returned && holder(id) >= environments.back()->firstLocal;
+            auto storage = escapes || local ? own : invocation;
             auto capture = resources[id];
             if (storage > capture.permission || (storage == own && capture.region))
                 reject(e, id,
@@ -926,6 +941,8 @@ class Ownership {
             event(Action::Acquire, next, e, "closure " + std::string(permissionName(storage)));
             result.push_back({next});
         }
+        if (!result.empty())
+            closureValues[e->valueId] = result;
         return result;
     }
 
@@ -1011,6 +1028,64 @@ class Ownership {
                 event(Action::Acquire, fresh, e, "returned closure");
             }
             action.result.push_back({fresh, path});
+        }
+    }
+
+    // Reify the capture obligations of a freshly produced callable on each
+    // application. A second factory call may return a different owner. The
+    // original closure's captures, if any, are checked by receive().
+    void createdClosures(const Node& e, Value& result) {
+        if (!contract.callbacks || !contains(e->type, K::Fun))
+            return;
+        const auto& created = instantiation && instantiation->contains(e->valueId)
+                                  ? *instantiation
+                                  : contract.callbacks->created;
+        auto found = created.find(e->valueId);
+        if (found == created.end())
+            return;
+        for (const auto& item : found->second) {
+            auto acquire = [&](Resource capture) {
+                auto path = callablePath(e->type, item.fields);
+                if (!path)
+                    fail(e->loc, "E_RESOURCE_CAPTURE: result hides a produced closure");
+                auto id = static_cast<Id>(resources.size());
+                capture.loc = e->loc;
+                if (capture.borrowedFrom) {
+                    localBorrows[holder(capture.borrowedFrom)].push_back(id);
+                } else {
+                    capture.identity = id;
+                }
+                resources.push_back(std::move(capture));
+                event(Action::Acquire, id, e, "closure from callback");
+                result.push_back({id, *path});
+            };
+            if (item.owner == &fn) {
+                if (auto it = closureValues.find(item.lambda); it != closureValues.end())
+                    for (auto& ref : it->second)
+                        acquire(resources[ref.id]);
+                continue;
+            }
+            const auto& producer = item.owner->contract;
+            if (!producer)
+                continue;
+            auto captures = producer->captures.find(item.lambda);
+            if (captures == producer->captures.end())
+                continue;
+            std::set<Id> seen;
+            for (auto& field : captures->second) {
+                if (!seen.insert(field.resource).second)
+                    continue;
+                // During replay the caller has already checked each loan.
+                // The generic body sees a copyable shared reference or a
+                // non-copyable token for an owner or exclusive reference.
+                if (instantiation && field.storage == read)
+                    continue;
+                if (!instantiation && field.storage != own)
+                    fail(e->loc, "E_RESOURCE_CAPTURE: missing source of a produced closure borrow");
+                Resource capture{e->loc, own, item.owner->name()};
+                capture.invocation = field.invocation;
+                acquire(std::move(capture));
+            }
         }
     }
 
@@ -1190,6 +1265,8 @@ class Ownership {
         }
         if (!transfer.results.empty()) flow.calls.push_back(std::move(transfer));
         merge(result, action.result);
+        if (!returnsClosure)
+            createdClosures(e, result);
         if (returnsClosure) {
             for (auto& output : receiver->contract->closureResults) {
                 auto acquire = [&](Resource capture) {
@@ -1588,9 +1665,10 @@ class Ownership {
     }
 
 public:
-    Ownership(const Function& f, OwnerFlow& owners, const LocalResults& results)
+    Ownership(const Function& f, OwnerFlow& owners, const LocalResults& results,
+              const CallbackCreations* context = nullptr)
         : fn(f), contract(*owners.contract), flow(owners), locals(results),
-          trackOwners(resourceType(f.sig->output)) {}
+          trackOwners(resourceType(f.sig->output)), instantiation(context) {}
     void check(bool onlyAliases) {
         for (auto& c : fn.clauses) {
             State state;
@@ -1657,8 +1735,29 @@ std::optional<size_t> directInput(const Function& f) {
 }
 } // namespace
 
+void checkCallbackResults(const Function& f, const LocalResults& locals) {
+    if (!f.callbacks)
+        return;
+    for (const auto& [_, context] : f.callbacks->instantiated) {
+        bool needed = std::ranges::any_of(context, [](const auto& site) {
+            return std::ranges::any_of(site.second, [](const CallbackCreation& item) {
+                const auto& source = item.owner->contract;
+                return source && source->captures.contains(item.lambda);
+            });
+        });
+        if (needed) {
+            // Reuse branch, alias, return and exception checks. No event or
+            // cleanup from one instantiation is published for other callers.
+            OwnerFlow flow{std::make_shared<FunctionContract>()};
+            flow.contract->callbacks = f.callbacks;
+            Ownership(f, flow, locals, &context).check(false);
+        }
+    }
+}
+
 void checkOwnership(const Function& f, OwnerFlow& flow, const LocalResults& locals) {
     bool relevant = containsHandle(f.sig->output) || std::ranges::any_of(f.sig->inputs, containsHandle);
+    relevant |= f.callbacks && !f.callbacks->created.empty();
     walk(f.clauses, [&](const Node& e) {
         relevant |=
             e->module == "ebi_mem" || e->module == "ebi_heap" || containsHandle(e->type) ||
