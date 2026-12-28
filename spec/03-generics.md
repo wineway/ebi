@@ -91,7 +91,9 @@ In `ap(M(fun((A) -> B)), M(A))`, a callback nested inside a constructor can dete
 
 The [steps of a `maybe` block](02-types.md#conditional-match) use the same named operations as explicit calls. Register `-behaviour(monad, [result/1]).` with checked `pure/1` and `bind/2` definitions. A refutable step additionally requires an exported, checked `fail/1` for that constructor. A combined `monad_fail` interface can declare all three. In a generic function the compiler infers the additional operation and records the requirement in its checked interface. Forwarding propagates this requirement through the selected constructor. A concrete call checks the implementation before specializing the body.
 
-Specialize the known constructor, operation, callback target, and captured values wherever possible. This applies to custom implementations and derived operations as well as standard instances. A known call needs no runtime dictionary or dynamic dispatch. Preserve the instance’s own work, including effects of explicit `pure`, failure translation, and repeated calls. Compare each lowering with a direct implementation of those same operations.
+Resolve the [input and callback permissions](07-functions-effects.md#permission-inference) for each instance. A generic signature can serve a reader, writer and consumer of the same payload type in one program. Keep their calling conventions separate in the specialization key. A fixed `borrow(A)` cannot become a consuming parameter through substitution.
+
+Specialize the known constructor, operation, callback target, and captured values wherever possible. This applies to custom implementations and derived operations as well as standard instances. A known call needs no runtime dictionary or dynamic dispatch. Preserve the instance’s own work, including effects of explicit `pure`, failure translation, and repeated calls. Compare each lowering with a direct implementation of those same operations. Check runtime events, calls, optimized IR and machine code under the same target options. The comparison includes explicit calls, derived operations, statement and field binds, and ordinary values in a Monad block. A plain step contributes only its own evaluation, match or reconstruction.
 
 The compiler may share a branch operation for a `case`, a `maybe` block and a statically selected `bind/2`. It must first establish that the successful pattern covers its entire alternative, the continuation runs exactly once there, and every other alternative passes through unchanged without calling it. Evaluate arguments in source order, including construction of the callback on a failure path. Preserve all effects, exceptions and cleanup. A callback count bound or a matching type alone cannot establish this behavior.
 
@@ -178,7 +180,7 @@ An implementation may request [proofs of the collecting operation](09-proof-eras
 
 ## Expansion does not transfer unique fields
 
-An unannotated generic input follows [permission inference](07-functions-effects.md#permission-polymorphism-in-v2). For example, `id(X) -> X` requires ownership when the result owns a resource. Its caller must hold that resource and loses the old binding on entry. A fixed `borrow(A)` cannot supply an owner. Tuple expansion has a separate aggregate contract. Use an explicit transfer for an owning expansion.
+An unannotated generic input follows [permission inference](07-functions-effects.md#permission-inference). For example, `id(X) -> X` requires ownership when the result owns a resource. Its caller must hold that resource and loses the old binding on entry. A fixed `borrow(A)` cannot supply an owner. Tuple expansion has a separate aggregate contract. Use an explicit transfer for an owning expansion.
 
 ```erlang
 -spec all_owned(unique(ebi:tuple_map(result, Ts))) -> result(Ts).

@@ -2,7 +2,7 @@
 
 [Specification](README.md) · [Previous — Regions and processes](06-regions.md) · [Next — Dependent types](08-dependent-types.md)
 
-This chapter draws on `approved-plan.md`, lines 81–106, 277–289, 594–620, 1089–1122, 1136, 1254–1327, 1551–1556, 1713, and 1735–1736. V1 uses fixed callback permissions. V2.1 sets the acceptance criteria for total functions and callback evidence. V2 introduces permission polymorphism separately. Its public syntax remains undecided.
+This chapter draws on `approved-plan.md`, lines 81–106, 277–289, 594–620, 1089–1122, 1136, 1254–1327, 1551–1556, 1713, and 1735–1736. V2.1 sets the acceptance criteria for total functions and callback evidence. Fixed signatures, inferred permission requirements and invocation bounds are checked separately.
 
 `stack:hint/1` records `region` on the original construction. It preserves the effects of evaluation, reservation, errors, and cleanup without adding a dispatch or suspension point. `heap:new`, `heap:alloc`, `heap:zalloc`, `arena:alloc`, and `arena:zalloc` have the effects of their corresponding resource operations. Placement at one site cannot establish that a whole function performs no allocations.
 
@@ -106,11 +106,26 @@ Preserve provenance through named and anonymous functions, function values in co
 
 For unresolved dynamic targets, control-flow joins, and recursive groups, use only a contract that every possible target supports. If trustworthy evidence is missing, require a verifiable declaration or a rewrite. Whether the caller later uses `B` cannot establish permissions.
 
-### Permission polymorphism in V2
+<a id="permission-polymorphism-in-v2"></a>
+
+### Permission inference
+
+An invocation needs access to the callable itself as well as to its arguments. In `run(F) -> F()`, infer access from [what the body does with its captures](05-ownership.md#closure-captures). A reader requires a shared loan, a writer requires an exclusive loan and a consumer takes the environment. An owning reader can therefore be called more than once. A function that only forwards `F` inherits the receiving contract.
+
+In `keep(F) -> {saved,F}`, the call count is zero. Returning a non-copyable closure transfers its storage obligations and invalidates the caller's old holder. A borrowed receiver cannot pass that closure to `keep/1`. Follow later applications through the new field. If a callback produces another closure, check the returned closure independently, including uses inside a generic receiver. For `apply_to(F,G) -> F(G)`, a bound of one call on `F` gives no bound on `G` without the contract of `F`.
 
 Infer the minimum permissions at unannotated generic inputs and callback payloads from checked operations. Each position has its own variable. Matching value types alone place no equality constraint on these permissions. Keep explicit modes fixed and the default on a concrete resource parameter read-only. Follow aliases, fields, branch alternatives, calls and owned results. Recheck each selected combination against the actual caller's permissions, the order of operations and cleanup. Reject an unresolved or conflicting requirement.
 
-For example, a generic `bind(Input,K)` may require shared access, exclusive access or ownership according to how `K(X)` uses the successful payload. If the failure arm also returns a resource from `Input`, the enclosing function needs ownership even when `K` only reads `X`. On success it cleans up the retained payload. On failure it delivers the other owner and skips `K`. Passing an owned argument never by itself requires a transfer.
+For `bind({ok,X},K) -> K(X)` and `bind({error,E},_) -> {error,E}`, assume both alternatives are possible on entry. The following requirements apply whether the callback is named or anonymous.
+
+| Successful callback | Error payload | Minimum input permission | Successful payload permission |
+|---|---|---|---|
+| Reads `X` | atom | `borrow` | `borrow` |
+| Writes and retains `X` | atom | `borrow_mut` | `borrow_mut` |
+| Consumes or returns `X` as an owner | atom | `unique` | `unique` |
+| Reads `X` | owner delivered with the error | `unique` | `borrow` |
+
+In the last case the function must be able to deliver the error owner. On success it cleans up the retained `X`. On failure it delivers the error owner and skips `K`. A generic `pure(X) -> {ok,X}` that returns an owner also takes ownership of its input. A callback may consume a fresh argument on each invocation. Only consumption of the same captured value constrains subsequent invocations of that closure.
 
 Include the source and destination of generic requirements in checked interfaces. Specialize by data type and callback permission convention and recheck the body of the selected instance. The same rules apply to an ordinary higher-order definition, a selected behaviour operation and a derived definition.
 

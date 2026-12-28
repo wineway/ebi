@@ -38,6 +38,15 @@ ctest --preset clang -R '^(module_contracts|interface_encoding|llvm_module_contr
 
 The [initialization tests](initialization.py) check which handler sees a failed match. The [typed-cell host](heap_updates/cell_select_native.cpp) counts scrutinee loads, selected writes and releases. The [resumption host](llvm_catch/driver.cpp) checks the same failure before and after a message wait, including a second wait in the handler.
 
+## Record versions, Monad steps and callback permissions
+
+The [two runnable examples](../docs/heap-updates.md#run-the-record-examples) are also part of `standalone`. Rebuild in an empty output directory and replay the same build with `--verify-only` to check the original handoff reports, LLVM artifacts and executables. Run the focused suite with the native runtime enabled.
+
+```sh
+ctest --preset native --no-tests=error --output-on-failure --parallel 4 \
+    -R '^(record_partial_move|monad_maybe|callback_forwarding|payload_permissions|closure_permissions|llvm_(record_partial_move|record_flow|record_paths|handoffs|cells|monad_maybe|retry_field|captures|payload_permissions|callback_timing)|standalone)$'
+```
+
 [Record versions](record_partial_move.py) check the source field, old aliases, disjoint projections, permissions and loan lifetimes. The [native test](llvm_record_partial_move.py) compares direct field operations, explicit reconstruction and `R := R#r{t = f(R#r.t)}` at O0–O3. It compares IR before and after optimization, allowing different cell metadata IDs, and requires identical object bytes for these programs. The [host](llvm_record_partial_move.cpp) checks result slots, quota reuse, payload copies and releases, including failures before and after handoff. Run both with `ctest --preset native --output-on-failure -R '^(llvm_)?record_partial_move$'`.
 
 [Monad matching](monad_maybe.py) checks joint selection, lexical versions, field binding, name shadowing, coverage, generic specialization and interface replay. [Native continuations](llvm_monad_maybe.py) compare statement and field syntax with explicit bind and direct implementations that forward, rewrite or retry a failure. The [host](llvm_monad_maybe.cpp) injects allocation faults at each event and checks evaluation order, returned status, untouched output slots and cleanup. O2 and O3 also compare optimized IR and machine instructions with and without optional inlining.
@@ -49,6 +58,10 @@ The [initialization tests](initialization.py) check which handler sees a failed 
 [Conditional ownership](llvm_record_paths.py) runs [branches and ordinary conditional matches](record_moves/paths.ebi). A result can carry a rebuilt record out of a block. The [host](llvm_record_paths.cpp) checks allocation identities, snapshots, quota reuse, exceptions in `after` and cancellation of undelivered results.
 
 [Callback forwarding](callback_forwarding.py) checks inferred call counts through generic operations, aliases, returned tuples and deferred calls. It rechecks a packaged generic definition against concrete implementations, including implementations that omit a required `once` annotation.
+
+[Capture permissions](closure_permissions.py) cover local readers and writers, ownership acquired at creation, discarded callbacks, repeated calls, borrowed aliases, closure factories and use after a transfer through an intermediate receiver. The [capture host](llvm_captures.cpp) checks physical storage and cleanup for both [local and reimported calls](llvm_captures.py). [Generic requirements](payload_permissions.py) distinguish inputs by field, tag and arity. They include both explicit restrictions and inferred modes.
+
+[Callback timing](llvm_callback_timing.py) compares eager and delayed computations, including skipped and repeated execution. [Payload tests](llvm_payload_permissions.py) check consuming and borrowing callbacks, pattern mismatches and errors carrying an owner. [Internal retry](llvm_retry_field.py) follows two cells through successful, failed and exceptional paths, including `after`. Compare the [instance-specific costs](monad_costs.py) in `costs.json` in the individual output directories under `build/native/retry-field-evidence` and `build/native/monad-maybe-evidence`. Counts include each instance's own computations and cleanup.
 
 [Resource payloads and callbacks](record_moves/payload.ebi) exercise distinct error owners, literal `false`, successive transfers and a statically known callback in a separate checked package. The test changes ownership and call-count summaries and checks that consumers reject the altered package. [Cell audits](llvm_cells.py) also replace a specialized call path with another occurrence of precisely the same source operation.
 

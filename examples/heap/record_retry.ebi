@@ -1,0 +1,40 @@
+-module(record_retry).
+-export([main/0, run/2]).
+-type cell() :: ebi_heap:cell(u32()).
+-record(r, {t :: cell(), other :: cell()}).
+
+-spec main() -> u32().
+main() ->
+    {error, pattern_mismatch} = run(false, 82),
+    {error, exhausted} = run(true, 8),
+    {ok, {42, 42}} = run(true, 42),
+    {ok, {82, Value}} = run(true, 82),
+    Value.
+
+-spec run(boolean(), u32()) -> step_result:result({u32(), u32()}).
+run(Enabled, Initial) ->
+    {ok, T} = heap:new(Initial),
+    {ok, Other} = heap:new(Initial),
+    R = #r{t=T, other=Other},
+    maybe
+        true ?= Enabled,
+        R := R#r{t <- attempt(R#r.t, true)},
+        save(R)
+    end.
+
+%% Only the target cell is held across the retry.
+-spec attempt(unique(cell()), boolean()) -> step_result:result(cell()).
+attempt(T, Retry) ->
+    case ebi_heap:load(T) of
+        42 -> step_result:pure(T);
+        N when Retry ->
+            ok = ebi_heap:store(T, N div 2 + 1),
+            attempt(T, false);
+        _ -> {error, exhausted}
+    end.
+
+-spec save(unique(#r{})) -> step_result:result({u32(), u32()}).
+save(#r{t=T, other=Other}) ->
+    Before = ebi_heap:take(Other),
+    After = ebi_heap:take(T),
+    step_result:pure({Before, After}).

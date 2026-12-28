@@ -73,7 +73,7 @@ Remove the final `write` in `assemble/0` and the compiler reports the gap `[2, 3
 
 The compiler can infer `T` from an explicit result type such as `{ok, ebi_heap:cell(u8())} | {error, atom()}` or from an initial value that already has a machine representation. On its own, `heap:new(41)` leaves the width unspecified. Supported scalar types are `u8()` and `u32()`. A [record](../tests/heap_updates/typed_sample.ebi) declared with `-layout(sample, native).` can contain fields of either type. With `tag :: u8()` and `count :: u32()` at offsets 0 and 4, the record costs 8 bytes against the quota. Reads and writes transfer only the meaningful fields, and value comparisons ignore padding. Changing the module, tag, fields, widths, or alignment can invalidate existing interfaces.
 
-When allocating or writing a native record, every reachable branch must use the same declaration. A record with the same name from another module or a hand-written tuple cannot stand in for it, even if field order, widths, and tags match. A read can project fields structurally, but reading a value does not give it a record identity. To [select a value before allocating](../tests/heap_updates/cell_select.ebi), use `case`, `if`, or conditional matching to compute a scalar or a record with a common layout. LLVM merges the fields before performing the outer operation. The native target rejects the merge if the branches leave different cleanup obligations.
+When allocating or writing a native record, every reachable branch must use the same declaration. A record with the same name from another module or a hand-written tuple cannot stand in for it, even if field order, widths, and tags match. A read can project fields structurally, but reading a value does not give it a record identity. To [select a value before allocating](../tests/heap_updates/cell_select.ebi), use `case`, `if`, or conditional matching to compute a scalar or a record with a common layout. LLVM merges the fields before performing the outer operation. A join can retain distinct live owners on different paths. The native target rejects a join when it cannot determine the selected owner and its cleanup.
 
 A `cell` and a `buffer` draw on the same per-process quota for manual allocations. Exceeding the single-object limit takes precedence and returns `{error,system_limit}`. An insufficient remaining quota returns `{error,enomem}`. Evaluation of the initial value, including any side effects, precedes the allocation request. Failed initialization publishes no owner. A failure before commit preserves the previous value. An exception after commit leaves earlier writes in place. Implicit destruction counts as a separate `drop` effect.
 
@@ -88,6 +88,44 @@ A `cell` and a `buffer` draw on the same per-process quota for manual allocation
 - Repeated occurrences of a variable must have equal values at runtime. Generic parameters can stand for the same value, and a mismatch preserves the original type. When passing generic fields in a map, required constant keys match by name or numeric value. Unrelated fields and key order do not affect inference.
 - [Parentheses and unary signs](../tests/heap_updates/maybe_forms.ebi) can appear in the first item of a block. In `case N of _ -> maybe (N) end`, `maybe` is an ordinary call. In `case N of _ -> maybe (N) + 1 end end`, the inner expression is a block. If several parses are valid, the parser favors the ordinary call or operation at the first point where the parses differ. Whitespace has no effect. Use `'maybe'(N)` for an explicit call. The [message ordering example](../tests/heap_updates/maybe_order.ebi) shows how to distinguish forms that return the same value. The [names](../tests/heap_updates/maybe_names.ebi) in `#r.else`, `R#r.end`, and `m:after()` do not affect how the parser pairs block delimiters.
 - Compare the two forms in [`encode/1` and `encode_case/1`](../tests/heap_updates/bindings.ebi). With zero quota they return `{error,enomem}`. With sufficient quota they can write and freeze one byte. A two-byte input returns `{error,bounds}`, runs the destructor once, and restores the quota.
+
+## Run the record examples
+
+With the native compiler and runtime built above, these two commands build standalone executables. Each prints `42`. Open the corresponding `.before.ll`, `.ll` and `.allocation.json` files in the output directory to inspect the generated code and handoffs.
+
+```sh
+build/native/ebi build examples/heap/record_move.ebi -O2 --standalone \
+    --link-runtime build/native/src/runtime/libebi_runtime.a \
+    --emit-llvm --allocation-report -o build/record-move
+build/record-move/record_move.run
+
+build/native/ebi build examples/heap/record_retry.ebi examples/heap/step_result.ebi \
+    examples/laws/monad.ebi -O2 --standalone \
+    --link-runtime build/native/src/runtime/libebi_runtime.a \
+    --emit-llvm --allocation-report -o build/record-retry
+build/record-retry/record_retry.run
+```
+
+[`record_retry:run/2`](../examples/heap/record_retry.ebi) starts with two independent cells containing the same number. The only Monad input is the result of `attempt/2`, used by the field bind. Its named [`step_result`](../examples/heap/step_result.ebi) type also determines how to handle the earlier Boolean pattern.
+
+```erlang
+maybe
+    true ?= Enabled,
+    R := R#r{t <- attempt(R#r.t, true)},
+    save(R)
+end
+```
+
+| Input | Effect | Result |
+|---|---|---|
+| `false, 82` | `fail/1` runs before `attempt/2`. Both cells are dropped. | `{error, pattern_mismatch}` |
+| `true, 8` | The retry sees `5`. The error skips `save/1` and both cells are dropped. | `{error, exhausted}` |
+| `true, 42` | The first attempt succeeds. | `{ok, {42, 42}}` |
+| `true, 82` | The retry reads `42`. Only the target was written. | `{ok, {82, 42}}` |
+
+The caller retains `other` while `attempt/2` is running. On normal return, the continuation takes `other` at creation because `save/1` takes both cells. If `bind/2` skips the continuation, its stored cell still needs cleanup. On success `save/1` takes each cell exactly once and returns their values. See [closure capture rules](../spec/05-ownership.md#closure-captures) and the [retry test](../tests/llvm_retry_field.py) for call counts, exceptions and cleanup order.
+
+**Migrating an ordinary match.** In a block that only uses `?=`, a registered Monad input now selects its instance. `X ?= fetch()` matches the successful payload. To compare the full returned value, bind it with `=` or use `case`. A plain tuple that happens to contain `ok` has no registration. Use a statement for conditional matching or `t <- E` in a version update. The field spelling `t ?= E` is invalid.
 
 ## Native objects and reports
 

@@ -20,7 +20,7 @@ build/native/ebi build tests/variants/abi_roundtrip.ebi -O2 \
 
 In [above/2](../examples/laws/use_laws.ebi), `test(Threshold)` constructs a local function. The Result stores this function and `ap` applies it to the successful input. The native entry takes two integers and writes a Boolean on success. The caller never needs a closure layout. The [worked example](rocq.md#interface-laws) checks both operations and links a C++ host.
 
-Ebi can specialize a named function or a local function with independent captures, including another known callback. When control flow joins two closures from the same expression, each capture follows its own incoming edge. An absent function on a failure alternative cannot be invoked. Unresolved or conflicting targets, resource captures and preserving a closure over a wait remain unsupported. The [execution tests](../tests/llvm_closures.py) check these limits and compare callback construction, invocation order and errors under all four optimization levels.
+Ebi can specialize a named function or a local function with independent captures, including another known callback. When control flow joins two closures from the same expression, each capture follows its own incoming edge. An absent function on a failure alternative cannot be invoked. Distinct local lambdas with compatible non-resource captures can share a join. A selected target and its captures stay in SSA values. A checked static closure can also [borrow or own resources](contracts.md#reading-callback-permissions). The backend still rejects unresolved targets, joins of different closures with resource obligations, and closures that would need to survive a wait. The [execution tests](../tests/llvm_closures.py) check these limits and compare callback construction, invocation order and errors under all four optimization levels.
 
 ## Comparing a bind with ordinary control flow
 
@@ -40,6 +40,12 @@ The compiler checks the actual selected implementation and resolved callback bef
 |---|---|
 | `--no-variant-layout` | Disable local and private variant layouts. A shape with no earlier representation can then be rejected. |
 | `--no-monad-normalization` | Keep the original bind control flow. |
-| `--no-inline` | Keep ordinary native calls out of line. Required specialization of a known callback still takes place. |
+| `--no-inline` | Keep ordinary native calls out of line. Required callback specialization and enabled Monad normalization still take place. |
+
+## Comparing custom instances
+
+The compiler specializes registered operations and statically selected callback targets, including [derived operations](../tests/permissions/higher.ebi) and [a custom state tuple](../tests/variants/journal.ebi). A custom `bind` may skip the continuation, translate its result, or run it multiple times. A [delayed instance](../tests/variants/late.ebi) defers matching and `fail/1` until its job is forced. Specialization must preserve that work and the order of effects. An operation with an unknown target or unsupported representation cannot assume the behavior of a standard Result.
+
+Use an explicit `bind` to check behavior. For the cost comparison, implement the same instance directly, including its failure operations and required cleanup. The [native comparisons](../tests/monad_costs.py) record calls and instruction counts for both sides in `costs.json`. They reject extra call targets or indirect dispatch at every level and compare optimized IR and machine instructions at O2 and O3, with optional inlining enabled and disabled. These measurements apply to the tested programs and target. They do not establish a zero-allocation guarantee for an arbitrary instance.
 
 Run the [registered tests](../tests/README.md#variant-and-verification-tests) with `ctest --preset native -R '^variant_' --output-on-failure`.

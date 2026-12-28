@@ -11,7 +11,7 @@ The runtime manages the lifetimes of ordinary lists, tuples, maps, closures, and
 For an [explicit allocation](10-library.md#placement), initialization facts belong to the object and its current generation. Aliases, borrows, version updates, and handoffs all preserve those facts. A conditional write establishes new facts only on its success path. At a control-flow join, only ranges known to be initialized on every incoming path remain statically known. If static analysis is inconclusive, the runtime must check the range before access. An owner may release a partially initialized standalone buffer. Arena allocations cannot be released individually, frozen, or allowed to escape.
 
 1. On success, `ebi_mem:alloc(N)` returns `{ok,B}`. The type of `B` is automatically `ebi:unique(ebi_mem:buffer())`. Failure creates no owner.
-2. **Resource parameters are read-only by default.** Declare `borrow_mut(T)` for writes and `unique(T)` to take ownership. The caller passes the value directly. The checked parameter determines whether the call borrows the value or transfers ownership.
+2. **A concrete resource parameter defaults to read-only.** Declare `borrow_mut(T)` for writes and `unique(T)` to take ownership. For a generic input or anonymous callback, apply [permission inference](07-functions-effects.md#permission-inference). The caller passes the value directly. The checked parameter determines whether the call borrows the value or transfers ownership.
 3. **The compiler can infer ownership of a standalone resource in a result.** The resource in `buffer()` or `{ok, buffer()}` needs no explicit `unique`. Every path that returns the resource must establish its origin and ownership. The caller takes ownership on success.
 4. Both normal and exceptional exits automatically destroy resources still owned by the exiting scope. The full-expression rules below govern cleanup of temporary results that are not retained. No `-auto_free` declaration is needed.
 5. `ebi_mem:free(B)` releases a resource early, consumes the ownership associated with the binding, and cancels implicit destruction on that path. Release is forbidden while any borrow remains active.
@@ -25,7 +25,7 @@ For an [explicit allocation](10-library.md#placement), initialization facts belo
 | Checked read-only view in a result | Preserve the source parameter, range, and permissions so they remain traceable | Outlive any possible source or act as an owner |
 | `local(T)` and `once(F)` | Limit the region lifetime and the number of calls, respectively | Infer write or disposal rights from locality or call count |
 
-Resolve aliases by binding identity first, then determine permissions by position. The definition, caller, last read, pending destructor, and arguments to a specialization cannot increase a parameter's permissions. Even when a private function's data types can be inferred, it needs an explicit signature to write or take ownership. An anonymous function may use an explicit callback contract supplied by its context. Otherwise the same read-only default applies. A permission diagnostic should identify both the parameter and the offending operation.
+Resolve aliases by binding identity first, then determine permissions by position. The definition, caller, last read, pending destructor, and arguments to a specialization cannot increase a parameter's permissions. A named function with fixed resource types needs an explicit signature to write or take ownership. An anonymous function checks its body against any fixed permissions supplied by the context. For an open parameter, infer the least permission sufficient for all reachable paths. A permission diagnostic should identify both the parameter and the offending operation.
 
 ## Three similar functions
 
@@ -66,7 +66,7 @@ discard_owned(_) -> ok.
 pass_owned(X) -> X.
 ```
 
-`_A` is a type variable. Consider each function separately with the same standalone buffer. `duplicate/1` is rejected, `discard/1` leaves ownership with the caller, `discard_owned/1` cleans up once on exit, and `pass_owned/1` returns the original resource. Generic definitions follow the same default permissions. `M(A)`, aggregates, open maps, `term()`, type aliases, and unions cannot hide restricted fields. Reject any widening that would lose a restriction. Moving out a field requires explicit transfer of the enclosing aggregate to the function. A repeated pattern variable imposes a match constraint. Aliasing, destructuring, and reborrowing never duplicate ownership.
+`_A` is a type variable. Consider each function separately with the same standalone buffer. `duplicate/1` is rejected, `discard/1` leaves ownership with the caller, `discard_owned/1` cleans up once on exit, and `pass_owned/1` returns the original resource. A generic input with no operations requires at most a shared borrow. Returning the input as an owner requires ownership even if the signature is `pass(A) -> A`. `M(A)`, aggregates, open maps, `term()`, type aliases, and unions cannot hide restricted fields. Reject any widening that would lose a restriction. Moving a field out of a parameter requires the function to take ownership of the enclosing aggregate. A repeated pattern variable imposes a match constraint. Aliasing, destructuring, and reborrowing never duplicate ownership.
 
 | Capability | Inference and checks |
 |---|---|
@@ -82,7 +82,7 @@ Native objects are also classified by field. Plain Native objects contain no GC 
 
 ## Typed objects and resource versions
 
-`ebi_heap:cell(T)` is a standalone resource private to one process. A successful `alloc` creates one owner. `load` borrows the cell for shared access, `store` borrows it exclusively, and `take` and `free` take ownership. A resource parameter with no mode is read-only. Conflicting access must wait until the borrow ends. Restrictions follow aliases, aggregate fields, closures, and results returned across calls. Consumption invalidates the old name and all its aliases at once. Cross-module handoff uses `-export_ebi`. An external native entry point can return only the ordinary value extracted from the cell.
+`ebi_heap:cell(T)` is a standalone resource private to one process. A successful `alloc` creates one owner. `load` borrows the cell for shared access, `store` borrows it exclusively, and `take` and `free` take ownership. A concrete cell parameter with no mode is read-only. Conflicting access must wait until the borrow ends. Restrictions follow aliases, aggregate fields, closures, and results returned across calls. Consumption invalidates the old name and all its aliases at once. Cross-module handoff uses `-export_ebi`. An external native entry point can return only the ordinary value extracted from the cell.
 
 In the first version, the right-hand side of `C := replace(C,V)` must be a direct call. The callee consumes the old owner on entry and returns a valid owned result on the normal path. The new object may differ from the original. Any identity guarantee requires a separate check of the [target guarantees](11-runtime-interop.md#updates). A version binding itself neither copies, releases, nor freezes the resource and grants no write permission. Reject `C := ebi_heap:store(C,V)` because it would lose an object that is still owned.
 
@@ -90,13 +90,31 @@ For a record with an independently owned field, a version may update that field 
 
 For nested updates such as `X := X#x{r = P#r{t = f(P#r.t)}}`, the binding `P = X#x.r` must identify the corresponding intermediate record in the old version. A different record containing the same cell does not establish this relation. Static sibling projections may be saved before the call. Each retained owner must still be live at its original path when rebuilding. In particular, consuming a sibling in another argument prevents reconstruction.
 
-Evaluate the base once and the arguments in source order. Reserve the field when evaluating its owning argument. Transfer it on call entry and bind the returned owner before rebuilding the record. Only normal completion publishes the new version. After transfer, old aliases of the field and the old record as a whole are invalid, even if the same object returns. Given `Old = R` before transfer, a static read of a disjoint plain field such as `Old#r.other` remains valid. This exception requires a known record tag and field position. It does not extend to a handwritten `element/2`.
+Evaluate the base once and the arguments in source order. Reserve the field when evaluating its owning argument. Transfer it on call entry and bind the returned owner before rebuilding the record. Only normal completion publishes the new version. After transfer, old aliases of the field and the old record as a whole are invalid, even if the same object returns. Given `Old = R` before transfer, a static read of a disjoint plain field such as `Old#r.other` remains valid. For a nested read such as `Old#x.left#r.other`, require a checked record projection at every level. The first difference from the moved path must select a distinct field of the same record. A parent containing a moved field, a resource projection from the stale root, a dynamic index and a handwritten `element/2` all require the operand to be live.
 
 During argument evaluation, the original holder remains responsible for each resource until handoff. If an exception occurs after handoff, the recipient is responsible. Check a conditional mismatch as a normal exit. Each owner carried by the result may be handed off only once. Clean up the remaining local resources in order. The actual transfers on each exit determine which resources remain accessible outside the block. Borrow escape, duplicate cleanup, and restoration of a consumed binding after an exception or mismatch are forbidden.
 
 For an ordinary `{ok, T} ?= E` where both `{ok, T}` and `{error, Bad}` can own resources, the mismatch transfers only the owner in the error alternative. A fallback variable in an exhaustive `case` follows the same narrowing. A refutable ordinary `=` that would lose an owner on mismatch remains invalid. An expression can join distinct owners, or consume an earlier owner on a subset of paths. Only operations safe on every reaching path are permitted after the join.
 
 Checked functions can take an owned record and a statically known callback. For example, `on_t(unique(#r{}), once(fun((unique(cell())) -> cell())))` transfers the field to the callback, then returns the rebuilt record. Each transfer creates a fresh holder. Calling a reusable callback again with the previous result is legal. Reusing the consumed input is an error even when the callback returns the same underlying handle.
+
+A field bind `R := R#r{t <- E}` participates in [selection of the current Monad](02-types.md#conditional-match). Save the other fields before evaluating `E`. When `E` produces an ordinary value, the same record version checks apply immediately. For `M(T)`, evaluate `E` before creating the continuation. If `E` takes the old owner, its subsequent failure cannot restore the old version. A continuation that passes the whole record to `save(unique(#r{}))` needs ownership of both the delivered payload and each retained owner. Only the invoked continuation rebuilds and uses this version. A later retry by the instance must supply valid fresh inputs and respect any limit on invoking the continuation.
+
+Commit pattern bindings and ownership only after the complete pattern succeeds. A failed Monad pattern supplies only `pattern_mismatch` to `fail/1`. Release any undelivered owned fields once, in reverse acquisition order. A borrowed payload stays with its owner. The selected implementation may skip the callback, delay it, or handle the result of `fail/1`.
+
+## Closure captures
+
+Infer storage and invocation separately for every captured resource. Use the binding, the underlying holder and its field path to merge aliases. Take the strongest requirement among reachable uses. Retain existing conflicts, lifetimes and region restrictions.
+
+| Operation in the closure | Minimum capture if the loan lasts long enough | Effect at creation |
+|---|---|---|
+| `ebi_heap:load(C)` | Shared borrow | Other reads may coexist |
+| `ebi_heap:store(C,V)` | Exclusive borrow | Suspend conflicting outer uses until the last use of the closure or a derived alias |
+| `ebi_heap:take(C)`, passing `C` to a consumer or delivering it as an owner | Ownership | Move `C` into the environment and invalidate old aliases immediately |
+
+A returned closure must keep its captures live. When a loan would end too soon, transfer the resource at creation if the creator owns it and there is no conflicting borrow. Otherwise reject the escape. A local nested closure may keep a loan from its enclosing scope when that scope covers all uses. A closure cannot capture an exclusive slice or use a transfer to extend an arena's lifetime.
+
+For example, `make_reader(unique(cell()))` can return `fun() -> ebi_heap:load(C) end`. Its environment owns `C` and supports repeated reads. A function with only a read or write loan on `C` cannot return that reader. The final holder destroys any remaining owned captures, even if the closure was skipped. A closure with an owner or exclusive loan cannot be copied. If any invocation may consume a capture, all aliases of the same closure together may invoke it at most once. Separate invocations of a factory may create distinct closures. Check each result and [the permissions of receivers](07-functions-effects.md#permission-inference) independently.
 
 <a id="exclusive-slice-loans"></a>
 

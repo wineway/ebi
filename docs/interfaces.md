@@ -39,6 +39,10 @@ An entry such as `owner "mid:relay/1" result.2/2[chosen] from argument 1.1/2` me
 
 Rebuild producers and their dependents together when upgrading from summaries without `type-origin-format 1`. Both `--require-interface` and publication alongside a retained dependent need that marker. For example, an older summary could spell the atom `'1'` exactly like the integer `1`. Loading an older package directly rechecks its embedded definitions and compares the complete recomputed contract. A mismatch requires rebuilding from source. The package envelope versions remain unchanged.
 
+Checked callbacks record their source argument and field, where they are forwarded, the upper bound on calls, and how they are stored or returned. The checker also records [payload requirements and closure ownership](contracts.md#reading-callback-permissions). Switching from the second field of `{left,X}` to the second field of `{right,X}` changes the recorded path. Renaming `X` alone preserves it. The consumer rebuilds the concrete callback and resource checks from the package source. Rebuild producers and clients together when their summaries predate these relations.
+
+**Known limitation.** `--require-interface` can miss a change between differently named type constructors with identical expanded shapes, such as `bind_result:result(i32())` and `bind_redirect:result(i32())`. These constructors can dispatch to different implementations. Inspect the selected constructor and rebuild dependents when changing such a result type.
+
 ## Packages and version checks
 
 Both `check` and `build` accept `--emit-interface` and create `<entry-module>.ebii` in the specified output directory. An interface published by `check` alone establishes that the source and contracts passed their checks. A target build may still fail. If the directory already contains that module's native object, ABI report, shared library, or link report, `check --emit-interface` reports `E_OUTPUT_COLLISION`. Use `build --emit-interface` to update them together or choose a different directory.

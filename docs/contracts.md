@@ -144,9 +144,24 @@ main() ->
 
 `discard(B)` takes a read-only borrow, so `B` remains valid after the call. `pass_owned(B)` takes ownership of the buffer and returns that same buffer. The report shows `result inferred unique from argument 1`. If you replace `discard(B)` with `discard_owned(B)`, the call consumes the original binding and the next line triggers `E_USE_AFTER_MOVE`.
 
-The constraints `when A :: ebi:copy()`, `ebi:drop()`, and `ebi:send()` require the instance to support copying, cleanup, and sending, respectively. A parameter that takes ownership must declare `unique` explicitly. The compiler checks callback signatures separately from the enclosing function's parameters. For example, `fun((buffer()) -> ok)` allows only a read-only callback. The checker rejects hiding a buffer behind `term()` or substituting a writable callback for a read-only one.
+The constraints `when A :: ebi:copy()`, `ebi:drop()`, and `ebi:send()` require the instance to support copying, cleanup, and sending, respectively. Use `unique` for a fixed resource parameter that takes ownership. A generic `pass(X) -> X` with signature `pass(A) -> A` infers an owning input when the result owns a resource. Explicit modes remain binding. The compiler checks callback signatures separately from the enclosing function's parameters. For example, `fun((buffer()) -> ok)` allows only a read-only callback. The checker rejects hiding a buffer behind `term()` or substituting a writable callback for a read-only one.
 
 [Storage placement](heap-updates.md#placement) determines the initial contents and lifetime. If a buffer has uninitialized gaps when passed to `pass_owned/1`, fill those gaps after the call before freezing the buffer. A buffer from `heap:zalloc(N)` is immediately readable. A buffer from `heap:alloc(N)` starts with an empty set of initialized bytes.
+
+## Reading callback permissions
+
+The [record retry example](heap-updates.md#run-the-record-examples) uses an ordinary generic `bind/2` signature. To see why one operation can serve different calling conventions, run the checker on the [implementation](../examples/heap/step_result.ebi) together with its caller.
+
+```sh
+build/native/ebi check examples/heap/record_retry.ebi examples/heap/step_result.ebi \
+    examples/laws/monad.ebi --dump-core
+```
+
+- `permission arg1.2/2[ok] -> arg2.call.arg1 dependent` connects the successful payload to the callback argument. For the Result implementation, a callback that reads the cell can borrow the input. A callback that writes it needs an exclusive borrow. A callback that takes it needs ownership. If the error payload must also transfer an owner, the container needs ownership even for a read-only success path.
+- The retry example reports `capture for unique`. A [returned reader](../tests/permissions/captures.ebi) reports `storage=unique` when the closure took ownership at creation. `invoke=borrow` allows repeated reads of that storage. `invoke=unique` limits invocation to once across aliases. A closure that borrows a cell locally lets the enclosing function take the cell after its final use.
+- `maximum calls` bounds calls made by one receiver. A function can retain a closure without calling it. Transferring an owning closure into a returned field invalidates the original holder. Repeatedly calling a factory is valid if each call hands out a distinct owner.
+
+See the [capture examples](../tests/permissions/captures.ebi), [permission tests](../tests/permissions/permissions.ebi) and [interface replay rules](interfaces.md#comparing-a-contract-across-modules).
 
 ## Checking region origins
 
@@ -176,5 +191,5 @@ Here `byte()` denotes the integer range `0..255`. The current Linux x86-64 targe
 After building with the `clang` preset, run the following command from the project root.
 
 ```sh
-ctest --preset clang -R '^(callbacks|effects|effect_resources|effect_purity|effect_interfaces|generic_resources|specialize|contracts|interfaces)$'
+ctest --preset clang -R '^(callbacks|effects|effect_resources|effect_purity|effect_interfaces|generic_resources|specialize|contracts|interfaces|callback_forwarding|closure_permissions|payload_permissions)$'
 ```
