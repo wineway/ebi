@@ -240,7 +240,8 @@ llvm::json::Array countSites(const llvm::Module& module) {
             stores += llvm::isa<llvm::StoreInst>(instruction);
             fp += instruction.getOpcode() == llvm::Instruction::FMul ||
                   instruction.getOpcode() == llvm::Instruction::FAdd ||
-                  instruction.getOpcode() == llvm::Instruction::FSub;
+                  instruction.getOpcode() == llvm::Instruction::FSub ||
+                  instruction.getOpcode() == llvm::Instruction::FDiv;
         }
         functions.push_back(llvm::json::Object{{"symbol", function.getName().str()},
                                                {"instructions", instructions},

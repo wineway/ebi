@@ -30,7 +30,13 @@ Value Emitter::arithmetic(const std::string& op, const Value& lhs, const Value& 
             result = b.CreateFSub(lhs.data, rhs.data);
         else if (op == "*")
             result = b.CreateFMul(lhs.data, rhs.data);
-        else
+        else if (op == "/") {
+            // Ordered comparison rejects either sign of zero. Keep the
+            // declared precision throughout, including for subnormal results.
+            auto* zero = llvm::ConstantFP::get(rhs.data->getType(), 0.0);
+            require(b.CreateFCmpONE(rhs.data, zero), BadArithmetic);
+            result = b.CreateFDiv(lhs.data, rhs.data);
+        } else
             reject(loc, "unsupported floating operation " + op);
         // No contract/reassoc flags. Check every rounding point independently.
         require(finite(result), BadArithmetic);

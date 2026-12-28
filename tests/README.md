@@ -14,6 +14,8 @@ The standard tests cover the frontend, LLVM, and native execution. They include 
 
 [`numeric_comparisons`](numeric_comparisons.py) checks type errors, contextual literals, guard refinements, checked interfaces and preservation of existing outputs after rejection. [`llvm_numeric_comparisons`](llvm_numeric_comparisons.py) exercises same-type comparisons, contextual literals, exact equality across types and explicit conversion at O0–O3. Cases include both operand orders, integer limits, adjacent floats, signed zero, nested tuples, guard failure and operand evaluation order. Invalid nonfinite inputs must leave the result slot untouched.
 
+[`numeric_division`](numeric_division.py) checks the type of `/` in ordinary expressions, guards and imported calls. [`llvm_numeric_division`](llvm_numeric_division.py) compares binary32 and binary64 quotients with an independent integer calculation at O0–O3. It checks signed zeros, gradual underflow, overflow, evaluation order, failed guards, exception handlers, cleanup and unchanged output slots on failure.
+
 ## Standalone execution
 
 [Process groups](process_groups.cpp) and [compiled process programs](llvm_processes.py) exercise cooperative scheduling in independent concurrent groups. The host records the creating worker, one-time claim, published PID and local order for each process. Tests check overlapping lifetimes, parent and child messages, selective receive, repeated yields, a failed child, quota limits, stale PIDs, nested spawns, cancellation, owner-only cleanup and failure before publication. An idle group cannot take work from another. The standalone comparison repeats the source cases across optimization levels and verifies the fixed ownership and work stealing fields of the link report.

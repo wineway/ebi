@@ -376,6 +376,32 @@ def integer_paths():
                   bad=bad)
 
 
+def division_paths():
+    alloc = "{ok,B}=heap:alloc(2), "
+    read = "{ok,_}=ebi_mem:read(B,0,1),ok"
+    gap = "[0, 1)"
+    for expr in ("1.0 / 0.0", "1.0 / -0.0", "1.0e308 / 0.1", "0.0 / 0.0"):
+        run_check(alloc + f"try {expr}, {read} catch error:badarith->ok end")
+        run_check(alloc + f"try {expr}, ok catch error:badarith->{read} end", bad=gap)
+        run_check(alloc + f"if not ({expr} == 0.0)->{read}; true->ok end")
+        run_check(alloc + f"if true orelse ({expr} == 0.0)->ok; true->{read} end")
+    run_check(alloc + f"case 0.0 / -2.0 =:= -0.0 of true->ok; false->{read} end")
+    run_check(alloc + f"try 7.0 / 2.0, ok catch error:badarith->{read} end")
+    run_check(alloc + f"try X / 2.0, ok catch error:badarith->{read} end",
+              args="X", sig="float()")
+    run_check(alloc + f"try X / 0.5, ok catch error:badarith->{read} end",
+              args="X", sig="float()", bad=gap)
+    for kind, bad in (("f32", gap), ("f64", None)):
+        run_check(alloc + f"try large(), ok catch error:badarith->{read} end",
+                  helpers=f"-spec large() -> {kind}().\nlarge() -> 3.0e38 / 0.25.", bad=bad)
+    # An exception in the left condition skips the rest of the guard.
+    run_check(alloc + f"if (1.0 / X == 0.0) orelse true->ok; true->{read} end",
+              args="X", sig="float()", bad=gap)
+    run_check(alloc + "if (1.0 / X == 0.0) orelse F->ok; "
+              f"true->case F of true->{read}; false->ok end end",
+              args="{X,F}", sig="{float(),boolean()}", bad=gap)
+
+
 def portable_contract():
     raw = root / "newmem.ebi"
     raw.write_text("""-module(newmem).
@@ -447,6 +473,7 @@ with TemporaryDirectory(prefix="ebi-initialization-") as tmp:
     correlated_paths()
     late_constraints()
     integer_paths()
+    division_paths()
     portable_contract()
     runtime_off()
     print("Static initialization, transfers, joins, bounds, portable contracts passed.")

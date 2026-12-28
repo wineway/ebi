@@ -999,8 +999,8 @@ Ty Checker::binary(const Node& e,Env& env,bool pattern) {
 Ty Checker::operation(const Node& e,Env& env,const Ty& hint) {
     auto& op=e->text;
     auto& x=e->args[0];
-    auto format=hint && hint->kind==K::Float && machineFloat(hint) &&
-                (op=="+" || op=="-" || op=="*") ? hint : Ty{};
+    bool arithmetic=op=="+" || op=="-" || op=="*" || op=="/";
+    auto format=arithmetic && hint && hint->kind==K::Float && machineFloat(hint) ? hint : Ty{};
     auto lhs=infer(x,env,format);
     auto integers=range({},{});
     if (e->op==Op::Unary) {
@@ -1039,9 +1039,29 @@ Ty Checker::operation(const Node& e,Env& env,const Ty& hint) {
         require(y,rhs,anyList,env);
         return list(op=="++"?unionOf({itemType(lhs),itemType(rhs)}):itemType(lhs));
     }
-    bool generic=op=="+" || op=="-" || op=="*" || op=="/";
-    auto domain=generic ? number() : integers;
-    if (generic && (integerLike(lhs) || integerLike(rhs))) {
+    if (op=="/") {
+        // Unify an inferred parameter with the other operand. Neither a
+        // numeric supertype nor a common ABI width establishes one format.
+        lhs=base(zonk(lhs));
+        rhs=base(zonk(rhs));
+        auto target=lhs->kind==K::Float ? lhs : rhs->kind==K::Float ? rhs : Ty{};
+        auto compatible=[&](const Node& arg,const Ty& type,Env& scope) {
+            if (type->kind==K::Bottom) return true;
+            if (arg->origin && type->kind==K::Any) missingEvidence(arg,ty(K::Float));
+            if (type->kind==K::Meta && target) {
+                require(arg,type,target,scope);
+                return true;
+            }
+            return equal(type,target);
+        };
+        if (!compatible(x,lhs,env) || !compatible(y,rhs,right))
+            fail(e->loc,"E_NUMERIC_FORMAT: / requires two operands of the same floating-point type, got "+
+                 show(lhs)+" and "+show(rhs)+" (use div for integers or convert with ebi_num:checked/2)");
+        if (lhs->kind==K::Bottom || rhs->kind==K::Bottom) return ty(K::Bottom);
+        return target;
+    }
+    auto domain=arithmetic ? number() : integers;
+    if (arithmetic && (integerLike(lhs) || integerLike(rhs))) {
         if (lhs->kind==K::Meta) solutions[lhs->name]=integers;
         if (rhs->kind==K::Meta) solutions[rhs->name]=integers;
     }
@@ -1050,7 +1070,6 @@ Ty Checker::operation(const Node& e,Env& env,const Ty& hint) {
     lhs=base(zonk(lhs));
     rhs=base(zonk(rhs));
     if (lhs->kind==K::Bottom || rhs->kind==K::Bottom) return ty(K::Bottom);
-    if (op=="/") return ty(K::Float);
     if (machineFloat(lhs) || machineFloat(rhs)) {
         if (lhs->kind!=K::Float || !equal(lhs,rhs))
             fail(e->loc,"E_NUMERIC_FORMAT: expected one explicit floating-point format, got "+

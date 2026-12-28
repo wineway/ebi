@@ -100,8 +100,16 @@ struct PatternMatch {
 };
 
 std::optional<Value> scalarBuiltin(const Node& x, const Values& args);
-Value scalarOp(const Node& x, const Values& args);
+struct ScalarResult {
+    Value value;
+    Match badarith;
+};
+ScalarResult scalarOp(const Node& x, const Values& args);
 void assume(State& state, const Node& guard, bool positive);
-Match guards(const Clause& clause, const State& state);
+struct GuardMatch {
+    Match accepted;
+    bool mayFail;
+};
+GuardMatch guards(const Clause& clause, const State& state);
 
 } // namespace ebi::initialization

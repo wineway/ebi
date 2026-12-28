@@ -126,10 +126,12 @@ struct Analysis {
                             input[0] = state.lookup(scrutinee);
                     }
                 }
-                auto accepted = guards(c, path);
+                auto [accepted, mayFail] = guards(c, path);
                 if (accepted == Match::Maybe && c.guards.size() == 1 && c.guards[0].size() == 1) {
                     auto& test = c.guards[0][0];
-                    if (match == Match::Yes) {
+                    // Arithmetic failure skips the guard without establishing
+                    // the negation of its boolean expression.
+                    if (match == Match::Yes && !mayFail) {
                         // A guard can refer to parameters bound by this clause.
                         // Preserve the failed test without exporting those names.
                         State rejected = path;
@@ -377,15 +379,11 @@ struct Analysis {
                 }
             }
             if (x->op == Op::BinaryOp || x->op == Op::Unary) {
-                if (x->text == "div" || x->text == "rem" || x->text == "/") {
-                    auto zero = compare(args.back(), Value::scalar(Extent::known(0)), false);
-                    if (zero != Match::No)
-                        raise(state,
-                              Value::tuple({Value::atom("error"), Value::atom("badarith"), {}}));
-                    if (zero == Match::Yes)
-                        return {};
-                }
-                auto value = scalarOp(x, args);
+                auto [value, failure] = scalarOp(x, args);
+                if (failure != Match::No)
+                    raise(state, Value::tuple({Value::atom("error"), Value::atom("badarith"), {}}));
+                if (failure == Match::Yes)
+                    return {};
                 if (value.kind == Value::Unknown && x->type && subtype(base(x->type), boolean())) {
                     auto yes = state;
                     assume(yes, x, true);
