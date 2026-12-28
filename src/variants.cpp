@@ -1,4 +1,5 @@
 #include "ebi/variants.hpp"
+#include "ebi/contracts.hpp"
 #include "ebi/core.hpp"
 #include "ebi/heap.hpp"
 
@@ -95,6 +96,11 @@ std::optional<VariantShape> variantShape(const Ty& type) {
 
 namespace {
 std::optional<VariantShape> taggedShape(const Ty& type) {
+    // Opaque handles can participate in a private SSA join. They cannot
+    // authorize an ordinary variant projection in the erased program:
+    // the checked resource contract still owns each projection and exit.
+    if (resourceType(type))
+        return {};
     // Leave ordinary atom tests (including boolean guards) alone.
     auto tuple = [](const Ty& t) {
         return t && t->kind == K::Product;

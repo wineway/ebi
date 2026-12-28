@@ -378,6 +378,11 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         direct->module = ref.callback->module;
         direct->text = ref.callback->key.first;
         direct->args.erase(direct->args.begin());
+        // Only the resumable call planner can place live owners in a
+        // checked frame. Expansion alone provides no such storage.
+        if (specialized() && mayWait(direct) && activeContract() &&
+            !activeContract()->events.empty())
+            reject(loc, "cannot preserve a specialized resource callback across suspension");
         // A top-level Apply uses the ordinary call's transfer checks. An
         // expanded caller has already performed its own tail cleanup.
         direct->tail = tailCall && (!specialized() || (terminal && owners.empty()));

@@ -83,7 +83,7 @@ run(X) -> {caller}.
         ("A = F(X), G = F, A", call, "requires a complete statement"),
         ("F(X)", call + " + 1", "requires a complete statement"),
         ("{ok, B} = heap:zalloc(1), A = F(X), ebi_mem:free(B), A", call,
-         "no controlled ABI for fun("),
+         "cannot preserve a specialized resource callback across suspension"),
     ]:
         write(helper, caller)
         unsupported(reason)
