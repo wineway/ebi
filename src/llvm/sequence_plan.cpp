@@ -89,6 +89,7 @@ struct Binding {
 
 struct Uses {
     std::unordered_map<unsigned, Binding> bindings;
+    std::unordered_set<const RuntimeExpr*> arrayInputs;
     std::vector<Site> sums;
     bool valid{true};
 
@@ -118,8 +119,11 @@ struct Uses {
             }
             for (size_t i = 0; i < row.patterns.size(); ++i) {
                 const auto& p = row.patterns[i];
-                if (p && container(p->type) && !equal(p->type, fn.inputs[i]))
-                    valid = false;
+                if (p && container(p->type)) {
+                    if (!equal(p->type, fn.inputs[i]))
+                        valid = false;
+                    arrayInputs.insert(p.get());
+                }
             }
         }
         clauses(fn.clauses);
@@ -350,7 +354,8 @@ class Analysis {
                                             (n->text == "from_tuple" && n->args.size() == 1));
     }
 
-    bool eligible(const std::string& owner, const Uses& uses, const SequenceChain& chain) {
+    bool eligible(const std::string& owner, const RuntimeFunction& fn, const Uses& uses,
+                  const SequenceChain& chain) {
         const auto& [map, filter, sum] = chain;
         const auto& input = map->args[1];
         if (!container(input->type) || !container(map->type) || !container(filter->type, true) ||
@@ -360,9 +365,18 @@ class Analysis {
         const auto& mapped = map->type->args;
         const auto& kept = filter->type->args;
         mpz_class count;
+        if (!number(source[0], count)) {
+            // For varying lengths require the original indexed parameter.
+            // Staging can handle other expressions with a checked extent.
+            auto bound = nativeSequenceBound(source[0], fn, bits);
+            if (!bound || !input->binding ||
+                !uses.arrayInputs.contains(uses.bindings.at(input->binding).first))
+                return false;
+            count = bound->capacity;
+        }
         auto from = domain(source[1], bits);
         auto to = domain(mapped[1], bits);
-        if (!from || !to || !number(source[0], count) || count < 0 ||
+        if (!from || !to || count < 0 ||
             count * std::max(from->stride, to->stride) >= (mpz_class(1) << bits) ||
             !equal(source[0], mapped[0]) || !equal(mapped[0], kept[0]) ||
             !equal(mapped[1], kept[1]))
@@ -408,12 +422,29 @@ public:
             if (!filter)
                 continue;
             auto map = uses.producer(filter->args[1], site, "map");
-            if (map && eligible(owner, uses, {map, filter, sum}))
+            if (map && eligible(owner, fn, uses, {map, filter, sum}))
                 out.push_back({map, filter, sum});
         }
     }
 };
 } // namespace
+
+std::optional<SequenceBound> nativeSequenceBound(const Ty& length, const RuntimeFunction& fn,
+                                                 unsigned wordBits) {
+    auto bound = sequenceBound(length, fn.inputs, wordBits);
+    if (!bound || !fn.contract || fn.contract->inputs.size() != fn.inputs.size())
+        return {};
+    // This profile uses explicit, retained operands only. Never take a
+    // scalar bound from an erased argument or a stale implicit signature.
+    for (size_t i = 0; i < fn.inputs.size(); ++i)
+        if (!fn.inputs[i] || !equal(fn.inputs[i], fn.contract->inputs[i].type))
+            return {};
+    const auto& witness = fn.contract->inputs[bound->parameter];
+    if (witness.permission != Permission::Value || witness.explicitMode || witness.once ||
+        witness.local || !domain(witness.type->args[1], wordBits))
+        return {};
+    return bound;
+}
 
 std::vector<SequenceChain> sequenceChains(const RuntimeProgram& program) {
     if (program.wordBits != 32 && program.wordBits != 64)

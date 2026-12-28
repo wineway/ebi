@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C03 and D13. Fixed numeric storage, bounds, byte layouts and borrowed result sources."""
+"""C03, C08 and D13. Numeric storage, bounds, byte layouts and borrowed result sources."""
 
 import argparse
 import json
@@ -275,6 +275,25 @@ read(A) -> V=tail(A), ebi_slice:get(V,0).
         require(re.findall(r"\] ref (\w+) -> stages:", main) ==
                 ["fail_filter", "fail_map", "fail_filter", "fail_map", "fail_filter", "log_map"], main)
         require(main.count("-> stages:seen/0") == 9, main)
+    with s.case("varying", "runtime lengths retain their checked bounds after mapping"):
+        s.input("varying.ebi", """-module(varying).
+-export([reduce/2, length/2]).
+-spec reduce(array(N,u8()),ebi:val(N,0..4096)) -> 0..266342400.
+reduce(A,_) ->
+    M = ebi_array:map(fun(X) -> X*X end,A),
+    ebi_vector:sum(ebi_array:filter(fun(X) -> X > 9 end,M)).
+-spec length(ebi:val(L,1..7),array(L,u8())) -> 0..14.
+length(_,A) ->
+    M = ebi_array:map(fun(X) -> X+1 end,A),
+    V = ebi_array:filter(fun(X) -> X > 9 end,M),
+    ebi_array:length(M) + ebi_vector:length(V).
+""")
+        core = s.run(s.ebi, "check", "varying.ebi", "--dump-runtime")
+        reduction = runtime_function(core, "varying:reduce/2")
+        for marker in ("array(N, 0..65025)", "filtered(N, 0..65025)", "sum :: 0..266342400"):
+            require(marker in reduction, reduction)
+        sizes = runtime_function(core, "varying:length/2")
+        require(sizes.count("length :: 0..7") == 2, sizes)
     with s.case("boundary", "borrowed result and scalar entry validation"):
         s.input("boundary.ebi", BOUNDARY)
         core = s.run(s.ebi, "check", "boundary.ebi", "--dump-core")
@@ -319,6 +338,24 @@ def negative(s):
          "f(A) -> ebi_array:filter(fun(_) -> true end,A)."),
         ("vector_sum", "type mismatch", "-spec f(array(2,u8())) -> u8(). "
          "f(A) -> ebi_vector:sum(ebi_array:filter(fun(_) -> true end,A))."),
+        ("narrow_sum", "type mismatch", "-spec f(array(N,u8()),ebi:val(N,0..4)) -> 0..260099. "
+         "f(A,_) -> ebi_vector:sum(ebi_array:filter(fun(_) -> true end,ebi_array:map(fun(X)->X*X end,A)))."),
+        ("different_index", "E_ARRAY_OVERFLOW", "-spec f(array(N,u8()),ebi:val(M,0..4)) -> term(). "
+         "f(A,N) -> ebi_array:map(fun(X)->X*X end,A)."),
+        ("same_spelling", "E_ARRAY_OVERFLOW", "-spec f(array(N,u8()),0..4) -> term(). "
+         "f(A,N) -> ebi_array:map(fun(X)->X*X end,A)."),
+        ("branch_index", "E_ARRAY_OVERFLOW",
+         "-spec f(array(N,u8()),boolean(),array(M,u8()),ebi:val(N,0..4)) -> term(). "
+         "f(A,true,_,_) -> ebi_array:map(fun(X)->X*X end,A); "
+         "f(_,false,B,_) -> ebi_array:map(fun(X)->X*X end,B)."),
+        ("negative_bound", "E_INDEX_KIND", "-spec f(array(N,u8()),ebi:val(N,-1..4)) -> term(). "
+         "f(A,_) -> ebi_array:map(fun(X)->X*X end,A)."),
+        ("mapped_stride", "E_ARRAY_OVERFLOW",
+         "-spec f(array(N,u8()),ebi:val(N,0..9223372036854775808)) -> term(). "
+         "f(A,_) -> ebi_array:map(fun(X)->X*X end,A)."),
+        ("private_index", "E_ARRAY_LENGTH", "-spec f(array(M,u8()),ebi:val(N,0..4)) -> integer(). "
+         "f(A,N) -> private(N,A).\n-spec private(ebi:val(T,0..4),array(T,u8())) -> integer(). "
+         "private(_,A) -> ebi_vector:sum(ebi_array:filter(fun(_) -> true end,A))."),
         ("map_unknown", "E_ARRAY_CALLBACK", "-spec f(fun((u8()) -> u8()),array(2,u8())) -> array(2,u8()). "
          "f(F,A) -> ebi_array:map(F,A)."),
         ("zero", "E_ARRAY_BOUNDS", "-spec f(array(0,u8())) -> u8(). f(A) -> ebi_array:get(A,0)."),

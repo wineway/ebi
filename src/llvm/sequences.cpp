@@ -6,21 +6,20 @@
 
 namespace ebi::aot {
 namespace {
-constexpr uint64_t maxSequenceScratch = 32 * 1024;
-
 bool filtered(const Ty& type) {
     return type && type->kind == K::Name && type->module == "ebi_vector" &&
            type->name == "filtered" && type->args.size() == 2;
 }
 
-bool fixedArray(const Ty& type) {
+bool numericArray(const Ty& type) {
     return arrayContainer(type) && type->name == "array" && type->args.size() == 2;
 }
 
-uint64_t capacity(const Ty& type, const Loc& loc) {
-    if ((!fixedArray(type) && !filtered(type)) || type->args.front()->kind != K::Integer)
-        fail(loc, "E_LLVM_UNSUPPORTED: a numeric sequence requires a fixed capacity");
-    auto count = lower(type->args.front());
+uint64_t capacity(const Ty& length, const std::optional<SequenceBound>& bound, const Loc& loc) {
+    if (!bound && length->kind != K::Integer)
+        fail(loc, "E_LLVM_UNSUPPORTED: a numeric sequence requires a fixed capacity or a "
+                  "bounded value parameter with the same length index");
+    auto count = bound ? bound->capacity : lower(length);
     if (!count || *count < 0 || !count->fits_ulong_p())
         fail(loc, "E_LLVM_RANGE: invalid numeric sequence capacity");
     return count->get_ui();
@@ -104,20 +103,35 @@ Value Emitter::numericSequence(const RuntimeNode& node, const Values& args) {
         input = &input->fields[1].fields[1];
     }
     if (input && (input->kind != Value::View || !input->data || !input->length ||
-                  (sum && !chain ? !filtered(input->type) : !fixedArray(input->type))))
+                  (sum && !chain ? !filtered(input->type) : !numericArray(input->type))))
         reject(loc, "requires an initialized contiguous numeric sequence");
 
     const auto& layout = sum ? input->type : node->type;
-    const auto count = capacity(layout, loc);
+    if (!numericArray(layout) && !filtered(layout))
+        reject(loc, "expected a numeric sequence layout");
+    const auto& lengthIndex = layout->args.front();
+    const auto bound = nativeSequenceBound(lengthIndex, current->source, program.wordBits);
+    const auto count = capacity(lengthIndex, bound, loc);
     const auto& element = layout->args.back();
     arrayFormat(element, loc);
     auto* cell = storage(element, loc);
-    auto* length = b.getInt64(count);
+    V* length = b.getInt64(count);
+    if (bound) {
+        const auto it = sequenceLengths.find(bound->parameter);
+        if (!input || specialized() || it == sequenceLengths.end() ||
+            it->second->getFunction() != current->function)
+            reject(loc, "numeric sequence length is unavailable in this frame");
+        // Use the live value from the same signature and iteration, including
+        // private calls where the public entry checks do not run.
+        const auto& scalar = current->source.inputs[bound->parameter]->args[1];
+        require(fits({Value::Int, it->second}, scalar, loc), BadArgument);
+        length = b.CreateZExtOrTrunc(it->second, b.getInt64Ty(), "sequence.length");
+    }
     if (input) {
-        if (capacity(input->type, loc) != count)
-            reject(loc, "sequence capacity differs from the input");
-        // Filtered input owns a prefix of its reserved capacity. Fixed
-        // arrays passed by internal callers must match the full extent.
+        if (!equal(input->type->args.front(), lengthIndex))
+            reject(loc, "sequence length index differs from the input");
+        // The retained prefix can be shorter than the original array.
+        // Every array stage must preserve the exact live length.
         require(sum && !chain ? b.CreateICmpULE(input->length, length)
                               : b.CreateICmpEQ(input->length, length),
                 Length);
@@ -141,6 +155,10 @@ Value Emitter::numericSequence(const RuntimeNode& node, const Values& args) {
                               {"value_id", node->valueId},
                               {"capacity", count},
                               {"scratch_bytes", bytes}};
+    if (bound) {
+        report["length_index"] = lengthIndex->name;
+        report["length_parameter"] = bound->parameter + 1;
+    }
     if (chain) {
         report["map_source"] = chain->map->loc.str();
         report["filter_source"] = chain->filter->loc.str();
@@ -243,6 +261,6 @@ Value Emitter::numericSequence(const RuntimeNode& node, const Values& args) {
     b.SetInsertPoint(exit);
     if (sum)
         return unpack(node->type, state, nullptr, loc);
-    return materialized(filter ? static_cast<V*>(state) : length);
+    return materialized(filter ? static_cast<V*>(state) : extent);
 }
 } // namespace ebi::aot

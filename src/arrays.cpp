@@ -142,6 +142,44 @@ std::string arrayFormat(const Ty& element, const Loc& loc) {
     return format;
 }
 
+std::optional<SequenceBound> sequenceBound(const Ty& length, const Types& inputs,
+                                           unsigned wordBits) {
+    if (!length || length->kind != K::Value || length->name.empty() || length->name == "_" ||
+        !length->module.empty() || !length->args.empty() || length->layout ||
+        (wordBits != 32 && wordBits != 64))
+        return {};
+    // Only the resolved signature establishes this fact for every clause.
+    // A same-named local, a guard and an erased premise cannot supply space.
+    bool array = false;
+    std::optional<SequenceBound> result;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& type = inputs[i];
+        if (!type || type->args.size() != 2 || !equal(type->args[0], length))
+            continue;
+        if (arrayContainer(type) && type->name == "array")
+            array = true;
+        if (type->kind != K::Val || type->module != "ebi" || type->name != "val" || type->layout)
+            continue;
+        const auto& scalar = type->args[1];
+        if (!scalar || !simpleInt(scalar) || scalar->layout ||
+            (scalar->kind == K::Range && scalar->args.size() != 2))
+            continue;
+        auto endpoint = [](const Ty& t, mpz_class& value) {
+            return t && t->kind == K::Integer && t->args.empty() && t->module.empty() &&
+                   !t->layout && t->name.size() <= 20 && value.set_str(t->name, 10) == 0 &&
+                   value.get_str() == t->name;
+        };
+        mpz_class lo, hi;
+        if (!endpoint(scalar->kind == K::Integer ? scalar : scalar->args[0], lo) ||
+            !endpoint(scalar->kind == K::Integer ? scalar : scalar->args[1], hi) || lo < 0 ||
+            hi < lo || hi >= (mpz_class(1) << wordBits))
+            continue;
+        if (!result || hi < result->capacity)
+            result = SequenceBound{i, hi};
+    }
+    return array ? result : std::nullopt;
+}
+
 bool arraySubtype(const Ty& source, const Ty& target) {
     if (source->name != target->name)
         return false;
@@ -175,6 +213,13 @@ Ty Checker::arrayBuiltin(const Node& e, Env& env, const Ty& hint) {
             fail(args[i]->loc, "E_ARRAY_BOUNDS: negative index, offset or element count");
         return t;
     };
+    auto limitLength = [&](const Ty& length, mpz_class maximum) {
+        if (!current->sig || current->inferred)
+            return maximum;
+        if (auto bound = sequenceBound(length, current->sig->inputs, program.wordBits))
+            maximum = std::min(maximum, bound->capacity);
+        return maximum;
+    };
 
     if (array && (name == "map" || name == "filter")) {
         arity(2);
@@ -191,7 +236,7 @@ Ty Checker::arrayBuiltin(const Node& e, Env& env, const Ty& hint) {
             fail(args[1]->loc, "E_ARRAY_TYPE: " + name + "/2 requires a fixed array");
         const auto& count = input->args[0];
         const auto& item = input->args[1];
-        auto capacity = maxLength(item, program.wordBits, e->loc);
+        auto capacity = limitLength(count, maxLength(item, program.wordBits, e->loc));
         validateLength(count, item, program.wordBits, e->loc);
         bool predicate = name == "filter";
         Ty expected = predicate ? boolean() : Ty{};
@@ -225,7 +270,9 @@ Ty Checker::arrayBuiltin(const Node& e, Env& env, const Ty& hint) {
         if (!filtered(input))
             fail(args[0]->loc, "E_ARRAY_TYPE: expected the owning sequence produced by filter/2");
         auto& element = input->args.back();
-        auto bound = lower(input->args[0]).value_or(maxLength(element, program.wordBits, e->loc));
+        const auto& count = input->args[0];
+        auto bound =
+            limitLength(count, lower(count).value_or(maxLength(element, program.wordBits, e->loc)));
         if (name == "length")
             return range(0, bound);
         if (name == "at") {
@@ -310,7 +357,7 @@ Ty Checker::arrayBuiltin(const Node& e, Env& env, const Ty& hint) {
     if (fixed)
         validateLength(length, element, program.wordBits, args[0]->loc);
     if (name == "length")
-        return fixed ? length : range(0, maximum);
+        return fixed ? length : range(0, array ? limitLength(length, maximum) : maximum);
 
     bool dynamic = name == "at" || name == "checked_sub" || exclusive || put;
     auto offset = position(1, dynamic);

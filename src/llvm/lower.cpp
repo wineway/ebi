@@ -618,6 +618,7 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
 
 void Emitter::define(Definition& definition) {
     current = &definition;
+    sequenceLengths.clear();
     owners.clear();
     auto& fn = definition.source;
     auto* entry = block("entry");
@@ -705,6 +706,7 @@ void Emitter::loop(const Reduction* proof) {
     b.CreateBr(head);
     b.SetInsertPoint(head);
     loopArgs.clear();
+    sequenceLengths.clear();
     for (unsigned i = contextual ? 2 : 1; i < func->arg_size(); ++i) {
         auto* phi = b.CreatePHI(func->getArg(i)->getType(), 2);
         phi->addIncoming(func->getArg(i), before);
@@ -715,6 +717,9 @@ void Emitter::loop(const Reduction* proof) {
     for (const auto& arg : fn.inputs) {
         auto type = scalarDomain(arg);
         V* data = loopArgs[n++];
+        // Use the current iteration's witness, including on a self tail call.
+        if (arg->kind == K::Val && simpleInt(type))
+            sequenceLengths.emplace(inputs.size(), loopArgs[n - 1]);
         if (writableSlice(arg)) {
             auto* offset = loopArgs[n++];
             auto* length = loopArgs[n++];
@@ -756,6 +761,11 @@ llvm::json::Object Emitter::generate() {
         findWaiters();
     for (auto& [key, function] : definitions)
         define(function);
+    // Keep independently budgeted array and vector scratch in separate
+    // frames. A fused loop with no reserved payload can still be inlined.
+    for (const auto& [function, bytes] : sequenceScratch)
+        if (bytes)
+            function->addFnAttr(llvm::Attribute::NoInline);
     checkTailCycles();
     for (const auto& read : resultReads)
         auditResultRead(read);

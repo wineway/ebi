@@ -1,0 +1,116 @@
+-module(sequences_dynamic).
+-export([selected/2, reversed/2, shared/2, retained/3, squared/3, captured/3, ordered/2,
+         signed/2, rounded/2, separate/4, aligned/3, exchange/5, branch/5, budget/3]).
+-check({[selected/2,shared/2], [pure]}).
+
+-spec square(u8()) -> 0..65025.
+square(X) -> X * X.
+
+-spec above_nine(u16()) -> boolean().
+above_nine(X) -> X > 9.
+
+-spec selected(array(N,u8()), ebi:val(N,0..4096)) -> 0..266342400.
+selected(Data, _) ->
+    Mapped = ebi_array:map(fun square/1, Data),
+    Kept = ebi_array:filter(fun above_nine/1, Mapped),
+    ebi_vector:sum(Kept).
+
+%% Pass the witness before the data and rename the private length index.
+-spec reversed(ebi:val(N,0..4096), array(N,u8())) -> u32().
+reversed(N, Data) -> reduce(N, Data).
+
+-spec reduce(ebi:val(L,0..4096), array(L,u8())) -> u32().
+reduce(_, A) ->
+    ebi_vector:sum(ebi_array:filter(fun(X) -> X > 9 end, ebi_array:map(fun(X) -> X * X end, A))).
+
+-spec shared(array(N,u8()), ebi:val(N,0..4096)) -> u32().
+shared(Data, _) ->
+    Mapped = ebi_array:map(fun square/1, Data),
+    Kept = ebi_array:filter(fun above_nine/1, Mapped),
+    Sum = ebi_vector:sum(Kept),
+    Sum + ebi_array:length(Mapped) + ebi_vector:length(Kept).
+
+-spec retained(array(N,u8()), ebi:val(N,0..4096), integer()) -> {ok,u16()} | {error,bounds}.
+retained(Data, _, I) ->
+    Mapped = ebi_array:map(fun square/1, Data),
+    ebi_vector:at(ebi_array:filter(fun above_nine/1, Mapped), I).
+
+-spec squared(array(N,u8()), ebi:val(N,0..4096), integer()) -> {ok,u16()} | {error,bounds}.
+squared(Data, _, I) -> ebi_array:at(ebi_array:map(fun square/1, Data), I).
+
+-spec captured(array(N,u8()), ebi:val(N,0..4096), u16()) -> u32().
+captured(Data, _, Cut) ->
+    Mapped = ebi_array:map(fun square/1, Data),
+    Kept = ebi_array:filter(fun(X) -> X > Cut end, Mapped),
+    ebi_vector:sum(Kept).
+
+-spec fail_map(u8()) -> u8().
+fail_map(2) -> error(map_second);
+fail_map(X) -> X.
+
+-spec fail_filter(u8()) -> boolean().
+fail_filter(_) -> error(filter_first).
+
+-spec ordered(array(N,u8()), ebi:val(N,0..4096)) -> u32().
+ordered(Data, _) ->
+    Mapped = ebi_array:map(fun fail_map/1, Data),
+    Kept = ebi_array:filter(fun fail_filter/1, Mapped),
+    ebi_vector:sum(Kept).
+
+-spec signed(array(K,u8()), ebi:val(K,u8())) -> i32().
+signed(Data, _) ->
+    Shifted = ebi_array:map(fun(X) -> X - 128 end, Data),
+    Kept = ebi_array:filter(fun(X) -> X < 0 end, Shifted),
+    ebi_vector:sum(Kept).
+
+%% The two f32 stages use the full 32 KiB scratch budget together.
+-spec rounded(array(F,f32()), ebi:val(F,0..4096)) -> f32().
+rounded(Data, _) ->
+    Mapped = ebi_array:map(fun(X) -> X end, Data),
+    Kept = ebi_array:filter(fun(_) -> true end, Mapped),
+    ebi_vector:sum(Kept).
+
+%% A smaller unrelated bound must never limit the first array.
+-spec separate(array(N,u8()), ebi:val(M,0..7), array(M,u8()), ebi:val(N,0..4096)) -> u32().
+separate(A, _, _, _) ->
+    ebi_vector:sum(ebi_array:filter(fun above_nine/1, ebi_array:map(fun square/1, A))).
+
+-spec aligned(array(R,u8()), ebi:val(R,1..4), array(R,u8())) -> u32().
+aligned(_, _, A) ->
+    ebi_vector:sum(ebi_array:filter(fun above_nine/1, ebi_array:map(fun square/1, A))).
+
+%% The second iteration can have a different length from the first.
+-spec exchange(ebi:val(N,0..32), array(N,u8()), ebi:val(M,0..32), array(M,u8()), boolean()) -> u32().
+exchange(_, A, _, _, false) ->
+    ebi_vector:sum(ebi_array:filter(fun above_nine/1, ebi_array:map(fun square/1, A)));
+exchange(N, A, M, B, true) -> exchange(M, B, N, A, false).
+
+%% Each arm must use its own length PHI and capacity in the same native frame.
+-spec branch(ebi:val(T,0..7), array(T,u8()), array(U,u8()), ebi:val(U,0..4096), boolean()) -> u32().
+branch(_, A, B, _, Pick) ->
+    case Pick of
+        true ->
+            MA = ebi_array:map(fun square/1, A),
+            VA = ebi_array:filter(fun above_nine/1, MA),
+            ebi_vector:sum(VA);
+        false ->
+            MB = ebi_array:map(fun square/1, B),
+            VB = ebi_array:filter(fun above_nine/1, MB),
+            ebi_vector:sum(VB)
+    end.
+
+%% The outer retained prefix stays live while the private evaluation runs.
+%% Without fusion, the two frames reserve 32 KiB and 16 KiB respectively.
+-spec budget(ebi:val(N,0..4096), array(N,u16()), array(N,u8())) -> u32().
+budget(N, A, B) ->
+    M = ebi_array:map(fun(X) -> X + 1 end, A),
+    V = ebi_array:filter(fun(X) -> X > 9 end, M),
+    T = inner(N, B),
+    S = ebi_vector:sum(V),
+    S + T.
+
+-spec inner(ebi:val(N,0..4096), array(N,u8())) -> 0..266342400.
+inner(_, A) ->
+    M = ebi_array:map(fun(X) -> X * X end, A),
+    V = ebi_array:filter(fun(X) -> X > 8 end, M),
+    ebi_vector:sum(V).

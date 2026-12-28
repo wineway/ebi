@@ -180,6 +180,7 @@ class Emitter {
     std::map<const RuntimeExpr*, SequenceChain> sequencePlans;
     llvm::json::Array sequenceLoops;
     std::map<llvm::Function*, uint64_t> sequenceScratch;
+    std::map<size_t, llvm::PHINode*> sequenceLengths;
     Definition* current{};
     Block* head{};
     Block* failedGuard{};

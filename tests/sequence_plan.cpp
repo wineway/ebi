@@ -26,6 +26,18 @@ selected(Data) ->
 constexpr std::string_view examples = R"ebi(
 -spec bounded(array(4096,u8())) -> 0..266342400.
 bounded(A) -> ebi_vector:sum(ebi_array:filter(fun keep/1,ebi_array:map(fun amplify/1,A))).
+-spec varying(array(N,u8()),ebi:val(N,0..4096)) -> 0..266342400.
+varying(A,_) ->
+    ebi_vector:sum(ebi_array:filter(fun(X) -> X > 9 end,ebi_array:map(fun(Y) -> Y*Y end,A))).
+-spec first(ebi:val(L,1..16),array(L,u8())) -> u32().
+first(_,A) -> ebi_vector:sum(ebi_array:filter(fun keep/1,ebi_array:map(fun amplify/1,A))).
+-spec unrelated(array(N,u8()),ebi:val(M,0..16)) -> integer().
+unrelated(A,_) ->
+    ebi_vector:sum(ebi_array:filter(fun(_) -> true end,ebi_array:map(fun(Y) -> Y end,A))).
+-spec reused(array(R,u8()),ebi:val(R,0..16)) -> u32().
+reused(A,_) ->
+    M=ebi_array:map(fun amplify/1,A), V=ebi_array:filter(fun keep/1,M),
+    S=ebi_vector:sum(V), S + ebi_vector:length(V).
 -spec twin(array(4,u8())) -> {u32(),u32()}.
 twin(A) ->
     {ebi_vector:sum(ebi_array:filter(fun keep/1,ebi_array:map(fun amplify/1,A))),
@@ -165,8 +177,8 @@ void checkExamples() {
     // Every accepted call must be the original node in the expected function.
     // Matching by textual labels would miss collisions across functions.
     const std::multiset<std::string> expected{
-        "adjacent",    "bounded",  "capacity", "direct",   "empty",  "fill", "local",
-        "max_product", "max_uint", "remote",   "selected", "single", "twin", "twin"};
+        "adjacent", "bounded", "capacity", "direct", "empty", "fill", "local", "max_product",
+        "max_uint", "remote",  "selected", "single", "twin",  "twin", "first", "varying"};
     std::map<const RuntimeExpr*, std::string> calls;
     for (const auto& fn : program.modules.front().functions) {
         RuntimeNodes pending = fn.clauses.front().body;
@@ -328,6 +340,52 @@ void checkNamed() {
     require(sequenceChains(shared).empty(), "deferred a producer shared with another function");
 }
 
+void checkLengthWitness() {
+    auto program = checked(true);
+    auto varying = find(program, "varying");
+    program.modules.resize(1);
+    program.modules.front().functions = {varying};
+    auto& fn = program.modules.front().functions.front();
+    auto& clause = fn.clauses.front();
+    auto sum = copyNode(clause.body.front());
+    auto filter = copyNode(sum->args[0]);
+    auto map = copyNode(filter->args[1]);
+    auto contract = std::make_shared<FunctionContract>(*fn.contract);
+    fn.contract = contract;
+    const auto& length = fn.inputs[0]->args[0];
+    const auto& element = map->type->args[1];
+    auto witness = nativeSequenceBound(length, fn, program.wordBits);
+    require(witness && witness->capacity == 4096 && witness->parameter == 1,
+            "lost checked length witness");
+    Probe probe{program, {map, filter, sum}};
+    probe.check();
+    probe.reject(map->type, withArgs(map->type, {value("M"), element}), "wrong mapped index");
+    probe.reject(filter->type, withArgs(filter->type, {integer(4096), element}),
+                 "capacity substituted for the actual length");
+    probe.reject(sum->type, range(0, 266342399), "short dynamic prefix bound");
+    probe.reject(fn.contract, nullptr, "missing caller contract");
+    probe.reject(contract->inputs[1].permission, Permission::Read, "borrowed length witness");
+    probe.reject(contract->inputs[0].type,
+                 withArgs(fn.inputs[0], {value("M"), fn.inputs[0]->args[1]}),
+                 "stale array contract");
+    auto& scalar = fn.inputs[1];
+    probe.reject(scalar, withArgs(scalar, {length, range(0, 4095)}), "stale scalar contract");
+    for (const auto& replacement : Types{
+             range(0, 4096), withArgs(scalar, {value("M"), range(0, 4096)}),
+             withArgs(scalar, {length, range(-1, 4096)}), withArgs(scalar, {length, range(0, {})}),
+             withArgs(scalar, {length, ty(K::Index, "index", {length}, "ebi")}),
+             withArgs(scalar, {length, ty(K::Range, "u8", {integer(0), integer(4096)}, "ebi")}),
+             withArgs(scalar, {length, ty(K::Range, {}, {integer(0), ty(K::Integer, "4096x")})})}) {
+        auto before = scalar;
+        contract->inputs[1].type = scalar = replacement;
+        require(!nativeSequenceBound(length, fn, program.wordBits) &&
+                    sequenceChains(program).empty(),
+                "accepted a forged length witness");
+        contract->inputs[1].type = scalar = before;
+        probe.check();
+    }
+}
+
 void checkLambdas() {
     auto program = checked(true);
     auto direct = find(program, "direct");
@@ -355,6 +413,7 @@ void checkLambdas() {
 int main() try {
     checkExamples();
     checkNamed();
+    checkLengthWitness();
     checkLambdas();
     std::cout << "PASS checked integer sequence chains\n";
 } catch (const std::exception& e) {

@@ -13,7 +13,36 @@ from llvm_host import Host, check
 
 HERE = Path(__file__).resolve().parent / "placement"
 MODULES = ("sequences", "sequences_errors", "sequences_trace")
+DYNAMIC = "sequences_dynamic"
+QUOTA = "sequence_quota"
 WRAP = ("-Wl,--wrap=ebi_rt_v1_send_atom",)
+
+# Keep the numeric example free of a runtime context. Exercise identical
+# variable-size stages here with a visible reservation and an after block.
+QUOTA_SOURCE = """-module(sequence_quota).
+-export([reserved/2, ordered/2]).
+-spec reserved(array(N,u8()),ebi:val(N,0..4096)) -> u32().
+reserved(A,_) ->
+    {ok,_} = heap:zalloc(3),
+    M = ebi_array:map(fun(X) -> X*X end,A),
+    V = ebi_array:filter(fun(X) -> X>9 end,M),
+    ebi_vector:sum(V).
+-spec second(u8()) -> u8().
+second(2) -> error(map_second);
+second(X) -> X.
+-spec first(u8()) -> boolean().
+first(_) -> error(filter_first).
+-spec ordered(array(N,u8()),ebi:val(N,0..4096)) -> u32().
+ordered(A,_) ->
+    {ok,B} = heap:zalloc(3),
+    try
+        M = ebi_array:map(fun second/1,A),
+        V = ebi_array:filter(fun first/1,M),
+        ebi_vector:sum(V)
+    after
+        ebi_mem:free(B)
+    end.
+"""
 
 
 def function(ir, symbol):
@@ -27,7 +56,7 @@ def audit_stages(symbol, before, rows, dump):
     # erased expressions, including the two producers of a fused reduction.
     calls = re.findall(r"call ebi_(?:array|vector):(map|filter|sum|fill|from_tuple) :: "
                        r".*? value=(\d+) .*? (\S+\.ebi:\d+:\d+)$", dump, re.MULTILINE)
-    sites = {name: (int(value), loc) for name, value, loc in calls}
+    sites = {(name, loc): int(value) for name, value, loc in calls}
     check(len(sites) == len(calls), (symbol, calls))
     scratch = []
     expected_heads = []
@@ -35,13 +64,13 @@ def audit_stages(symbol, before, rows, dump):
         name = row["operation"]
         size = row["scratch_bytes"]
         if name == "map-filter-sum":
-            check(sites.pop("map")[1] == row["map_source"]
-                  and sites.pop("filter")[1] == row["filter_source"], row)
+            check(sites.pop(("map", row["map_source"])) > 0
+                  and sites.pop(("filter", row["filter_source"])) > 0, row)
             name = "sum"
             expected_heads.append("fused")
         elif name != "from_tuple":
             expected_heads.append(name)
-        check(sites.pop(name) == (row["value_id"], row["source"]), row)
+        check(sites.pop((name, row["source"])) == row["value_id"], row)
         if name == "sum":
             check(size == 0, row)
         else:
@@ -81,12 +110,94 @@ def square_chain(name, symbol, rows, body, optimized, capacity, fusion):
               and [r["scratch_bytes"] for r in rows] == [capacity * 2, capacity * 2, 0], rows)
 
 
+def frame_budget(name, symbol, before, optimized, rows, fusion, inline):
+    # The caller retains a 32 KiB selection across a private call. In
+    # staged mode, inlining the private stages would add another 16 KiB.
+    caller = name == "budget/3"
+    reserved = caller or not fusion
+    stride = 4 if caller else 2
+    ops = ["map", "filter", "sum"] if reserved else ["map-filter-sum"]
+    sizes = [4096 * stride, 4096 * stride, 0] if reserved else [0]
+    check([r["operation"] for r in rows] == ops and
+          [r["scratch_bytes"] for r in rows] == sizes, (name, rows))
+    group, = re.findall(rf"^define [^\n]+@{re.escape(symbol)}\([^\n]*\) (#\d+) \{{",
+                        before, re.MULTILINE)
+    attrs, = re.findall(rf"^attributes {group} = (.+)$", before, re.MULTILINE)
+    check(("noinline" in attrs) == (reserved or not inline), (name, attrs))
+    if reserved:
+        machine = function(optimized, symbol)
+        arrays = re.findall(r"alloca \[(\d+) x (\w+)\]", machine)
+        check(arrays == [("4096", f"i{stride * 8}")] * 2, (name, arrays))
+        if caller and (not fusion or not inline):
+            check("@ebi_17_sequences_dynamic_inner_2(" in machine, name)
+
+
+def varying_chain(name, symbol, rows, body, before, optimized, fusion, inline):
+    bounds = {
+        "reduce/2": ("L", 1, 4096), "aligned/3": ("R", 2, 4),
+        "separate/4": ("N", 4, 4096), "exchange/5": ("N", 1, 32),
+        "signed/2": ("K", 2, 255), "rounded/2": ("F", 2, 4096),
+        "budget/3": ("N", 1, 4096), "inner/2": ("N", 1, 4096),
+    }
+    index, param, limit = bounds.get(name, ("N", 2, 4096))
+    # Each traversal uses a live input length or a retained count.
+    if rows:
+        test = r"icmp ult i64 %index\d*, %[-.\w]+"
+        check(len(re.findall(test, body)) == len(rows), (name, rows, body))
+    check(not re.search(r"alloca [^\n]*, i\d+ %|@malloc\(|@ebi_rt_v1_\w*alloc\(", body), name)
+    if name == "branch/5":
+        expected = []
+        for letter, position, size in (("T", 1, 7), ("U", 4, 4096)):
+            stages = ([("map-filter-sum", 0)] if fusion else
+                      [("map", size * 2), ("filter", size * 2), ("sum", 0)])
+            for op, scratch in stages:
+                expected.append((letter, position, size, op, scratch))
+        check([(r["length_index"], r["length_parameter"], r["capacity"], r["operation"],
+                r["scratch_bytes"]) for r in rows] == expected, rows)
+        return
+    for row in rows:
+        check((row["length_index"], row["length_parameter"], row["capacity"])
+              == (index, param, limit), row)
+    if name in ("budget/3", "inner/2"):
+        frame_budget(name, symbol, before, optimized, rows, fusion, inline)
+        return
+    if name == "reduce/2" and f"@{symbol}(" not in optimized:
+        # The private function has one caller. When LLVM removes it, audit
+        # the lowered stages above and the actual inlined computation here.
+        symbol = "ebi_17_sequences_dynamic_reversed_2"
+        caller = function(optimized, symbol)
+        for pattern in (r"load i8,", r"mul .*i16 (%\w+), \1\b", r"icmp ugt i16 .*?, 9\b",
+                        r"add .*i3[23] ", r"store i32 "):
+            check(re.search(pattern, caller), (pattern, caller))
+        check(fusion and inline, name)
+    if name in ("selected/2", "reduce/2", "separate/4", "aligned/3", "exchange/5"):
+        square_chain(name, symbol, rows, body, optimized, limit, fusion)
+        return
+    operations = [r["operation"] for r in rows]
+    if name == "signed/2" and fusion:
+        check(operations == ["map-filter-sum"], rows)
+    elif name in ("signed/2", "shared/2", "captured/3", "ordered/2", "rounded/2"):
+        check(operations == ["map", "filter", "sum"], rows)
+        size = limit * {"signed/2": 1, "ordered/2": 1, "rounded/2": 4}.get(name, 2)
+        check([r["scratch_bytes"] for r in rows] == [size, size, 0], rows)
+    elif name == "retained/3":
+        check(operations == ["map", "filter"], rows)
+    elif name == "squared/3":
+        check(operations == ["map"], rows)
+    else:
+        check(not rows, (name, rows))
+    if name == "rounded/2":
+        check("fadd float" in body and "fadd double" not in body, name)
+    if name == "reversed/2":
+        check("@ebi_17_sequences_dynamic_reduce_2(" in body, body)
+
+
 def audit(batch, module, dump, level, flags):
     abi = json.loads((batch / f"{module}.abi.json").read_bytes())
     fusion = "--no-sequence-fusion" not in flags
     check(abi["sequence_fusion"] == fusion and abi["optimization"] == level
           and abi["variant_options"]["inline"] == ("--no-inline" not in flags), batch)
-    check(abi["resource_context"] == (module == "sequences_trace"), module)
+    check(abi["resource_context"] == (module in ("sequences_trace", QUOTA)), module)
     before = (batch / f"{module}.before.ll").read_text()
     optimized = (batch / f"{module}.ll").read_text()
     functions = {e["symbol"]: e["function"] for e in abi["entries"]}
@@ -98,7 +209,16 @@ def audit(batch, module, dump, level, flags):
         source = dump.split("  function " + qualified + " ")[1].split("\n  function ")[0]
         body = audit_stages(symbol, before, rows, source)
         operations = [r["operation"] for r in rows]
-        if qualified == "sequences_trace:reserved/1":
+        if module == DYNAMIC:
+            varying_chain(name, symbol, rows, body, before, optimized, fusion, "--no-inline" not in flags)
+        elif module == QUOTA and rows:
+            cleanup = "free" if name == "ordered/2" else "drop"
+            expected = (["map-filter-sum"] if fusion and name == "reserved/2"
+                        else ["map", "filter", "sum"])
+            check(operations == expected and "@ebi_rt_v1_alloc(" in body
+                  and f"@ebi_rt_v1_{cleanup}(" in body, qualified)
+            check(all((r["length_parameter"], r["capacity"]) == (2, 4096) for r in rows), rows)
+        elif qualified == "sequences_trace:reserved/1":
             check(operations == (["map-filter-sum"] if fusion else ["map", "filter", "sum"])
                   and "@ebi_rt_v1_alloc(" in body and "@ebi_rt_v1_drop(" in body, qualified)
         elif not fusion or module != "sequences" or name == "shared/1":
@@ -129,13 +249,36 @@ def audit(batch, module, dump, level, flags):
               and all(-(1 << 31) <= n < 0 for n in errors.values()), errors)
     if module == "sequences_trace":
         check("ebi_rt_v1_send_atom" in abi["runtime_imports"] and not abi["receives"], module)
-    if module == "sequences":
+    if module in ("sequences", DYNAMIC):
         # The self-contained ELF must not acquire an undefined libc symbol
         # during instruction selection for a large copy or fill.
         obj = (batch / f"{module}.o").read_bytes()
         check(not abi["runtime_imports"] and b"memcpy\0" not in obj and b"memset\0" not in obj,
               batch)
     return abi
+
+
+def varying(host, driver, out, level, flags):
+    batch = out / DYNAMIC
+    dump = host.run(host.ebi, "build", HERE / f"{DYNAMIC}.ebi", f"-O{level}", *flags,
+                    "--emit-llvm", "--dump-runtime", "-o", batch)
+    abi = audit(batch, DYNAMIC, dump, level, flags)
+    check(any(row["operation"] == "tail loop" and "exchange" in row["function"]
+              for row in abi["operations"]), abi["operations"])
+    charges = out / QUOTA
+    source = out / f"{QUOTA}.ebi"
+    source.write_text(QUOTA_SOURCE)
+    dump = host.run(host.ebi, "build", source, f"-O{level}", *flags,
+                    "--emit-llvm", "--dump-runtime", "-o", charges)
+    charged = audit(charges, QUOTA, dump, level, flags)
+    exe = out / "varying"
+    host.link(exe, driver, batch / f"{DYNAMIC}.o", charges / f"{QUOTA}.o")
+    args = (abi["atoms"]["bounds"], abi["error_atoms"]["map_second"],
+            abi["error_atoms"]["filter_first"], charged["error_atoms"]["map_second"],
+            charged["error_atoms"]["filter_first"])
+    result = host.run(exe, *map(str, args))
+    check(result == "dynamic 5608\n", result)
+    return result
 
 
 def run(host, driver, out, batches, reports, error=None):
@@ -188,7 +331,47 @@ def reject_scratch(host, root):
         out = root / name
         message = host.run(host.ebi, "build", source, "-O3", "-o", out, error=error)
         check("E_LLVM_UNSUPPORTED" in message and not (out / f"{name}.o").exists(), message)
-    print("PASS rejected unbounded and oversized temporaries before publication")
+    for name, spec, body, error in (
+        ("unrelated", "array(N,u8()), ebi:val(M,0..8)",
+         "ebi_vector:length(ebi_array:filter(fun(_) -> true end,A))",
+         "a numeric sequence requires a fixed capacity"),
+        ("combined", "array(N,u8()), ebi:val(N,0..8193)",
+         "B=ebi_array:map(fun(X) -> X*X end,A), V=ebi_array:filter(fun(_) -> true end,B), "
+         "ebi_vector:sum(V) + ebi_array:length(B)",
+         "numeric sequence temporaries exceed 32768 bytes"),
+        ("park", "array(N,u8()), ebi:val(N,0..8)",
+         "B=ebi_array:map(fun(X) -> X*X end,A), erlang:yield(), ebi_array:length(B)",
+         "cannot retain a borrowed raw address across erlang:yield/0"),
+    ):
+        source = root / f"{name}.ebi"
+        source.write_text(f"-module({name}).\n-export([run/2]).\n"
+                          f"-spec run({spec}) -> usize().\nrun(A,_) -> {body}.\n")
+        host.run(host.ebi, "check", source)
+        out = root / name
+        for flags in ((), ("--no-sequence-fusion",)):
+            message = host.run(host.ebi, "build", source, "-O3", *flags, "-o", out, error=error)
+            check("E_LLVM_UNSUPPORTED" in message and not out.exists(), message)
+    # A mandatory higher-order expansion has no local length PHI. The
+    # enclosing frame's identically spelled N belongs to a different array.
+    source = root / "other_frame.ebi"
+    source.write_text("""-module(other_frame).
+-export([run/4]).
+-spec id(u8()) -> u8().
+id(X) -> X.
+-spec read(fun((u8()) -> u8()), ebi:val(N,0..8), array(N,u8())) -> u32().
+read(F, _, A) ->
+    M = ebi_array:map(fun(X) -> F(X) end, A),
+    ebi_vector:sum(ebi_array:filter(fun(X) -> X > 0 end, M)).
+-spec run(ebi:val(N,0..8), array(N,u8()), ebi:val(L,0..8), array(L,u8())) -> u32().
+run(_, _, C, A) -> read(fun id/1, C, A).
+""")
+    host.run(host.ebi, "check", source)
+    out = root / "other_frame"
+    for flags in ((), ("--no-inline", "--no-sequence-fusion")):
+        message = host.run(host.ebi, "build", source, "-O3", *flags, "-o", out,
+                           error="numeric sequence length is unavailable in this frame")
+        check("E_LLVM_UNSUPPORTED" in message and not out.exists(), message)
+    print("PASS rejected unbounded, oversized and escaping temporaries before publication")
 
 
 def check_lifetimes(host, root):
@@ -223,6 +406,8 @@ def execute(host, root):
     check_lifetimes(host, root)
     driver = root / "driver.o"
     host.compile(HERE / "sequences.cpp", driver)
+    dynamic_driver = root / "varying.o"
+    host.compile(HERE / f"{DYNAMIC}.cpp", dynamic_driver)
     reference = None
     for level in range(4):
         modes = [(), ("--no-sequence-fusion",)]
@@ -241,9 +426,10 @@ def execute(host, root):
             trace = run(host, driver, out, batches, reports)
             check(trace.startswith("numeric 90932 88954656\n") and
                   trace.endswith("effects 90963 20\n"), (mode, trace))
-            check(reference is None or trace == reference, (mode, trace))
-            reference = trace
-            print(f"PASS {mode} compared 90963 native calls and 20 delivered messages")
+            varied = varying(host, dynamic_driver, out, level, flags)
+            check(reference is None or (trace, varied) == reference, (mode, trace, varied))
+            reference = trace, varied
+            print(f"PASS {mode} compared 90963 fixed and 5608 varying-length calls and 20 messages")
             if level == 3 and not flags:
                 controls(host, root, driver, batches, reports)
 

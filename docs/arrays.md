@@ -41,7 +41,7 @@ main() ->
     {first(tail(A)),selected(A)}.
 ```
 
-`array(N,A)` has a fixed length. The runtime supplies the length of `slice(A)`, and `slice(N,A)` also carries a length constraint. When multiple parameters in a signature share the same `N`, an ordinary entry point checks that their lengths match. A slice of known length can be passed to `slice(A)`. If a checked function requires equal lengths, passing two dynamic slices alone cannot establish that equality.
+`array(N,A)` has exactly `N` elements. A literal fixes the length at compile time. A named index can vary between calls. The runtime supplies the length of `slice(A)`, and `slice(N,A)` also carries a length constraint. When multiple parameters in a signature share the same `N`, an ordinary entry point checks that their lengths match. A slice of known length can be passed to `slice(A)`. If a checked function requires equal lengths, passing two dynamic slices alone cannot establish that equality.
 
 | Operation | Semantics and checks |
 |---|---|
@@ -73,7 +73,25 @@ Look up `selected/1` in `sequences.abi.json` and find its symbol in `sequence_lo
 
 Fusion requires a single-use chain and known callbacks whose integer operations stay within their proven bounds. Shared intermediate results, captured variables, observable effects, potential exceptions and floating-point reductions retain their stages. In particular, an error during mapping prevents even the first filter callback. A terminal `error(Atom)` reports an exception. The `error_atoms` table distinguishes custom exception codes from the positive codes of returned `{error,Atom}` values.
 
-Native local arrays and filtered prefixes require a fixed capacity. A function can reserve up to 32 KiB for these temporaries. Only the initialized prefix is readable. A recursive loop can continue with its original argument after using a local stage. It cannot carry a view of that stage into a reused frame or save its address across a suspension. These restrictions also apply with `--no-inline`.
+### Varying the length between calls
+
+An explicit scalar parameter can bound the length of an input array. The [varying-length examples](../tests/placement/sequences_dynamic.ebi) include this version of the reduction.
+
+```erlang
+-spec selected(array(N,u8()), ebi:val(N,0..4096)) -> 0..266342400.
+selected(Data, _) ->
+    Mapped = ebi_array:map(fun square/1, Data),
+    Kept = ebi_array:filter(fun above_nine/1, Mapped),
+    ebi_vector:sum(Kept).
+```
+
+Build it with `ebi build tests/placement/sequences_dynamic.ebi -O3 --emit-llvm -o varying`. The host passes the result slot, the data pointer, the array length and the scalar value of `N`. The last two must agree and be at most 4096. Both are checked even though the function head ignores the scalar. A null pointer is valid for length zero. The result is 0 for an empty input, 16 for `0,2,3,4`, and 266342400 for 4096 copies of 255.
+
+The scalar may appear before or after the array. A separate range such as `0..4096` without the shared index cannot supply the bound. In `sequence_loops`, `length_index` identifies the shared index, `length_parameter` gives the position of the scalar starting at 1, and `capacity` gives the upper limit. Mapping visits exactly `N` elements. The filter exposes only the retained prefix. With `--no-sequence-fusion`, each of these steps reserves 8192 bytes for its output, even on a shorter call. The fused loop reserves no array storage.
+
+Native local arrays and filtered prefixes require a fixed capacity. Each native frame has a 32 KiB limit for sequence temporaries, including indexed vectors. Functions that reserve this space keep their own frames. LLVM can still inline a fused reduction that needs no scratch. The compiler rejects excess scratch space before publishing an object. A recursive loop can continue with its original argument after using a local stage. It cannot carry a view of that stage into a reused frame or save its address across a suspension. These restrictions also apply with `--no-inline`.
+
+The checked length must be available in the function that runs the stages. A private function may receive it together with its array. Higher-order calls that require expanding a separate function into the caller currently lack a local length parameter for that expansion. A same-named index in the caller cannot serve as evidence.
 
 ## Borrowing and origins
 
@@ -165,6 +183,6 @@ On Linux x86-64, `out/first_byte.o` provides the native entry point for `first_b
 
 - Numeric views use contiguous little-endian storage. Supported formats are `u8` through `u128`, `i8` through `i128`, `usize`, `isize`, `f32`, and `f64`. Word-sized integers are 64 bits on this target. Read-only covariance requires compatible element ranges and identical formats. A native interface must specify a concrete machine representation.
 - The host must keep the entire range readable throughout its use and ensure that it does not overlap the result slot. The entry point first checks fixed or shared lengths, then checks pointer arithmetic and verifies that all floating-point elements are finite. To round a higher-precision value to `f32`, perform a [checked conversion](numbers.md) first.
-- This native path supports indexing and slicing input views. The full sequence of container construction, mapping, filtering, and variable-length reduction in `window.ebi` is still limited to front-end checks.
+- This native path supports indexing and slicing input views. The [native reductions](#running-a-native-reduction) above also work on bounded inputs. The complete `window.ebi` example still requires front-end checks because it returns locally constructed array storage from `data/0`.
 
 The [array tests](../tests/arrays.py) cover element types, lengths, and bounds. The [buffer borrow tests](../tests/slice_loans.py) cover returns across functions, last uses, and branch cleanup. The [interval comparison](../tests/slice_intervals.py) checks loans against byte sets. The [native write tests](../tests/llvm_mutable_slices.py) check offsets, failure paths and cleanup. The [native ABI tests](../tests/array_abi.py) check 14 machine formats, signed zeros, subnormal numbers, nonfinite values, and length constraints.

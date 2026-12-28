@@ -121,6 +121,14 @@ pair() -> ebi_array:from_tuple({1, 2}).
 
 For a noncopyable element, an operation can lend a reference constrained by its origin or take ownership of the container to extract the element. Writes require an exclusive writable borrow.
 
+### Bounded array lengths at runtime
+
+The length in `array(N, A)` can vary between calls. A parameter such as `ebi:val(N, 0..4096)` in the same signature bounds the array length by 4096. The two parameters can occur in either order. The bound applies only to the same resolved index. An ordinary entry checks the scalar's range and its equality to the supplied length before using the input. A checked call must establish the same relationship.
+
+Use the upper bound for capacity, stride checks and the mathematical range of every prefix sum. Iterate over the actual length. Mapping preserves this length. Filtering exposes only the retained prefix, including when no element passes. Validate the length against capacity before accessing storage. For `u8()` inputs of length at most 4096, the squares fit in `u16()` and any selection of them sums to at most 266342400.
+
+The native implementation may reserve fixed scratch space for the bound. The current limit is 32 KiB across the local sequence temporaries of one native frame, including indexed vector storage. Inlining must preserve this limit. The bound does not authorize an unchecked variable-size stack allocation or a charge against a user reservation. Reject a materialization without a safe capacity or lifetime. Apply the [sequence evaluation rules](10-library.md#evaluation-order-for-sequence-operations) to both fused and staged execution.
+
 ### Writable byte slices
 
 `ebi_slice:checked_sub_mut/3` selects a byte range of a writable independent buffer, an arena buffer or a writable byte slice. Establish a fresh exclusive loan on success. Each range is half open. First check the offset against the parent length, then the count against the remaining length. A valid empty view at the end permits no element access. The entire visible range must already be initialized. A subview can never expose bytes outside its parent. All ordinary `sub/3` and `checked_sub/3` operations yield read-only views.
