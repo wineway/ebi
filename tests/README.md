@@ -20,6 +20,18 @@ The standard tests cover the frontend, LLVM, and native execution. They include 
 ctest --preset clang -R '^(aggregate_types|llvm_aggregate_types|numeric_comparisons|heap_updates)$'
 ```
 
+## Cross-module contracts
+
+[Module contracts](module_contracts.py) compares a local call with qualified and imported calls using source files and checked packages. It checks alias visibility, argument evaluation, immediate and deferred effects, permissions, and owner positions through several modules. Each pair of provider definitions is checked in both directions against a saved summary, a package with replaced definitions, and a directory with a retained consumer.
+
+[Encoding tests](interface_encoding.py) cover unversioned summaries, unknown versions and a rebuild from source. They include the two cases where the old spelling of a quoted atom or a native record can match a different type.
+
+The [native test](llvm_module_contracts.py) builds all four variants at O0 through O3 with the native runtime. The [host](llvm_module_contracts.cpp) checks signed division, exceptional result slots, mutable borrows, transfers, quota failures and cleanup. The test also rejects a rebuild that would switch the returned owner and checks every previous artifact byte for byte.
+
+```sh
+ctest --preset clang -R '^(module_contracts|interface_encoding|llvm_module_contracts|interfaces|effect_interfaces)$'
+```
+
 ## Ordered selection and match failures
 
 [Coverage tests](pattern_coverage.py) compare guards with boolean truth tables, check repeated names, captured variables, restricted failure values and rejected clauses, and distinguish a warning on ordinary partial code from a totality failure. [Native tests](llvm_patterns.py) inspect the first-column dispatch before optimization and run its generated objects at O0 through O3. The input sets include the full signed byte range and the high bit of a 64-bit unsigned integer.

@@ -1,6 +1,7 @@
 #include "ebi/types.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/core.hpp"
+#include "contract_types.hpp"
 #include "map_types.hpp"
 
 #include <algorithm>
@@ -707,12 +708,64 @@ Ty subtract(const Ty& a, const Ty& b) {
     return ty(K::Difference,{}, {a,b});
 }
 
-std::string display(const Types& args,std::string_view sep) {
+std::string contractAtom(const std::string& value) {
+    if (!value.empty() && value[0]>='a' && value[0]<='z' &&
+        std::ranges::all_of(value,[](unsigned char c) {
+            return (c>='a' && c<='z') || (c>='A' && c<='Z') ||
+                   (c>='0' && c<='9') || c=='_' || c=='@';
+        }))
+        return value;
+    std::string text="'";
+    for (unsigned char c : value) {
+        if (c<32 || c==127) {
+            constexpr char hex[]="0123456789abcdef";
+            text+="\\x";
+            text+=hex[c>>4];
+            text+=hex[c&15];
+        } else {
+            if (c=='\'' || c=='\\') text+='\\';
+            text+=static_cast<char>(c);
+        }
+    }
+    return text+"'";
+}
+
+namespace {
+struct TypeText {
+    bool contract;
+    std::string display(const Types& args,std::string_view sep=", ") const;
+    std::string show(const Ty& t) const;
+    std::string body(const Ty& t) const;
+    std::string name(const std::string& value) const {
+        return contract ? contractAtom(value) : value;
+    }
+};
+
+std::string TypeText::display(const Types& args,std::string_view sep) const {
     std::vector<std::string> results;
     for (const auto& x : args) results.push_back(show(x));
     return join(results,sep);
 }
-std::string show(const Ty& t) {
+std::string TypeText::show(const Ty& t) const {
+    if (!contract || !t || !t->layout || t->layout->mode.empty()) return body(t);
+    // The same logical product can have several native representations. A
+    // field refinement changes the read type but leaves storage unchanged.
+    const auto& layout = *t->layout;
+    auto id = name(layout.module) + ":";
+    if (layout.key.second == -1) id += "#" + name(layout.key.first);
+    else id += name(layout.key.first) + "/" + std::to_string(layout.key.second);
+    std::vector<std::string> fields;
+    for (size_t i = 0; i < layout.fieldNames.size(); ++i) {
+        auto field = name(layout.fieldNames[i]);
+        if (i < layout.fieldStorage.size() &&
+            (i+1 >= t->args.size() || !equal(layout.fieldStorage[i],t->args[i+1])))
+            field += " :: " + show(layout.fieldStorage[i]);
+        fields.push_back(std::move(field));
+    }
+    return "layout(" + id + ", " + layout.mode + ", align=" + std::to_string(layout.alignment)
+        + ", " + body(t) + ", fields=[" + join(fields,", ") + "])";
+}
+std::string TypeText::body(const Ty& t) const {
     if (!t) return "?";
     auto& xs = t->args;
     auto call = [&](const std::string& name){return name + "(" + display(xs) + ")";};
@@ -720,19 +773,33 @@ std::string show(const Ty& t) {
     case K::Any: return "term()";
     case K::Bottom: return "none()";
     case K::Atom: return "atom()";
-    case K::Integer: case K::Literal: case K::Var: case K::Value: case K::Meta: case K::Level:
+    case K::Literal: return name(t->name);
+    case K::Integer: case K::Var: case K::Value: case K::Meta: case K::Level:
         return t->name;
     case K::Float: return t->module=="ebi" ? "ebi:" + t->name + "()" : "float()";
     case K::Pid: return "pid()";
     case K::Port: return "port()";
     case K::Reference: return "reference()";
-    case K::Map: return xs.empty() && t->name.empty() ? "map()" : "#{" + display(xs) + "}";
+    case K::Map: {
+        if (xs.empty() && t->name.empty()) return "map()";
+        if (!contract) return "#{" + display(xs) + "}";
+        // A map declaration constrains keys independently of their order.
+        // Do not sort literal writes or fields of a positional product.
+        using Field = std::pair<std::string,std::string>;
+        std::vector<Field> fields;
+        for (auto& f : xs)
+            fields.emplace_back(show(f->args[0])," " + f->name + " " + show(f->args[1]));
+        if (t->name.empty()) std::ranges::stable_sort(fields,{},&Field::first);
+        std::vector<std::string> parts;
+        for (auto& [key,value] : fields) parts.push_back(key+value);
+        return "#{" + join(parts,", ") + "}";
+    }
     case K::Tuple: return "tuple()";
     case K::Product: return "{" + display(xs) + "}";
     case K::Record: {
         std::vector<std::string> fields;
-        for (auto& f : xs) fields.push_back(f->name+" :: "+show(f->args[0]));
-        return "#"+t->name+"{"+join(fields,", ")+"}";
+        for (auto& f : xs) fields.push_back(name(f->name)+" :: "+show(f->args[0]));
+        return "#"+name(t->name)+"{"+join(fields,", ")+"}";
     }
     case K::Binary: return t->name == "empty" ? "<<>>" : "binary()";
     case K::Bits: return "bitstring()";
@@ -744,18 +811,39 @@ std::string show(const Ty& t) {
         return display(xs,"..");
     case K::List: return "[" + show(xs[0]) + "]";
     case K::Nil: return "[]";
-    case K::Cons: return "[" + display(xs," | ") + "]";
+    case K::Cons:
+        // A nonempty spine and a list of a union can both print [A | [A]].
+        return contract ? call("cons") : "[" + display(xs," | ") + "]";
     case K::Fun:
         if (xs.empty()) return "fun()";
         return "fun((" + display(Types(xs.begin(),xs.end()-1)) + ") -> " + show(xs.back()) + ")";
     case K::Difference: return "(" + display(xs," \\ ") + ")";
     case K::Union: return display(xs," | ");
     case K::Hkt: case K::Name: case K::Adt:
-        return call((t->module.empty() ? "" : t->module+":") + t->name);
+        return call((t->module.empty() ? "" : name(t->module)+":") + name(t->name));
     case K::App:
-        return "ebi:app(" + t->module + ":" + t->name + (xs.empty() ? "" : ", "+display(xs)) + ")";
+        return "ebi:app(" + name(t->module) + ":" + name(t->name) + (xs.empty() ? "" : ", "+display(xs)) + ")";
     default: return call("ebi:" + t->name);
     }
+}
+
+} // namespace
+
+std::string display(const Types& args,std::string_view sep) {
+    return TypeText{false}.display(args,sep);
+}
+std::string show(const Ty& t) { return TypeText{false}.show(t); }
+std::string contractType(const Ty& t) { return TypeText{true}.show(t); }
+std::string contractTypes(const Types& args) { return TypeText{true}.display(args); }
+
+std::string expectedAndActual(const Ty& expected, const Ty& actual) {
+    auto want = show(expected), got = show(actual);
+    // The compact runtime form can show two different contracts identically.
+    if (want == got || contains(expected,K::Map) || contains(actual,K::Map)) {
+        want = contractType(expected);
+        got = contractType(actual);
+    }
+    return "expected " + want + ", got " + got;
 }
 
 std::string witness(const Ty& t) {

@@ -4,6 +4,8 @@
 #include "ebi/callbacks.hpp"
 #include "ebi/entry_indices.hpp"
 #include "ebi/generic_resources.hpp"
+#include "contract_types.hpp"
+#include "owner_origins.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -67,7 +69,15 @@ namespace {
 Ty canonical(const Ty& type, bool output, bool fixed = false) {
     if (independent(type) && !fixed)
         return ty(K::Name, output ? "unique" : "borrow", {type}, "ebi");
-    if (!resourceType(type)) return type;
+    // A callback introduces its own input and output positions. An outer
+    // borrow or return convention never changes its transfer contract.
+    if (type->kind == K::Fun && !type->args.empty()) {
+        auto args = type->args;
+        for (size_t i = 0; i < args.size(); ++i)
+            args[i] = canonical(args[i], i + 1 == args.size());
+        return withArgs(type, std::move(args));
+    }
+    if (!resourceType(type) && !contains(type, K::Fun)) return type;
     Types args;
     for (auto& child : type->args)
         args.push_back(canonical(child, output && !named(type, "ebi", "local"),
@@ -192,9 +202,9 @@ std::string normalizedContract(const Function& f) {
     if (!f.contract) return {};
     auto& contract = *f.contract;
     std::vector<std::string> inputs;
-    for (auto& p : contract.inputs) inputs.push_back(show(canonical(p.type, false)));
+    for (auto& p : contract.inputs) inputs.push_back(contractType(canonical(p.type, false)));
     return "contract v" + std::to_string(contract.version) + " (" + join(inputs, ", ") +
-           ") -> " + show(canonical(contract.output.type, true));
+           ") -> " + contractType(canonical(contract.output.type, true));
 }
 
 std::string dumpContract(const Function& f) {
@@ -214,6 +224,7 @@ std::string dumpContract(const Function& f) {
         for (auto& source : contract.resultSources) out << " from " << source;
         out << '\n';
     }
+    for (auto& origin : contract.ownerOrigins) out << "  owner " << origin << '\n';
     if (contract.update) out << dumpUpdate(*contract.update);
     if (contract.validateResult) out << "  ordinary entry validates returned data\n";
     if (contract.directForward)
@@ -239,6 +250,7 @@ void checkContracts(Program& program) {
         for (auto& [key, f] : m.functions)
             validateExport(f);
     auto localSources = localResultSources(program);
+    OwnerFlows flows;
     for (auto f : program.order) {
         auto c = std::make_shared<FunctionContract>();
         for (auto& t : f->sig->inputs) c->inputs.push_back(parameter(t));
@@ -251,8 +263,9 @@ void checkContracts(Program& program) {
         c->pure = f->pure() || f->requirements.contains("pure");
         c->total = f->pure();
         c->mayThrow = c->mayDiverge = !c->total;
+        OwnerFlow flow{c};
         try {
-            checkOwnership(*f, *c, localSources);
+            checkOwnership(*f, flow, localSources);
         } catch (const Error& error) {
             if (!f->instanceOf || f->specialization.requests.empty()) throw;
             fail(f->specialization.requests.front(),
@@ -262,7 +275,9 @@ void checkContracts(Program& program) {
         if (auto it = localSources.labels.find(f); it != localSources.labels.end())
             c->resultSources.insert(it->second.begin(), it->second.end());
         f->contract = std::move(c);
+        if (!flow.results.empty()) flows.emplace(f, std::move(flow));
     }
+    inferOwnerOrigins(flows);
     inferUpdates(program);
 }
 } // namespace ebi

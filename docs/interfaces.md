@@ -29,6 +29,16 @@ Following the [ABI contract](../spec/11-runtime-interop.md), select the `packet_
 - `--require-interface` checks the current definitions against a previous summary. Equivalent ways of spelling a permission produce the same contract. Even if the return type stays the same, changing the origin of an owner, how a callback is retained, or the required permissions can trigger `E_INTERFACE_CONTRACT`. The diagnostic shows the first pair of differing lines side by side.
 - `--dump-core` shows bindings, origins, and permission events. Add `--dump-runtime` to inspect ownership transfers, branches, and exceptional exits.
 
+## Comparing a contract across modules
+
+A [checked call](../spec/11-runtime-interop.md#module-contracts) uses the defining module's signature and private aliases. A local function with the same name and a different arity remains available after an `-import`. A caller can use exported type names and must respect the same type, effect and permission checks through source files and through `.ebii` packages.
+
+For example, changing `-spec take(#{id => byte()}) -> ok.` to `-spec take(#{id := byte()}) -> ok.` rules out callers that pass `#{}`. The reverse change also changes the strict contract. Summary comparison retains these field requirements inside aliases and function types. Reordering distinct map constraints preserves their meaning. Native record identity, field order and storage widths remain significant even when a field's readable values have been narrowed.
+
+An entry such as `owner "mid:relay/1" result.2/2[chosen] from argument 1.1/2` means that the second field of the returned pair tagged `chosen` can carry the first field of argument 1, also a pair. The compiler follows transfers through checked helpers and records every possible source it infers for each result position. A recursive call can contribute several sources. These entries describe ownership already checked in the function body. The native transfer and cleanup checks still run independently.
+
+Rebuild producers and their dependents together when upgrading from summaries without `type-origin-format 1`. Both `--require-interface` and publication alongside a retained dependent need that marker. For example, an older summary could spell the atom `'1'` exactly like the integer `1`. Loading an older package directly rechecks its embedded definitions and compares the complete recomputed contract. A mismatch requires rebuilding from source. The package envelope versions remain unchanged.
+
 ## Packages and version checks
 
 Both `check` and `build` accept `--emit-interface` and create `<entry-module>.ebii` in the specified output directory. An interface published by `check` alone establishes that the source and contracts passed their checks. A target build may still fail. If the directory already contains that module's native object, ABI report, shared library, or link report, `check --emit-interface` reports `E_OUTPUT_COLLISION`. Use `build --emit-interface` to update them together or choose a different directory.

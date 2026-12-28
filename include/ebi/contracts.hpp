@@ -61,6 +61,8 @@ struct FunctionContract {
     std::vector<ParameterContract> inputs;
     ParameterContract output;
     std::set<std::string> resultSources;
+    // Stable correspondence between returned owners and their inputs.
+    std::set<std::string> ownerOrigins;
     // Direct return of an input permits only the independently required
     // destructors, in the order specified here. Verify both after emission.
     std::optional<size_t> directForward;
@@ -87,7 +89,8 @@ std::optional<Signature> memorySignature(const Node& x);
 void checkContracts(Program& program);
 void checkInitialization(Program& program);
 struct LocalResults;
-void checkOwnership(const Function& f, FunctionContract& contract, const LocalResults& locals);
+struct OwnerFlow;
+void checkOwnership(const Function& f, OwnerFlow& flow, const LocalResults& locals);
 std::string normalizedContract(const Function& f);
 std::string dumpContract(const Function& f);
 } // namespace ebi

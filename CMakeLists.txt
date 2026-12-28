@@ -53,7 +53,7 @@ add_library(ebi_core STATIC
     src/erase.cpp src/flow.cpp src/suspension.cpp src/stack_plan.cpp
     src/interface.cpp src/pipeline.cpp
     src/callbacks.cpp src/effects.cpp src/effect_resources.cpp src/origins.cpp src/backend.cpp src/contracts.cpp src/updates.cpp src/heap_interface.cpp src/obligations.cpp
-    src/layout.cpp src/heap.cpp src/numbers.cpp src/records.cpp src/ownership.cpp
+    src/layout.cpp src/heap.cpp src/numbers.cpp src/records.cpp src/ownership.cpp src/owner_origins.cpp
     src/arrays.cpp src/slice_loans.cpp src/initialization_values.cpp src/initialization.cpp
     src/generics.cpp src/generic_resources.cpp src/local_results.cpp
     src/tuple_expansion.cpp src/specialize.cpp src/derive.cpp src/variants.cpp)

@@ -9,6 +9,7 @@
 #include "ebi/generic_resources.hpp"
 #include "ebi/rocq_memory.hpp"
 #include "ebi/specialize.hpp"
+#include "contract_types.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -24,6 +25,8 @@ constexpr std::string_view memoryMagic = "EBI-INTERFACE 4\n";
 constexpr std::string_view batchMagic = "EBI-INTERFACE 5\n";
 constexpr std::string_view replayHeader = "PROOF-SEMANTICS 1\nMEMORY-CONTRACT 1\n";
 constexpr std::string_view definitions = "DEFINITIONS\n";
+constexpr std::string_view contractEncoding = "type-origin-format 1\n";
+enum class SummaryFormat { Unversioned, Current };
 
 [[noreturn]] void invalid(const fs::path& file, const std::string& reason) {
     fail({file.string()}, "E_INTERFACE: " + reason);
@@ -144,7 +147,7 @@ void summary(std::ostringstream& out, const Function& f) {
     out << (f.checkedExport ? "checked " : "ordinary ") << std::quoted(f.name()) << " "
         << normalizedContract(f) << '\n';
     for (auto& [name, type] : sig.constraints)
-        out << "  constraint " << name << " " << show(type) << '\n';
+        out << "  constraint " << name << " " << contractType(type) << '\n';
     for (auto& [name, behaviour] : sig.interfaces)
         out << "  behaviour " << std::quoted(name) << " " << std::quoted(behaviour) << '\n';
     for (auto& [requirement, _] : f.requirements)
@@ -168,6 +171,8 @@ void summary(std::ostringstream& out, const Function& f) {
             sources.insert(sourceName(*e->target));
     });
     for (auto& s : sources) out << "  from " << std::quoted(s) << '\n';
+    for (auto& origin : c.ownerOrigins)
+        out << "  owner " << std::quoted(sourceName(f)) << " " << origin << '\n';
     if (c.directForward) out << "  unchanged " << *c.directForward + 1 << '\n';
     for (auto arg : c.forwardDrops) out << "  drop argument " << arg + 1 << '\n';
     if (c.callbacks) {
@@ -212,17 +217,29 @@ void exports(std::ostringstream& out, const Module& m) {
             throw Error("E_INTERFACE: missing specialization effects for " + key.first);
         if (auto length = lengthParameter(*instance->instanceOf->sig))
             out << "  length instance " << std::quoted(key.first) << " " << *length << "="
-                << show(instance->specialization.arguments.at(*length)) << '\n';
+                << contractType(instance->specialization.arguments.at(*length)) << '\n';
         out << "  inferred " << std::quoted(key.first) << " instance=" << std::quoted(key.second)
             << " " << instance->effects->normalized() << '\n';
     }
 }
 
+// Only a full recheck of the embedded definitions can validate a summary
+// predating the encoding marker. Always recompute every contract field.
+SummaryFormat importFormat(std::string_view summary) {
+    for (unsigned i = 0; i < 2; ++i) {
+        auto end = summary.find('\n');
+        if (end == std::string_view::npos) return SummaryFormat::Current;
+        summary.remove_prefix(end + 1);
+    }
+    return summary.starts_with("module ") ? SummaryFormat::Unversioned : SummaryFormat::Current;
+}
+
 std::string describe(const Program& p, const std::set<std::string>& modules,
-                     bool* storage = nullptr) {
+                     bool* storage = nullptr, SummaryFormat format = SummaryFormat::Current) {
     std::ostringstream out;
     out << "compiler " << config::version << " contract " << FunctionContract::version << '\n';
     out << "logical ABI ebi-v1 word=" << p.wordBits << " layout=" << p.layoutAbiName << '\n';
+    if (format == SummaryFormat::Current) out << contractEncoding;
     for (auto& name : modules) {
         auto found = p.modules.find(name);
         if (found == p.modules.end() || found->second.header) {
@@ -236,20 +253,20 @@ std::string describe(const Program& p, const std::set<std::string>& modules,
         out << extension;
         for (auto& [key, a] : m.aliases) {
             if (!a.exported) continue;
-            out << "  type " << std::quoted(label(key)) << " (" << display(a.params) << ") ";
+            out << "  type " << std::quoted(label(key)) << " (" << contractTypes(a.params) << ") ";
             if (!a.inductive) {
-                out << show(p.packages->publicTypes.at({name,key})) << '\n';
+                out << contractType(p.packages->publicTypes.at({name,key})) << '\n';
                 continue;
             }
             out << "inductive\n";
             for (const auto& ctor : a.constructors)
                 out << "    constructor " << std::quoted(ctor.tag) << " tuple=" << ctor.tuple
-                    << " (" << display(ctor.fields) << ") -> (" << display(ctor.result) << ")\n";
+                    << " (" << contractTypes(ctor.fields) << ") -> (" << contractTypes(ctor.result) << ")\n";
         }
         for (auto& [kind, _] : m.kinds) out << "  kind " << std::quoted(kind) << '\n';
         for (auto& [key, cb] : m.callbacks)
-            out << "  callback " << std::quoted(label(key)) << " (" << display(cb.inputs)
-                << ") -> " << show(cb.output) << '\n';
+            out << "  callback " << std::quoted(label(key)) << " (" << contractTypes(cb.inputs)
+                << ") -> " << contractType(cb.output) << '\n';
         for (auto& impl : m.behaviours)
             out << "  implements " << std::quoted(impl.name) << " via "
                 << (impl.constructor ? label(*impl.constructor) : "-") << " derive=" << impl.derived << '\n';
@@ -260,10 +277,10 @@ std::string describe(const Program& p, const std::set<std::string>& modules,
             out << "  layout " << std::quoted(label(key)) << " " << decl->mode
                 << " alignment=" << decl->alignment << '\n';
             for (auto& parameter : decl->parameters) out << "    parameter " << std::quoted(parameter) << '\n';
-            for (auto& ctor : decl->constructors) out << "    constructor " << show(ctor) << '\n';
+            for (auto& ctor : decl->constructors) out << "    constructor " << contractType(ctor) << '\n';
             for (size_t j = 0; j < decl->fieldStorage.size(); ++j)
                 out << "    " << j << " " << std::quoted(decl->fieldNames.at(j)) << " "
-                    << show(decl->fieldStorage[j]) << '\n';
+                    << contractType(decl->fieldStorage[j]) << '\n';
         }
         exports(out, m);
     }
@@ -281,14 +298,18 @@ std::string difference(const std::string& expected, const std::string& actual) {
     return "\n  expected " + oldLine + "\n  actual   " + newLine;
 }
 
-void compare(const Program& p, const ImportedInterface& recorded) {
+void compare(const Program& p, const ImportedInterface& recorded,
+             SummaryFormat format = SummaryFormat::Current) {
     bool storage{};
-    const auto actual = describe(p, recorded.modules, &storage);
+    const auto actual = describe(p, recorded.modules, &storage, format);
     if (storage != recorded.storage)
         invalid(recorded.path, "resource summary version mismatch, rebuild the package from source");
     if (actual == recorded.summary) return;
     auto it = p.modules.find(recorded.entry);
     auto at = it == p.modules.end() ? Loc{recorded.path.string()} : it->second.loc;
+    if (format == SummaryFormat::Current && importFormat(recorded.summary) == SummaryFormat::Unversioned)
+        fail(at, "E_INTERFACE_CONTRACT: " + recorded.path.string() +
+                 " lacks a type and ownership format, rebuild the producer and dependents from source");
     fail(at, "E_INTERFACE_CONTRACT: " + recorded.entry + " differs from " + recorded.path.string() +
              difference(recorded.summary, actual));
 }
@@ -503,8 +524,8 @@ void loadInterface(Program& program, const fs::path& path, std::vector<SourceUni
 void verifyInterfaces(const Program& program, const std::vector<fs::path>& requirements) {
     auto& packages = *program.packages;
     packages.replay.clear();
-    auto check = [&](const ImportedInterface& info) {
-        compare(program, info);
+    auto check = [&](const ImportedInterface& info, SummaryFormat format) {
+        compare(program, info, format);
         for (auto& request : info.memory) {
             auto plan = rocq::memoryPlan(program, info.path, request.selection);
             auto& f = *plan.function;
@@ -516,9 +537,9 @@ void verifyInterfaces(const Program& program, const std::vector<fs::path>& requi
         }
     };
     for (auto& item : packages.imports)
-        check(item);
+        check(item, importFormat(item.summary));
     for (auto& file : requirements)
-        check(decode(file, readFile(file)).metadata);
+        check(decode(file, readFile(file)).metadata, SummaryFormat::Current);
 }
 
 std::string dumpInterfaces(const Program& program) {

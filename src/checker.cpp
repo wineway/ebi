@@ -6,6 +6,7 @@
 #include "ebi/specialize.hpp"
 #include "ebi/generics.hpp"
 #include "ebi/tuple_expansion.hpp"
+#include "contract_types.hpp"
 #include "map_types.hpp"
 #include "pattern_coverage.hpp"
 
@@ -639,12 +640,12 @@ void Checker::require(const Node& e,const Ty& actual,const Ty& expected,Env& env
         !usageConstraint(current->sig->constraints.at(a->name)) &&
         subtype(current->sig->constraints.at(a->name),b)) return;
     if (e->origin) missingEvidence(e,b);
-    auto message="type mismatch in "+current->name()+": expected "+show(b)+", got "+show(a);
+    auto message="type mismatch in "+current->name()+": "+expectedAndActual(b,a);
     if (b->kind==K::Map && subtype(a,ty(K::Map))) {
         for (const auto& field : b->args) {
             auto& key=field->args[0];
             if (field->name==":=" && !mapKey(key).empty() && !requiredMapField(a,key)) {
-                message+=" (required key "+show(key)+" is not guaranteed)";
+                message+=" (required key "+contractType(key)+" is not guaranteed)";
                 break;
             }
         }

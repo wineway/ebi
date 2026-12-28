@@ -1,5 +1,6 @@
 #include "ebi/checker.hpp"
 #include "ebi/numbers.hpp"
+#include "contract_types.hpp"
 #include "map_types.hpp"
 
 #include <algorithm>
@@ -513,8 +514,7 @@ bool Checker::requireContainer(const Node& expr, const Ty& actual, const Ty& exp
             unknown(expected);
         if (!indexed(need)) {
             if (!subtype(mapValueType(actual, key), need))
-                fail(expr->loc,
-                     "type mismatch: expected " + show(expected) + ", got " + show(actual));
+                fail(expr->loc, "type mismatch: " + expectedAndActual(expected, actual));
             continue;
         }
         if (mapKey(key).empty())

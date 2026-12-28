@@ -3,6 +3,7 @@
 #include "ebi/arrays.hpp"
 #include "ebi/generic_resources.hpp"
 #include "guard_effects.hpp"
+#include "owner_origins.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -219,7 +220,9 @@ bool localAt(const Ty& t, const Path& path, size_t depth = 0) {
 class Ownership {
     const Function& fn;
     FunctionContract& contract;
+    OwnerFlow& flow;
     const LocalResults& locals;
+    const bool trackOwners;
     // One stable identity can pass through multiple ownership bindings.
     // The old binding is dead after a move, even if the callee returns it.
     std::vector<Resource> resources{{}};
@@ -719,15 +722,18 @@ class Ownership {
         std::vector<Ref> consuming;
         std::vector<std::pair<Id, Permission>> borrowed;
         Inputs inputs;
-        const bool returnsLocal = resourceType(e->type) && containsLocalValue(e->type);
+        OwnerFlow::Call transfer{e->target};
+        const bool returnsResource = resourceType(e->type);
+        const bool returnsLocal = returnsResource && containsLocalValue(e->type);
+        const bool trace = trackOwners && returnsResource;
+        if (offset && (returnsLocal || trace)) {
+            if (auto ref = genericReference(fn, e->args[0])) transfer.target = ref->target;
+        }
         if (returnsLocal) {
             inputs.arguments.resize(e->args.size() - offset);
-            auto target = e->target;
-            if (e->op == Op::Apply) {
-                inputs.callback = true;
-                if (auto ref = genericReference(fn, e->args[0])) target = ref->target;
-            }
-            if (auto it = locals.fields.find(target); it != locals.fields.end()) inputs.fields = &it->second;
+            inputs.callback = offset != 0;
+            if (auto it = locals.fields.find(transfer.target); it != locals.fields.end())
+                inputs.fields = &it->second;
         }
         Id parentRegion{};
         const bool regional = e->module == "ebi_mem" && e->args.size() == 2 &&
@@ -762,8 +768,11 @@ class Ownership {
             for (auto& ref : refs) {
                 auto mode = access(formal, ref.path);
                 bool moves = mode == own;
-                if (moves) consuming.push_back(ref);
-                else borrowed.emplace_back(ref.id, mode);
+                if (moves) {
+                    consuming.push_back(ref);
+                    if (trace && transfer.target && !direct)
+                        transfer.arguments.push_back({i + 1 - offset, {resources[ref.id].identity, ref.path}});
+                } else borrowed.emplace_back(ref.id, mode);
                 if (ref.id < start || resources[ref.id].permission != own) continue;
                 if (retained(state, ref.id)) {
                     if (scopes.empty())
@@ -805,13 +814,21 @@ class Ownership {
         auto result = create(e->type, e, own, name, parentRegion, {}, false,
                              returnsLocal ? &inputs : nullptr);
         for (auto& output : result) {
-            auto& origins = resources[output.id].transferred;
+            auto& resource = resources[output.id];
+            if (trace && resource.permission == own && !resource.region) {
+                if (transfer.target)
+                    transfer.results.push_back({resource.identity, output.path});
+                else
+                    flow.sources[resource.identity].insert({0, {}, offset ? "callback" : name});
+            }
+            auto& origins = resource.transferred;
             for (auto& arg : consuming) {
                 const auto& input = resources[arg.id];
                 origins.insert(input.identity);
                 origins.insert(input.transferred.begin(), input.transferred.end());
             }
         }
+        if (!transfer.results.empty()) flow.calls.push_back(std::move(transfer));
         return result;
     }
 
@@ -1052,8 +1069,9 @@ class Ownership {
     }
 
 public:
-    Ownership(const Function& f, FunctionContract& c, const LocalResults& results)
-        : fn(f), contract(c), locals(results) {}
+    Ownership(const Function& f, OwnerFlow& owners, const LocalResults& results)
+        : fn(f), contract(*owners.contract), flow(owners), locals(results),
+          trackOwners(resourceType(f.sig->output)) {}
     void check(bool onlyAliases) {
         for (auto& c : fn.clauses) {
             State state;
@@ -1063,14 +1081,25 @@ public:
                 auto refs = create(fn.sig->inputs[i], p, read, "argument " + std::to_string(i + 1));
                 auto input = matching(refs, p);
                 bind(p, input, state);
-                for (auto& ref : input) anchors.push_back({p, ref});
+                for (auto& ref : input) {
+                    anchors.push_back({p, ref});
+                    const auto& r = resources[ref.id];
+                    if (trackOwners && r.permission == own && !r.region)
+                        flow.sources[r.identity].insert({i + 1, ref.path, {}});
+                }
             }
             for (auto& guard : c.guards) {
                 auto branch = state;
                 for (auto& g : guard) eval(g, branch);
             }
             auto result = sequence(c.body, state, std::move(anchors), nullptr, onlyAliases, &c);
-            if (state.reachable) deliver(result, state, c.body.back(), fn.sig->output);
+            if (!state.reachable) continue;
+            deliver(result, state, c.body.back(), fn.sig->output);
+            for (const auto& ref : result) {
+                const auto& r = resources[ref.id];
+                if (r.permission == own && !r.region)
+                    flow.results.push_back({r.identity, ref.path});
+            }
         }
     }
 };
@@ -1108,15 +1137,16 @@ std::optional<size_t> directInput(const Function& f) {
 }
 } // namespace
 
-void checkOwnership(const Function& f, FunctionContract& contract, const LocalResults& locals) {
+void checkOwnership(const Function& f, OwnerFlow& flow, const LocalResults& locals) {
     bool relevant = containsHandle(f.sig->output) || std::ranges::any_of(f.sig->inputs, containsHandle);
     walk(f.clauses, [&](const Node& e) {
         relevant |= e->module == "ebi_mem" || e->module == "ebi_heap" || containsHandle(e->type);
     });
     if (!relevant) return;
     auto input = directInput(f);
-    Ownership(f, contract, locals).check(input.has_value());
+    Ownership(f, flow, locals).check(input.has_value());
     if (!input) return;
+    auto& contract = *flow.contract;
     auto& c = f.clauses.front();
     std::vector<size_t> drops;
     for (size_t i = 0; i < c.patterns.size(); ++i) {
