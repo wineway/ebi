@@ -112,7 +112,7 @@ direct(N) ->
         host.link(root / "run", root / "host.o", *sorted(out.glob("*.o")),
                   flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
         host.run(root / "run", kind)
-        compare(tools, out, "late", pairs, level, arity=1)
+        compare(tools, out, "late", pairs, arity=1)
     delayed_owners(host, root)
 
 

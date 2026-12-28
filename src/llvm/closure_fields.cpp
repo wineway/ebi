@@ -2,6 +2,9 @@
 #include "ebi/contracts.hpp"
 #include "emitter.hpp"
 
+#include <llvm/IR/Dominators.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+
 #include <algorithm>
 #include <variant>
 
@@ -121,7 +124,7 @@ Value Emitter::joinClosures(const Values& values, const std::vector<Block*>& exi
     using Target = std::variant<const RuntimeExpr*, KeyedFunction>;
     std::map<Target, unsigned> indices;
     std::vector<Values> columns;
-    auto* choice = b.CreatePHI(b.getInt32Ty(), values.size(), "closure.target");
+    std::vector<V*> tags;
     Ty type;
     for (size_t i = 0; i < values.size(); ++i) {
         auto add = [&](const Value& value) {
@@ -152,10 +155,24 @@ Value Emitter::joinClosures(const Values& values, const std::vector<Block*>& exi
             b.SetInsertPoint(exits[i]->getTerminator());
             for (unsigned j = 0; j < item.fields.size(); ++j) {
                 auto* to = add(item.fields[j]);
-                tag = j ? b.CreateSelect(b.CreateICmpEQ(item.data, b.getInt32(j)), to, tag) : to;
+                auto* index = llvm::ConstantInt::get(item.data->getType(), j);
+                tag = j ? b.CreateSelect(b.CreateICmpEQ(item.data, index), to, tag) : to;
             }
         } else if (item.callback || item.closure)
             tag = add(item);
+        tags.push_back(tag);
+    }
+    // The common two-target choice needs only the same flag as a
+    // handwritten boolean split, including when work delays the call.
+    bool binary = columns.size() == 2 && std::ranges::all_of(tags, [](V* key) {
+                      return llvm::isa<llvm::ConstantInt>(key);
+                  });
+    auto* choice =
+        b.CreatePHI(binary ? b.getInt1Ty() : b.getInt32Ty(), values.size(), "closure.target");
+    for (size_t i = 0; i < tags.size(); ++i) {
+        auto* tag = tags[i];
+        if (binary)
+            tag = b.getInt1(llvm::cast<llvm::ConstantInt>(tag)->isOne());
         choice->addIncoming(tag, exits[i]);
     }
     Value result{Value::Callback, choice, false, nullptr, type};
@@ -169,6 +186,8 @@ Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, cons
     auto* join = block("closure.join");
     auto* first = block("closure.arm");
     auto* select = b.CreateSwitch(receiver.data, first, receiver.fields.size() - 1);
+    if (normalizeMonads && owners.empty() && afterScopes.empty() && !receiver.resourceCallback())
+        localChoices.push_back(select);
     std::vector<Block*> exits;
     Values results;
     auto incoming = owners;
@@ -176,7 +195,8 @@ Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, cons
     for (unsigned i = 0; i < receiver.fields.size(); ++i) {
         auto* arm = i ? block("closure.arm") : first;
         if (i)
-            select->addCase(b.getInt32(i), arm);
+            select->addCase(receiver.data->getType()->isIntegerTy(1) ? b.getTrue() : b.getInt32(i),
+                            arm);
         b.SetInsertPoint(arm);
         owners = incoming;
         auto& selected = receiver.fields[i];
@@ -217,6 +237,87 @@ Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, cons
     auto result = mergeValues(results, exits, node->type, node->loc, true);
     joinOwners(incoming, paths, exits, result, node->loc);
     return result;
+}
+
+namespace {
+// A producer may choose a callback, or a callback may produce a status,
+// immediately consumed by a switch. Join and dispatch then cancel. Wait
+// for the complete function so we see delayed/repeated uses as well.
+void routeLocalChoice(llvm::SwitchInst* dispatch) {
+    auto* join = dispatch->getParent();
+    auto* tag = llvm::dyn_cast<llvm::PHINode>(dispatch->getCondition());
+    if (!tag || tag->getParent() != join || !tag->hasOneUse() || join->hasAddressTaken() ||
+        join->getFirstNonPHIIt() != dispatch->getIterator() ||
+        tag->getNumIncomingValues() != dispatch->getNumSuccessors())
+        return;
+
+    // No cloning or deletion of an arm. In particular an effect between
+    // selection and invocation, even a single call, rules out this path.
+    std::map<Block*, Block*> edges;
+    for (unsigned i = 0; i < tag->getNumIncomingValues(); ++i) {
+        auto* key = llvm::dyn_cast<llvm::ConstantInt>(tag->getIncomingValue(i));
+        auto* from = tag->getIncomingBlock(i);
+        auto* br = llvm::dyn_cast<llvm::BranchInst>(from->getTerminator());
+        if (!key || !br || br->isConditional() || from == join)
+            return;
+        auto* to = dispatch->findCaseValue(key)->getCaseSuccessor();
+        if (to == join || to == from || !to->phis().empty() || to->getSinglePredecessor() != join ||
+            !edges.emplace(to, from).second)
+            return;
+    }
+    for (auto [to, from] : edges)
+        if (edges.contains(from))
+            return;
+    // A capture or success payload can be projected onto its own arm
+    // only if that edge dominates every use, including later PHI inputs.
+    std::optional<llvm::DominatorTree> dom;
+    std::vector<std::pair<llvm::PHINode*, V*>> replacements;
+    for (auto& field : join->phis()) {
+        if (&field == tag || field.use_empty())
+            continue;
+        if (!dom)
+            dom.emplace(*dispatch->getFunction());
+        auto arm = std::ranges::find_if(edges, [&](auto& edge) {
+            return std::ranges::all_of(field.uses(), [&](const llvm::Use& use) {
+                return dom->dominates(llvm::BasicBlockEdge(join, edge.first), use);
+            });
+        });
+        if (arm == edges.end())
+            return;
+        auto* incoming = field.getIncomingValueForBlock(arm->second);
+        if (auto* inst = llvm::dyn_cast<llvm::Instruction>(incoming);
+            inst && inst->getParent() == join)
+            return;
+        replacements.emplace_back(&field, incoming);
+    }
+    for (auto [field, incoming] : replacements)
+        field->replaceAllUsesWith(incoming);
+    for (auto [to, from] : edges)
+        from->getTerminator()->setSuccessor(0, to);
+    join->eraseFromParent();
+    for (auto [to, from] : edges) {
+        if (!llvm::MergeBlockIntoPredecessor(to))
+            continue;
+        // Keep both edges of an immediately checked operation adjacent
+        // to their producer, just as branch() emitted them. This avoids
+        // an extra jump to propagate an error with optimization disabled.
+        auto* br = llvm::dyn_cast<llvm::BranchInst>(from->getTerminator());
+        if (!br || !br->isConditional())
+            continue;
+        auto* yes = br->getSuccessor(0);
+        auto* no = br->getSuccessor(1);
+        if (no != from && yes != from && no->getNextNode() == yes &&
+            no->getSinglePredecessor() == from && yes->getSinglePredecessor() == from) {
+            no->moveAfter(from);
+            yes->moveAfter(no);
+        }
+    }
+}
+} // namespace
+
+void Emitter::finishLocalChoices() {
+    for (auto* dispatch : localChoices)
+        routeLocalChoice(dispatch);
 }
 
 } // namespace ebi::aot

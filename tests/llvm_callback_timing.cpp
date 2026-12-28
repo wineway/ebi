@@ -4,7 +4,7 @@ using U = uint32_t;
 using Entry = I(U*, Ctx*, U);
 extern "C" {
 Entry ebi_4_late_run_1, ebi_4_late_direct_1, ebi_4_late_explicit_1, ebi_4_late_field_1,
-    ebi_4_late_ignored_1, ebi_4_late_twice_1;
+    ebi_4_late_ignored_1, ebi_4_late_twice_1, ebi_4_late_reused_1, ebi_4_late_shared_1;
 }
 
 int main(int argc, char** argv) {
@@ -22,5 +22,7 @@ int main(int argc, char** argv) {
             run<U>(create + force, 0, result, fn, n);
         run<U>(create, 0, 42, ebi_4_late_ignored_1, n);
         run<U>(create + force + "2" + force, 0, result, ebi_4_late_twice_1, n);
+        run<U>(n == 7 ? "6525" : "2", 0, result, ebi_4_late_reused_1, n);
+        run<U>(n == 7 ? "651" : "2", 0, n == 7 ? 1 : 2, ebi_4_late_shared_1, n);
     }
 }

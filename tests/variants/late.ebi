@@ -1,5 +1,5 @@
 -module(late).
--export([direct/1, run/1, explicit/1, field/1, ignored/1, twice/1]).
+-export([direct/1, run/1, explicit/1, field/1, ignored/1, twice/1, reused/1, shared/1]).
 -record(r, {t :: u32(), other :: u32()}).
 
 -spec build(u32()) -> task:job(u32()).
@@ -60,3 +60,27 @@ twice(N) ->
     marks:event(2),
     V = check(Job),
     V.
+
+%% There is no intervening operation before the first use. The second
+%% use still needs the original selection.
+-spec reused(u32()) -> u32().
+reused(N) ->
+    Job = case N of
+        7 -> task:fail(pattern_mismatch);
+        _ -> task:pure(N)
+    end,
+    V = check(Job),
+    marks:event(2),
+    V = check(Job),
+    V.
+
+%% The same use after either job needs the mark on its incoming edge.
+-spec shared(u32()) -> u32().
+shared(N) ->
+    {Job,Mark} = case N of
+        7 -> {task:fail(pattern_mismatch),1};
+        _ -> {task:pure(N),2}
+    end,
+    _ = check(Job),
+    marks:event(Mark),
+    Mark.

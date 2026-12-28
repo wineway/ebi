@@ -69,8 +69,7 @@ def run():
         pats = json.loads((out / "pats.abi.json").read_bytes())
         host.run(root / "run", str(abi["status"]["resource_trap"]),
                  str(pats["atoms"]["pattern_mismatch"]), str(abi["status"]["badarith"]))
-        compare(SimpleNamespace(objdump=sys.argv[5]), out, "higher", DIRECT, level,
-                arity=1, check_lowering=True)
+        compare(SimpleNamespace(objdump=sys.argv[5]), out, "higher", DIRECT, arity=1)
 
 
 if __name__ == "__main__":

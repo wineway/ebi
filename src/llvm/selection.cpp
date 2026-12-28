@@ -207,6 +207,8 @@ Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& input
         owners = std::move(incoming);
         return {};
     }
+    if (join->getNextNode())
+        join->moveAfter(&join->getParent()->back());
     b.SetInsertPoint(join);
     owners = paths.front();
 

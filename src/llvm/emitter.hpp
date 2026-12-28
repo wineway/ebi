@@ -240,6 +240,8 @@ class Emitter {
                       const std::string& path = {});
     void eraseHandoffs();
     std::vector<ResultRead> resultReads;
+    std::vector<llvm::SwitchInst*> localChoices;
+    void finishLocalChoices();
     std::vector<AfterScope> afterScopes;
     std::map<KeyedFunction, Definition> definitions;
     std::map<KeyedFunction, const RuntimeFunction*> inlineBodies;

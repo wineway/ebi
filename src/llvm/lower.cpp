@@ -797,6 +797,7 @@ llvm::json::Object Emitter::generate() {
     eraseHandoffs();
     for (const auto& read : resultReads)
         auditResultRead(read);
+    finishLocalChoices();
     llvm::json::Object reasons;
     for (const auto& [atom, number] : atoms)
         reasons[atom] = number;

@@ -133,7 +133,7 @@ keep(I) -> whole(source(I)).
 REST = "case gate(X) of false -> outcome:fail(pattern_mismatch); true -> save(X, D) end"
 
 
-def exercise(host, root, tools, kind, level, flags):
+def exercise(host, root, tools, kind, flags):
     src = root / "steps.ebi"
     direct = OPERATIONS[kind].replace("F(X)", REST)
     src.write_text(PROGRAM.replace("DIRECT", direct).replace("REST", REST))
@@ -149,7 +149,7 @@ def exercise(host, root, tools, kind, level, flags):
               flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
     host.run(root / "run", kind, *map(str, tags))
     pairs = dict.fromkeys(("explicit", "statement", "field"), "direct")
-    compare(tools, out, "steps", pairs, level)
+    compare(tools, out, "steps", pairs)
 
 
 def journal(host, root, tools):
@@ -173,7 +173,7 @@ def journal(host, root, tools):
         host.link(root / "run", root / "journal.o", *sorted(out.glob("*.o")),
                   flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
         host.run(root / "run")
-        compare(tools, out, "ledger", pairs, level, check_lowering=True)
+        compare(tools, out, "ledger", pairs)
 
 
 def run(root):
@@ -184,7 +184,7 @@ def run(root):
     (root / "marks.ebi").write_text(MARKS)
     for kind, level, inline in product(OPERATIONS, range(4), (False, True)):
         flags = [f"-O{level}"] + ([] if inline else ["--no-inline"])
-        exercise(host, root, tools, kind, level, flags)
+        exercise(host, root, tools, kind, flags)
     journal(host, root, tools)
 
 

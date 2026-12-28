@@ -56,6 +56,55 @@ std::optional<size_t> forwardingStatus(const RuntimeClauses& rows, const Env& ou
     }
     return error ? ok : std::nullopt;
 }
+
+// A finite selection can return a different literal status on each
+// predecessor. Map each proven status to its first matching row. Decline
+// guards, repeated bindings and any omitted row with a nontrivial body.
+std::map<unsigned, size_t> knownStatuses(const RuntimeClauses& rows, const Env& outer,
+                                         llvm::PHINode& tag,
+                                         const std::map<std::string, unsigned>& atoms) {
+    std::set<unsigned> remaining;
+    for (auto& value : tag.incoming_values()) {
+        auto* key = llvm::dyn_cast<llvm::ConstantInt>(value.get());
+        if (!key || !remaining.insert(key->getZExtValue()).second)
+            return {};
+    }
+    std::map<unsigned, size_t> matched;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        if (!row.guards.empty() || row.patterns.size() != 1)
+            return {};
+        const auto& pat = row.patterns.front();
+        if (pat->op != Op::Tuple || pat->args.size() != 2 || pat->args[0]->op != Op::Atom)
+            return {};
+        const auto& payload = pat->args[1];
+        auto& name = pat->args[0]->text;
+        bool fresh = payload->op == Op::Var &&
+                     (payload->text == "_" || !outer.names.contains(payload->binding));
+        std::optional<unsigned> key;
+        if (name == "ok" && fresh)
+            key = Success;
+        else if (name == "error" && payload->op == Op::Atom && atoms.contains(payload->text))
+            key = atoms.at(payload->text);
+        else if (name == "error" && fresh) {
+            for (auto status : remaining)
+                if (status != Success) {
+                    if (key)
+                        return {};
+                    key = status;
+                }
+        } else
+            return {};
+        if (key && remaining.erase(*key))
+            matched.emplace(*key, i);
+        else if (row.body.size() != 1 ||
+                 (row.body[0]->op != Op::Atom && row.body[0]->op != Op::Int))
+            return {};
+    }
+    if (!remaining.empty())
+        return {};
+    return matched;
+}
 } // namespace
 
 void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure,
@@ -172,6 +221,10 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
             pattern(pat->args[i], value.fields[i], env, failure, soleClause);
         return;
     }
+    if (pat->op == Op::Atom && pat->text == "true" && value.kind == Value::Bool) {
+        check(value.data);
+        return;
+    }
     if (pat->op == Op::Atom || pat->op == Op::Int || pat->op == Op::Float) {
         auto literal = expression(pat, env);
         check(compare("=:=", literal.value(), value, pat->loc));
@@ -226,7 +279,7 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
             const auto& pat = clause.patterns.front();
             if (pat->args[0]->text == "ok")
                 pattern(pat->args[1], column->fields.front(), local, failure, soleClause);
-            else
+            else if (pat->args[1]->op != Op::Atom)
                 pattern(pat->args[1], {Value::Atom, column->data}, local, failure, soleClause);
         }
         if (keyed && tuple) {
@@ -241,8 +294,44 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
         owners = incoming;
     };
 
+    if (column && !tuple && column->kind == Value::Bool && inputs.size() == 1 &&
+        choices.size() == 2) {
+        auto literal = [&](size_t index, std::string_view name) {
+            const auto& clause = choices[index];
+            return clause.patterns.size() == 1 && clause.guards.empty() &&
+                   clause.patterns.front()->op == Op::Atom && clause.patterns.front()->text == name;
+        };
+        size_t yes = literal(0, "true") ? 0 : 1;
+        if (literal(yes, "true") && literal(1 - yes, "false")) {
+            auto* no = block("bool.false");
+            branch(column->data, no);
+            row(yes, true, nullptr);
+            b.SetInsertPoint(no);
+            row(1 - yes, true, nullptr);
+            return;
+        }
+    }
+
     if (normalizeMonads && !tuple && column && column->kind == Value::Result &&
         !column->fields.empty()) {
+        auto* status = llvm::dyn_cast<llvm::PHINode>(column->data);
+        if (status && status->getParent() == b.GetInsertBlock() && owners.empty() &&
+            afterScopes.empty() && status->getNumIncomingValues() >= 2) {
+            auto keys = knownStatuses(choices, outer, *status, atoms);
+            if (!keys.empty()) {
+                auto* first = block("status.arm");
+                auto* dispatch = b.CreateSwitch(status, first, keys.size() - 1);
+                localChoices.push_back(dispatch);
+                for (auto [key, index] : keys) {
+                    auto* arm = key == keys.begin()->first ? first : block("status.arm");
+                    if (arm != first)
+                        dispatch->addCase(b.getInt32(key), arm);
+                    b.SetInsertPoint(arm);
+                    row(index, true, nullptr);
+                }
+                return;
+            }
+        }
         if (auto ok = forwardingStatus(choices, outer)) {
             auto* success = b.CreateIsNull(column->data);
             if (success == b.getTrue()) {
@@ -324,15 +413,15 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
             }
             i += heads.size();
         }
-        if (specialized() && llvm::pred_empty(next)) {
+        if (llvm::pred_empty(next)) {
             next->eraseFromParent();
             return;
         }
+        // Keep each clause together. Otherwise the next test can
+        // separate a fallthrough call from its propagation edge at O0.
+        if (next->getNextNode())
+            next->moveAfter(&next->getParent()->back());
         b.SetInsertPoint(next);
-        if (llvm::pred_empty(next)) {
-            b.CreateUnreachable();
-            return;
-        }
     }
     stop(b.getInt32(miss));
 }
