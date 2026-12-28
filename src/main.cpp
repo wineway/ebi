@@ -24,6 +24,8 @@ void help() {
   --cpu dispatch        Select verified integer reductions at run time (-O2, -O3)
   --cpu-limit LEVEL     Cap dispatch at baseline, avx2 or avx512 (default avx512)
   --lto thin|full       Optimize a group of scalar host modules at link time
+  --profile-generate    Instrument host objects for training with LLVM profile tools
+  --profile-use FILE    Optimize with matching indexed LLVM profile data
   --no-gc-budget N      Host instruction budget per fixed no_gc entry
   --host-integer M:F/0  Bind a synchronous external integer source for this build
   --emit-llvm           Save IR before and after optimization
@@ -32,7 +34,7 @@ void help() {
   --standalone          With --link-runtime, publish an executable for the
                         entry module's public main/0 (scalar result)
   --verify-only         Recheck the existing linked batch in DIR without publishing.
-                        Repeat the original runtime or LTO build options.
+                        Repeat the original runtime, LTO or profile build options.
                         --emit-interface and in-batch --emit-rocq compare files.
   --emit-asm            Save assembly before linking
   --allocation-report   Report native allocation evidence
@@ -91,7 +93,8 @@ Options parseArgs(int argc, char** argv) {
             return argv[i];
         };
         if ((s == "--backend" || s == "--llvm-target" || s == "--entry" || s == "--prover" ||
-             s == "--emit-rocq" || s == "--verify-only" || s == "--standalone") &&
+             s == "--emit-rocq" || s == "--verify-only" || s == "--standalone" ||
+             s == "--profile-generate") &&
             !singleOptions.insert(s).second)
             throw Error("duplicate option " + s);
         if (s == "-o")
@@ -243,6 +246,10 @@ int main(int argc, char** argv) try {
         if (options.verifyOnly && !result) {
             if (options.nativeOptions.contains("--lto"))
                 std::cout << "verified LTO batch " << runtime->entry
+                          << " (read-only, objects not loaded)\n";
+            else if (options.nativeOptions.contains("--profile-generate") ||
+                     options.nativeOptions.contains("--profile-use"))
+                std::cout << "verified profile batch " << runtime->entry
                           << " (read-only, objects not loaded)\n";
             else if (options.nativeOptions.contains("--standalone"))
                 std::cout << "verified standalone batch " << runtime->entry

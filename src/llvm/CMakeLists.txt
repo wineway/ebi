@@ -7,7 +7,7 @@ add_library(ebi_llvm STATIC backend.cpp binding.cpp runtime_binding.cpp link_cod
     transfers.cpp update_ir.cpp update_code.cpp update_descriptor.cpp update_report.cpp indices.cpp stack.cpp stack_arrays.cpp frame_audit.cpp stack_variants.cpp
     stack_contracts.cpp receive.cpp exceptions.cpp waiters.cpp wait_callbacks.cpp continuation.cpp resident.cpp invoke.cpp selection.cpp
     host_integer.cpp list_lookup.cpp index_vectors.cpp sequences.cpp sequence_plan.cpp cell_segments.cpp processes.cpp
-    cpu_dispatch.cpp entry_contracts.cpp lto_batch.cpp lto_engine.cpp
+    cpu_dispatch.cpp entry_contracts.cpp lto_batch.cpp lto_engine.cpp pgo_engine.cpp
     variant_abi.cpp variant_audit.cpp callback_variants.cpp variant_values.cpp variant_calls.cpp variant_fusion.cpp)
 if(EBI_ENABLE_RUNTIME)
     target_compile_definitions(ebi_llvm PRIVATE EBI_WITH_RUNTIME=1)
@@ -89,6 +89,17 @@ target_link_libraries(ebi_core PRIVATE ebi_llvm)
 if(BUILD_TESTING)
     # Keep the performance baseline pinned even if the host compiler is GCC.
     find_program(EBI_BENCH_CLANG NAMES clang++-21 clang++ HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+    find_program(EBI_PROFDATA NAMES llvm-profdata-21 llvm-profdata HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+    set(EBI_PROFILE_RUNTIME "" CACHE FILEPATH "LLVM 21 x86-64 profile runtime for training tests")
+    if(NOT EBI_PROFILE_RUNTIME)
+        execute_process(COMMAND "${EBI_BENCH_CLANG}" --print-file-name=libclang_rt.profile-x86_64.a
+            OUTPUT_VARIABLE profile_library OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(IS_ABSOLUTE "${profile_library}" AND EXISTS "${profile_library}")
+            set(EBI_PROFILE_RUNTIME "${profile_library}" CACHE FILEPATH "LLVM profile runtime" FORCE)
+        endif()
+    elseif(NOT EXISTS "${EBI_PROFILE_RUNTIME}")
+        message(FATAL_ERROR "EBI_PROFILE_RUNTIME does not exist: ${EBI_PROFILE_RUNTIME}")
+    endif()
     find_program(EBI_LLVM_DIS NAMES llvm-dis-21 llvm-dis HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
     find_program(EBI_OBJDUMP NAMES llvm-objdump-21 llvm-objdump HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
     target_compile_definitions(ebi_llvm PRIVATE EBI_BUILD_AOT_PROBE=1)

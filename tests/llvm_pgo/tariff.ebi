@@ -1,0 +1,11 @@
+-module(tariff).
+-export([charge/2, rebate/2]).
+
+%% Training favors the first branch. A zero divisor fails only on the second.
+-spec charge(u16(), u16()) -> u32().
+charge(Units, _) when Units < 512 -> Units * 7 + 31;
+charge(Units, Divisor) -> (Units * 13 + 101) div Divisor.
+
+%% Never called during training. The optimized build must retain this entry.
+-spec rebate(u16(), u16()) -> u32().
+rebate(Units, Divisor) -> (Units * 5 + 1) div Divisor.

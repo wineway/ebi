@@ -1,0 +1,5 @@
+-module(orders).
+-export([quote/2]).
+
+-spec quote(u16(), u16()) -> u64().
+quote(Units, Divisor) -> tariff:charge(Units, Divisor) + 11.

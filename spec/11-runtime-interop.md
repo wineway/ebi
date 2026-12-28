@@ -18,11 +18,12 @@ This chapter draws on `approved-plan.md`, section 1 (lines 5–11), section 2 (l
 | `-O0` through `-O3` | Select one optimization level. The default is `-O2`. For a given ABI, preserve argument and result representations and observable semantics. |
 | `--cpu native`, `--cpu dispatch` | Use features of the matching local host, or select a [version of a verified integer reduction](#cpu-dispatch) at execution time. The default remains baseline x86-64. |
 | `--cpu-limit baseline`, `--cpu-limit avx2`, `--cpu-limit avx512` | Set the highest version to generate with `--cpu dispatch`. The default limit is `avx512`. The limit cannot enable a feature that the execution environment lacks. |
+| `--profile-generate`, `--profile-use FILE` | Train and apply [profile-guided optimization](#profile-guided-optimization). |
 | `--lto thin`, `--lto full` | Build [link-time optimized host objects](#link-time-optimization-for-ordinary-host-objects) for a group of modules. |
 | `--no-gc-budget N` | Supply a positive decimal instruction budget for each [fixed-layout host entry](#fixed-layout-entry-contracts) requiring `no_gc`. Reject a missing, insufficient or unused budget. |
 | `--emit-llvm`, `--emit-asm` | The first option also saves LLVM IR before and after optimization (`.before.ll` and `.ll`). The second also saves assembly (`.s`). |
 | `--link-runtime FILE` | Request [controlled linking and a trial load before publication](#updates). The applicable target, module, and runtime requirements must be met. |
-| `--verify-only` | Recheck an existing build in place. Specify `--link-runtime` or `--lto` with the same inputs and options used for publication. Accept this flag once, on `build` only. |
+| `--verify-only` | Recheck an existing build in place. Specify `--link-runtime`, `--lto`, `--profile-generate` or `--profile-use` with the same inputs and options used for publication. Accept this flag once, on `build` only. |
 | `--standalone` | With `--link-runtime FILE`, build a [standalone executable](#standalone-execution) for the entry module. |
 | `--host-integer MODULE:FUNCTION/0` | Select one synchronous [host integer import](#host-integer) explicitly for the current native build. |
 
@@ -53,6 +54,14 @@ Every member's ABI report identifies the mode, bitcode inputs, optimized object 
 A group using `--lto thin` or `--lto full` may also request `--cpu dispatch` and a dispatch ceiling. Apply the same prerequisites to the original reduction. Only a reduction defined in its owning module can supply a dispatch site in this group. Retain its public query and all eligible implementations, including after cross-module inlining. The `lto.selectors` list gives the public queries in module name order. A private copy from another module cannot authorize an additional query. The dispatcher, imported scalar code and strict floating-point operations must remain usable on the baseline CPU.
 
 A supported call chain can reduce a read-only slice locally and pass the resulting integer to an ordinary scalar entry from another module. This optimization grants no additional permissions to pass borrowed slices across public entry boundaries. `--cpu native` and profile-guided variants are outside the combined profile.
+
+### Profile-guided optimization
+
+A baseline Linux x86-64 host can request IR instrumentation at `-O2` or `-O3` using `--profile-generate`. Link the generated objects with the matching LLVM profile runtime, train them using a separate workload and merge the raw data with `llvm-profdata`. Rebuild the same sources with `--profile-use FILE` to optimize using the indexed profile. The two options are mutually exclusive. Ordinary builds instrument their `.o` files. When using LTO, train and measure the optimized `.lto.obj` group. The accompanying ordinary objects remain independent of the profile.
+
+Bind profile records to the compiler and target, checked source snapshot, optimization settings and link mode. Changing the profile path or requesting additional diagnostic output does not change training identity. A complete profile must describe all expected functions with matching control-flow hashes and counter dimensions. Reject missing, stale, mixed or incomplete inputs. Do not infer that an unobserved path is impossible. Retain boundary checks, error behavior and all public symbols. The initial profile excludes process and host adapters, CPU feature selection and additional hard target contracts.
+
+Each ABI report identifies the training or use stage, link mode, input identity and function records. On use, also report the profile digest and coverage. Apply the captured profile bytes consistently throughout the build and independent reproduction. A read-only replay with `--verify-only` checks the same artifacts against the current inputs. Profile counts are optimization hints. They cannot discharge proof obligations or work budgets.
 
 ### Standalone execution
 

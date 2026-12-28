@@ -1,0 +1,6 @@
+-module(freight).
+-export([fee/2]).
+
+-spec fee(u16(), u16()) -> u32().
+fee(Units, _) when Units < 1024 -> 125;
+fee(Units, Capacity) -> 125 + (Units div Capacity) * 61.

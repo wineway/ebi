@@ -3,6 +3,7 @@
 #include "entry_contracts.hpp"
 #include "lower.hpp"
 #include "lto_batch.hpp"
+#include "pgo_engine.hpp"
 #include "stack_contracts.hpp"
 #include "stack_variants.hpp"
 #ifdef EBI_NATIVE_BINDINGS
@@ -47,6 +48,7 @@ struct Plan final : TargetPlan {
     bool standalone{};
     bool fixedEntries{};
     std::string lto;
+    std::optional<ProfileInput> profile;
     std::optional<uint64_t> noGcBudget;
     std::string cpu{"x86-64"};
     std::string features;
@@ -283,7 +285,7 @@ llvm::json::Array inspectEntries(const RuntimeModule& source, const fs::path& pa
 
 void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, const fs::path& path,
                   bool probe, bool contextual, const HostInteger* host,
-                  const llvm::json::Object* dispatch) {
+                  const llvm::json::Object* dispatch, bool profileVersion) {
     auto file = llvm::object::ObjectFile::createObjectFile(path.string());
     if (!file)
         fail(source.loc, "E_LLVM_ARTIFACT: " + llvm::toString(file.takeError()));
@@ -295,6 +297,8 @@ void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, co
         auditStackContracts(program, *object);
 
     std::set<std::string> expected, hidden;
+    if (profileVersion)
+        hidden.insert("__llvm_profile_raw_version");
     if (dispatch)
         expected.insert(dispatch->getString("selector")->str());
     for (const auto& function : source.functions)
@@ -320,6 +324,13 @@ void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, co
                 !(host && *name == host->symbol))
                 fail(source.loc, "E_LLVM_ARTIFACT: unsupported external symbol " + name->str());
         } else if (*flags & llvm::object::SymbolRef::SF_Hidden) {
+            if (profileVersion && *name == "__llvm_profile_raw_version") {
+                auto type = item.getType();
+                if (!type)
+                    fail(source.loc, "E_LLVM_ARTIFACT: " + llvm::toString(type.takeError()));
+                if (*type != llvm::object::SymbolRef::ST_Data)
+                    fail(source.loc, "E_LLVM_ARTIFACT: invalid profile version");
+            }
             if (!hidden.erase(name->str()))
                 fail(source.loc, "E_LLVM_ARTIFACT: unexpected hidden symbol " + name->str());
         } else if (!expected.erase(name->str()))
@@ -392,6 +403,16 @@ public:
                  "E_LLVM_UNSUPPORTED: native resources require EBI_ENABLE_RUNTIME=ON");
 #endif
         auto link = options.nativeOptions.find("--link-runtime");
+        const bool training = options.nativeOptions.contains("--profile-generate");
+        auto use = options.nativeOptions.find("--profile-use");
+        const bool profiling = training || use != options.nativeOptions.end();
+        if (profiling &&
+            ((training && use != options.nativeOptions.end()) || probe || needsContext(program) ||
+             link != options.nativeOptions.end() || options.nativeOptions.contains("--cpu") ||
+             options.nativeOptions.contains("--host-integer") ||
+             options.nativeOptions.contains("--no-gc-budget")))
+            throw Error("E_LLVM_OPTION: choose one profile mode for a baseline object build "
+                        "without a runtime or external adapters");
         if (auto request = options.nativeOptions.find("--lto");
             request != options.nativeOptions.end()) {
             plan->lto = request->second;
@@ -453,7 +474,8 @@ public:
                 plan->host = hostInteger(value);
             } else if (flag == "--cpu" && value == "dispatch")
                 plan->lowering.dispatch = CpuLimit::Avx512;
-            else if (flag == "--cpu-limit" || flag == "--lto")
+            else if (flag == "--cpu-limit" || flag == "--lto" || flag == "--profile-generate" ||
+                     flag == "--profile-use")
                 continue; // Validated separately, independent of option order.
             else if (flag == "--no-gc-budget") {
                 uint64_t budget{};
@@ -507,19 +529,23 @@ public:
                         "and a context-free object build");
         if (!plan->lto.empty() && plan->level < 2)
             throw Error("E_LLVM_OPTION: --lto requires -O2 or -O3");
-        const bool fixedHost = plan->lto.empty() && !needsContext(program) &&
+        if (profiling && plan->level < 2)
+            throw Error("E_LLVM_OPTION: profiling requires -O2 or -O3");
+        const bool fixedHost = !profiling && plan->lto.empty() && !needsContext(program) &&
                                !options.nativeOptions.contains("--cpu") &&
                                link == options.nativeOptions.end();
         bool needsBudget = false;
         for (const auto& module : program.modules) {
+            if (profiling && std::ranges::none_of(module.functions, &RuntimeFunction::exported))
+                throw Error("E_LLVM_OPTION: profiling requires public entries in each module");
             for (const auto& function : module.functions) {
                 const bool entry = fixedHost && fixedEntryRequest(function) &&
                                    !fixedEntryClosure(module, function).empty();
                 for (const auto& [requirement, locations] : function.requirements) {
                     if (requirement == "pure" || requirement == "total")
                         continue;
-                    if (!plan->lto.empty())
-                        throw Error("E_LLVM_OPTION: LTO mode cannot verify " +
+                    if (profiling || !plan->lto.empty())
+                        throw Error("E_LLVM_OPTION: profile and LTO modes cannot verify " +
                                     requirement);
                     if (entry && fixedEntryProperty(requirement)) {
                         if (requirement == "no_gc") {
@@ -582,6 +608,26 @@ public:
             if (plan->optimization)
                 add(".opt.json");
         }
+        if (profiling) {
+            if (options.linkInputs.empty())
+                throw Error("E_LINK_INPUTS: missing profile input snapshot");
+            plan->linkInputs = digest(options.linkInputs);
+            plan->profile.emplace();
+            plan->profile->identity =
+                digest(std::string("ebi-ir-pgo-v1 LLVM " LLVM_VERSION_STRING " ") + target.abi +
+                       " " + triple + " " + plan->linkInputs);
+            if (!training) {
+                const auto& path = use->second;
+                std::error_code ec;
+                if (!fs::is_regular_file(path, ec))
+                    throw Error("E_LLVM_PROFILE: expected an indexed profile file " + path);
+                try {
+                    plan->profile->data = readFile(path);
+                } catch (const Error& error) {
+                    throw Error("E_LLVM_PROFILE: " + std::string(error.what()));
+                }
+            }
+        }
         if (plan->noGcBudget && !needsBudget)
             throw Error("E_LLVM_OPTION: --no-gc-budget needs an entry requiring no_gc");
         // Reject unsupported runtime shapes before staging any artifacts.
@@ -632,31 +678,57 @@ public:
         auto machine = makeMachine(plan);
         std::vector<llvm::json::Object> reports;
         const bool split = !plan.runtime.empty() && program.modules.size() > 1;
-        llvm::json::Object lto, group;
+        llvm::json::Object lto, profile, group;
+        llvm::json::Array records;
+        std::map<std::string, std::unique_ptr<llvm::Module>> profiled;
         if (!plan.lto.empty()) {
             TranslationUnits units;
             for (const auto& source : program.modules)
                 units.emplace(source.name, plan.prepared.at(source.name).ir.get());
-            lto = emitLto(program, units, staging, plan.lto == "thin", plan.level);
+            lto = emitLto(program, units, staging, plan.lto == "thin", plan.level,
+                          plan.profile ? &*plan.profile : nullptr, records);
             lto["link_inputs_sha256"] = plan.linkInputs;
+        } else if (plan.profile) {
+            for (const auto& source : program.modules) {
+                auto ir = llvm::CloneModule(*plan.prepared.at(source.name).ir);
+                profileModule(*ir, source.name, *plan.profile, records);
+                check(*ir, source.loc);
+                profiled.emplace(source.name, std::move(ir));
+            }
         }
-        if (!plan.lto.empty() && program.modules.size() > 1) {
+        if (plan.profile) {
+            validateProfile(*plan.profile, records);
+            profile["mode"] = plan.profile->data ? "use" : "generate";
+            profile["pipeline"] = plan.lto.empty() ? "ordinary" : plan.lto;
+            profile["identity"] = plan.profile->identity;
+            profile["sha256"] = nullptr;
+            if (plan.profile->data)
+                profile["sha256"] = digest(*plan.profile->data);
+            profile["functions"] = std::move(records);
+        }
+        if ((!plan.lto.empty() || plan.profile) && program.modules.size() > 1) {
             llvm::json::Array members;
             for (const auto& source : program.modules)
                 members.push_back(source.name);
             group["entry"] = program.entry;
             group["modules"] = std::move(members);
             auto evidence = llvm::json::Object(lto);
+            if (plan.profile)
+                evidence = llvm::json::Object{{"lto", llvm::json::Object(lto)},
+                                              {"profile", llvm::json::Object(profile)}};
             group["link_sha256"] =
                 digest(llvm::formatv("{0}", llvm::json::Value(std::move(evidence))).str());
         }
         for (const auto& source : program.modules) {
             const auto& prepared = plan.prepared.at(source.name);
-            auto working = llvm::CloneModule(*prepared.ir);
+            auto working = profiled.empty() ? llvm::CloneModule(*prepared.ir)
+                                            : std::move(profiled.at(source.name));
             auto& module = *working;
             auto report = prepared.report;
             if (!plan.lto.empty())
                 report["lto"] = llvm::json::Object(lto);
+            if (plan.profile)
+                report["profile"] = llvm::json::Object(profile);
             if (!group.empty()) {
                 report["linked_batch"] = llvm::json::Object(group);
                 report["link_inputs_sha256"] = plan.linkInputs;
@@ -753,6 +825,8 @@ public:
                     extra[key] = report[key];
                 if (!report.getArray("cells")->empty()) extra["cells"] = report["cells"];
                 if (!report.getArray("updates")->empty()) extra["updates"] = report["updates"];
+                if (report.get("profile"))
+                    extra["profile"] = report["profile"];
                 if (report.get("lto"))
                     extra["lto"] = report["lto"];
                 if (report.get("cpu_dispatch"))
@@ -869,12 +943,15 @@ public:
         for (const auto& module : program.modules)
             verifyObject(program, module, staging / (module.name + ".o"), probe,
                          needsContext(program), plan.host ? &*plan.host : nullptr,
-                         plan.prepared.at(module.name).report.getObject("cpu_dispatch"));
+                         plan.prepared.at(module.name).report.getObject("cpu_dispatch"),
+                         plan.lto.empty() && plan.profile && !plan.profile->data &&
+                             &module == &program.modules.front());
         // Reproduce the entire object from the immutable pre-optimization
         // input. This covers descriptors, strings, code, symbol visibility and
         // relocation addends. Never take the submitted reports as evidence.
         bool batch = stage == ArtifactStage::Compile;
-        const bool verifyHost = plan.host || plan.lowering.dispatch || plan.fixedEntries || !plan.lto.empty();
+        const bool verifyHost = plan.host || plan.lowering.dispatch || plan.fixedEntries ||
+                                !plan.lto.empty() || plan.profile;
         if (!verifyHost && !plan.standalone && !plan.cells &&
             !(batch && !updateReport(program).empty()))
             return;

@@ -38,6 +38,19 @@ set(aot_tools "${EBI_BENCH_CLANG}" "$<TARGET_FILE:test_llvm_probe>" "${EBI_OBJDU
 ebi_test(llvm_aot llvm_aot.py ${aot_tools})
 ebi_test(llvm_lto llvm_lto.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}" "${EBI_LLVM_DIS}")
 ebi_test(llvm_lto_dispatch llvm_lto_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}" "${EBI_LLVM_DIS}")
+# Preserve the empty last argument on hosts without the optional training runtime.
+add_test(NAME llvm_pgo COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/llvm_pgo.py" "$<TARGET_FILE:ebi>" "${CMAKE_CXX_COMPILER}"
+    "${EBI_OBJDUMP}" "${EBI_PROFDATA}" "${EBI_PROFILE_RUNTIME}")
+set_tests_properties(llvm_pgo PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
+if(EBI_PROFILE_RUNTIME)
+    add_test(NAME pgo_measurement COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/benchmarks/native/pgo/measure.py" --smoke
+        --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"
+        --profdata "${EBI_PROFDATA}" --runtime "${EBI_PROFILE_RUNTIME}"
+        --output "${PROJECT_BINARY_DIR}/pgo-measurement")
+    set_tests_properties(pgo_measurement PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
+endif()
 ebi_test(llvm_cpu_dispatch llvm_cpu_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
     "${PROJECT_BINARY_DIR}/aot-cpu-dispatch")
 ebi_test(llvm_cpu_features llvm_cpu_features.py "${EBI_BENCH_CLANG}")

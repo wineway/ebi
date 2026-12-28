@@ -40,14 +40,20 @@ bool isBatchDirectory(const fs::path& requested, const fs::path& out) {
     return fs::canonical(requested, ec) == out && !ec && fs::is_directory(fs::symlink_status(out));
 }
 
+bool profiled(const Options& options) {
+    return options.nativeOptions.contains("--profile-generate") ||
+           options.nativeOptions.contains("--profile-use");
+}
+
 bool linkedInputs(const Options& options) {
     return options.nativeOptions.contains("--link-runtime") ||
-           options.nativeOptions.contains("--lto");
+           options.nativeOptions.contains("--lto") || profiled(options);
 }
 
 void validateReplayMode(const Options& options) {
     if (options.verifyOnly && (options.action != "build" || !linkedInputs(options)))
-        throw Error("--verify-only requires build with --link-runtime or --lto");
+        throw Error("--verify-only requires build with --link-runtime, --lto, "
+                    "--profile-generate or --profile-use");
 }
 
 // Serialize publishers without leaving a lock file in the user's output.
@@ -211,14 +217,16 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
         }
     }
 
-    auto runtime = options.nativeOptions.find("--link-runtime");
-    if (runtime != options.nativeOptions.end()) {
-        const auto input = fs::weakly_canonical(fs::absolute(runtime->second));
+    for (const auto* flag : {"--link-runtime", "--profile-use"}) {
+        auto request = options.nativeOptions.find(flag);
+        if (request == options.nativeOptions.end())
+            continue;
+        const auto input = fs::weakly_canonical(fs::absolute(request->second));
         for (const auto& file : replacing) {
             std::error_code ec;
             if (fs::equivalent(out / file, input, ec) || fs::weakly_canonical(out / file) == input)
-                throw Error("E_OUTPUT_COLLISION: target would replace --link-runtime input " +
-                            runtime->second);
+                throw Error("E_OUTPUT_COLLISION: target would replace " + std::string(flag) +
+                            " input " + request->second);
         }
     }
 
@@ -344,6 +352,14 @@ std::string Verified::linkInputs(const Options& options) const {
     }
     auto flags = options.nativeOptions;
     flags.erase("--link-runtime"); // The archive itself is independently pinned.
+    if (profiled(options)) {
+        // Training and use need the same program identity. Reports and paths
+        // cannot affect it. Keep every option that changes code generation.
+        field("ebi-profile-v1");
+        for (auto* flag : {"--profile-generate", "--profile-use", "--emit-llvm", "--emit-asm",
+                           "--layout-report", "--allocation-report", "--opt-report"})
+            flags.erase(flag);
+    }
     if (!std::ranges::any_of(flags, [](const auto& item) { return item.first.starts_with("-O"); }))
         flags.emplace("-O2", "");
     field(std::to_string(flags.size()));
@@ -438,9 +454,11 @@ void validateModelInputs(const Options& options, const std::set<fs::path>& loade
         check(input);
     for (const auto& manifest : options.memoryFiles)
         check(manifest);
-    auto runtime = options.nativeOptions.find("--link-runtime");
-    if (runtime != options.nativeOptions.end() && !runtime->second.empty())
-        check(runtime->second);
+    for (const auto* option : {"--link-runtime", "--profile-use"}) {
+        auto input = options.nativeOptions.find(option);
+        if (input != options.nativeOptions.end() && !input->second.empty())
+            check(input->second);
+    }
     const auto status = fs::symlink_status(path);
     if (fs::exists(status) && (!fs::is_regular_file(status) || fs::hard_link_count(path) > 1))
         throw Error("E_OUTPUT_COLLISION: " + flag +

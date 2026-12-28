@@ -1,0 +1,5 @@
+-module(shipment).
+-export([quote/2]).
+
+-spec quote(u16(), u16()) -> u64().
+quote(Units, Capacity) -> freight:fee(Units, Capacity) + Units * 37.

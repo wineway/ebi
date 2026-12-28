@@ -2,6 +2,7 @@
 
 #include "binding.hpp"
 #include "lto_engine.hpp"
+#include "pgo_engine.hpp"
 
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
@@ -181,8 +182,9 @@ Names separate(const std::string& name, llvm::Module& module, const Exports& exp
 // Verify the actual native outputs as a group. A ThinLTO object may keep a
 // reference to a peer when a call was not inlined. The link must be closed.
 void audit(const std::map<std::string, std::string>& objects, const Exports& exports, bool thin,
-           const DispatchSymbols& dispatch) {
+           bool training, const DispatchSymbols& dispatch) {
     Names seen, kernels;
+    bool version{};
     for (const auto& [module, bytes] : objects) {
         using namespace llvm::object;
         auto image = checked(ObjectFile::createObjectFile(llvm::MemoryBufferRef(bytes, module)));
@@ -213,6 +215,14 @@ void audit(const std::map<std::string, std::string>& objects, const Exports& exp
                         "invalid CPU selector " + name);
                 continue;
             }
+            if (training && name == "__llvm_profile_raw_version") {
+                require(!version && (flags & SymbolRef::SF_Hidden) &&
+                            !(flags & SymbolRef::SF_Undefined) &&
+                            checked(symbol.getType()) == SymbolRef::ST_Data,
+                        "invalid instrumentation version");
+                version = true;
+                continue;
+            }
             auto it = exports.find(name);
             require(it != exports.end() && !(flags & SymbolRef::SF_Weak),
                     "unexpected symbol " + name + " in " + module);
@@ -228,11 +238,13 @@ void audit(const std::map<std::string, std::string>& objects, const Exports& exp
     require(seen.size() == exports.size() + dispatch.selectors.size(),
             "incomplete native export set");
     require(kernels.size() == dispatch.kernels.size(), "incomplete CPU kernel set");
+    require(training == version, "missing instrumentation version");
 }
 } // namespace
 
 llvm::json::Object emitLto(const RuntimeProgram& program, const TranslationUnits& units,
-                           const fs::path& staging, bool thin, unsigned level) {
+                           const fs::path& staging, bool thin, unsigned level,
+                           const ProfileInput* profile, llvm::json::Array& records) {
     const auto exports = collect(program, units);
     const auto dispatch = dispatchSymbols(units);
     std::map<std::string, std::string> inputs;
@@ -246,6 +258,8 @@ llvm::json::Object emitLto(const RuntimeProgram& program, const TranslationUnits
     for (const auto& [name, original] : units) {
         auto module = llvm::CloneModule(*original);
         auto candidates = separate(name, *module, exports);
+        if (profile)
+            profileModule(*module, name, *profile, records);
         inputs[name] = ltoBitcode(*module, thin, level);
         // Pre-link optimization can fold an entire branch. Record only
         // calls that actually survived into this module's bitcode.
@@ -266,7 +280,7 @@ llvm::json::Object emitLto(const RuntimeProgram& program, const TranslationUnits
     require(thin ? objects.size() == units.size()
                  : objects.size() == 1 && objects.contains(program.entry),
             "unexpected native output count");
-    audit(objects, exports, thin, dispatch);
+    audit(objects, exports, thin, profile && !profile->data, dispatch);
     for (const auto& [name, bytes] : objects) {
         require(units.contains(name), "unknown output module " + name);
         record(native, name + ".lto.obj", bytes);
