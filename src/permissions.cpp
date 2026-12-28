@@ -138,7 +138,7 @@ struct Requirements {
     std::vector<Sources> environments;
     bool symbolic;
 
-    Requirements(size_t size, bool symbolic) : needs(size, Read), symbolic(symbolic) {}
+    Requirements(size_t size, bool inferRelations) : needs(size, Read), symbolic(inferRelations) {}
 
     void collect(Sources& result, size_t i, const Ty& type, Path path = {}) const {
         if (modeType(type))
