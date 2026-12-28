@@ -1,5 +1,5 @@
 -module(dispatch).
--export([direct/2, explicit/2, statement/2, field/2, distinct/2, guarded/2]).
+-export([direct/2, explicit/2, statement/2, field/2, owned/2, distinct/2, guarded/2]).
 -record(r, {t :: i32(), d :: i32()}).
 
 -spec source(i32()) -> outcome:result(i32()).
@@ -45,6 +45,14 @@ field(I,D) ->
         end},
         next(R#r.t)
     end.
+
+%% A status join must preserve the caller's unrelated allocation.
+-spec owned(i32(),i32()) -> outcome:result(i32()).
+owned(I,D) ->
+    {ok,_B} = heap:zalloc(2),
+    R = outcome:bind(source(I),make(D)),
+    marks:event(3),
+    R.
 
 -spec distinct(i32(),i32()) -> outcome:result(i32()).
 distinct(I,D) ->

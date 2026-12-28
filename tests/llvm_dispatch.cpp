@@ -3,7 +3,8 @@
 using Entry = I(I*, Ctx*, I, I);
 extern "C" {
 Entry ebi_8_dispatch_direct_2, ebi_8_dispatch_explicit_2, ebi_8_dispatch_field_2,
-    ebi_8_dispatch_statement_2, ebi_8_dispatch_distinct_2, ebi_8_dispatch_guarded_2;
+    ebi_8_dispatch_statement_2, ebi_8_dispatch_owned_2, ebi_8_dispatch_distinct_2,
+    ebi_8_dispatch_guarded_2;
 }
 
 int main(int argc, char** argv) {
@@ -19,6 +20,10 @@ int main(int argc, char** argv) {
         for (I n : {-1, 42, INT32_MAX})
             run("12544", 0, n, fn, n, 7);
     }
+    run("212", 1, 0, ebi_8_dispatch_owned_2, 0, 0);
+    run("21253", translated, 0, ebi_8_dispatch_owned_2, 0, 7);
+    run("21254", 1, 0, ebi_8_dispatch_owned_2, 1, 7);
+    run("2125443", 0, 42, ebi_8_dispatch_owned_2, 42, 7);
     run("16", translated, 0, ebi_8_dispatch_distinct_2, 0, 7);
     run("15", 0, 7, ebi_8_dispatch_distinct_2, 42, 7);
     run("15", translated, 0, ebi_8_dispatch_guarded_2, 0, 7);
