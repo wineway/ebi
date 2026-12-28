@@ -202,7 +202,8 @@ def replay(work):
                      ("--lto", "full", "--cpu", "dispatch"), ("--lto", "thin")):
         build(dest, mismatch, verify=True, error=BAD)
 
-    for flags in (("--lto", "thin", "--cpu", "native"), (*both, "--profile-generate"),
+    for flags in (("--lto", "thin", "--cpu", "native"),
+                  ("--lto", "thin", "--cpu", "native", "--profile-generate"),
                   (*both, "--no-loop-versioning"), (*both, "-O1")):
         build(dest, flags, error=OPTION)
     build(dest, both, sources=(BENCH / "bench_sum.ebi", DATA / "peer.ebi"), error=OPTION)

@@ -160,7 +160,7 @@ def disassemble(objdump, image):
     return code, public
 
 
-def linked(objdump, image, modules, native):
+def linked(objdump, image, modules, native, *, training=False):
     code, public = disassemble(objdump, image)
     expected = {item["symbol"] for obj in modules.values() for item in obj.abi["entries"]
                 if item["visibility"] == "external"}
@@ -192,8 +192,9 @@ def linked(objdump, image, modules, native):
                 # EVEX can also encode operations on XMM or YMM.
                 check(raw[0] != 0x62 and "zmm" not in args, (name, op, args))
         # AVX-512F does not require packed 16-bit arithmetic on ZMM.
-        # Require full-width vector additions for both u32-to-u64 kernels.
-        if tier != "baseline" and "_count_3." not in name:
+        # Atomic training counters can inhibit vectorization. Require the
+        # full-width additions in the kernels built for actual evaluation.
+        if not training and tier != "baseline" and "_count_3." not in name:
             width = "ymm" if tier == "avx2" else "zmm"
             check(any(op == "vpaddq" and width in args for _, op, args in body), (image, name))
     check(variants.keys() <= reached, (image, variants.keys() - reached))

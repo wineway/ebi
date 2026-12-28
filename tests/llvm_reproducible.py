@@ -156,10 +156,16 @@ class Comparison:
               "files each,", len(entry["readonly"]), "read-only checks", flush=True)
         return first
 
-    def pgo(self, mode=None):
+    def pgo(self, mode, dispatch_sources=None):
         name = mode or "ordinary"
         flags = ["--lto", mode] if mode else []
-        trained = self.batch("generate-" + name, PGO_SOURCES, [*flags, "--profile-generate"], True)
+        host = self.work / "host.o"
+        sources = dispatch_sources or PGO_SOURCES
+        if dispatch_sources:
+            name += "-dispatch"
+            flags.extend(["--cpu", "dispatch"])
+            host = self.work / "dispatch.o"
+        trained = self.batch("generate-" + name, sources, [*flags, "--profile-generate"], True)
         raw = self.work / (name + ".profraw")
         indexed = self.work / (name + ".profdata")
 
@@ -167,17 +173,24 @@ class Comparison:
             products = sorted(batch.glob("*.lto.obj" if mode else "*.o"))
             exe = self.work / (name + ("-training" if training else "-evaluation"))
             link = ["-Wl,-u,__llvm_profile_runtime", self.runtime] if training else []
-            self.run("clang++-21", "-fno-lto", self.work / "host.o", *products, *link, "-o", exe)
+            self.run("clang++-21", "-fno-lto", host, *products, *link, "-o", exe)
             profile = raw if training else self.work / (name + "-unexpected.profraw")
-            action = "train" if training else "evaluate"
-            text = self.run(exe, action, LLVM_PROFILE_FILE=str(profile))
-            if not text.strip().isdigit() or int(text) <= 0 or profile.exists() != training:
+            if dispatch_sources:
+                abi = json.loads((batch / "bounded.abi.json").read_text())
+                text = self.run(exe, 2, abi["atoms"]["overflow"], LLVM_PROFILE_FILE=str(profile))
+                # The native driver independently checks CPUID and the OS register mask.
+                valid = re.fullmatch(r"host=([012]) wide=\1 bounded=\1", text.strip())
+            else:
+                action = "train" if training else "evaluate"
+                text = self.run(exe, action, LLVM_PROFILE_FILE=str(profile))
+                valid = text.strip().isdigit() and int(text) > 0
+            if not valid or profile.exists() != training:
                 raise RuntimeError(f"unexpected host output or profile for {exe}: {text!r}")
 
         execute(trained, True)
         self.run("llvm-profdata-21", "merge", raw, "-o", indexed)
         before = stamp(indexed)
-        evaluated = self.batch("use-" + name, PGO_SOURCES, [*flags, "--profile-use", indexed], True)
+        evaluated = self.batch("use-" + name, sources, [*flags, "--profile-use", indexed], True)
         unchanged(indexed, before)
         self.results["use-" + name]["profile_sha256"] = digest(indexed)
         execute(evaluated, False)
@@ -208,8 +221,12 @@ class Comparison:
             self.batch(mode + "-dispatch", group, ["--cpu", "dispatch", "--lto", mode], True)
         self.run("clang++-21", "-O3", "-std=c++20", "-fno-lto", "-c", "tests/llvm_pgo/host.cpp",
                  "-o", self.work / "host.o")
+        self.run("clang++-21", "-O2", "-std=c++20", "-march=x86-64", "-fno-lto", "-fno-fast-math",
+                 "-ffp-contract=off", "-c", "tests/llvm_lto_dispatch/driver.cpp",
+                 "-o", self.work / "dispatch.o")
         for mode in (None, "thin", "full"):
             self.pgo(mode)
+            self.pgo(mode, group)
         count = sum(len(r["outputs"]["native"]) for r in self.results.values())
         readonly = sum(len(r["readonly"]) for r in self.results.values())
         report = {"compilers": tools, "batches": self.results, "runtime": digest(self.runtime),

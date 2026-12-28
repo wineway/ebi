@@ -406,26 +406,26 @@ public:
         const bool training = options.nativeOptions.contains("--profile-generate");
         auto use = options.nativeOptions.find("--profile-use");
         const bool profiling = training || use != options.nativeOptions.end();
-        if (profiling &&
-            ((training && use != options.nativeOptions.end()) || probe || needsContext(program) ||
-             link != options.nativeOptions.end() || options.nativeOptions.contains("--cpu") ||
-             options.nativeOptions.contains("--host-integer") ||
-             options.nativeOptions.contains("--no-gc-budget")))
-            throw Error("E_LLVM_OPTION: choose one profile mode for a baseline object build "
-                        "without a runtime or external adapters");
+        // Profile the dispatch graph itself. Its target-specific kernels and
+        // baseline selector must be identical for training and profile use.
+        auto portableHost = [&] {
+            const auto cpu = options.nativeOptions.find("--cpu");
+            return !probe && !needsContext(program) && link == options.nativeOptions.end() &&
+                   (cpu == options.nativeOptions.end() || cpu->second == "dispatch") &&
+                   !options.nativeOptions.contains("--host-integer") &&
+                   !options.nativeOptions.contains("--no-gc-budget");
+        };
+        if (profiling && ((training && use != options.nativeOptions.end()) || !portableHost()))
+            throw Error("E_LLVM_OPTION: choose one profile mode for a baseline or dispatched "
+                        "object build without a runtime or external adapters");
         if (auto request = options.nativeOptions.find("--lto");
             request != options.nativeOptions.end()) {
             plan->lto = request->second;
             plan->lowering.separateUnits = true;
-            const auto cpu = options.nativeOptions.find("--cpu");
-            if ((plan->lto != "thin" && plan->lto != "full") || probe ||
-                program.modules.size() < 2 || needsContext(program) ||
-                link != options.nativeOptions.end() ||
-                (cpu != options.nativeOptions.end() && cpu->second != "dispatch") ||
-                options.nativeOptions.contains("--host-integer") ||
-                options.nativeOptions.contains("--no-gc-budget"))
-                throw Error("E_LLVM_OPTION: --lto thin or full requires a group of ordinary "
-                            "baseline modules without a runtime or external adapters");
+            if ((plan->lto != "thin" && plan->lto != "full") || program.modules.size() < 2 ||
+                !portableHost())
+                throw Error("E_LLVM_OPTION: --lto thin or full requires a group of baseline or "
+                            "dispatched modules without a runtime or external adapters");
             if (options.linkInputs.empty())
                 throw Error("E_LINK_INPUTS: missing LTO input snapshot");
             plan->linkInputs = digest(options.linkInputs);

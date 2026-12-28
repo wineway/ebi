@@ -42,8 +42,12 @@ ebi_test(llvm_lto_dispatch llvm_lto_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_O
 add_test(NAME llvm_pgo COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/llvm_pgo.py" "$<TARGET_FILE:ebi>" "${CMAKE_CXX_COMPILER}"
     "${EBI_OBJDUMP}" "${EBI_PROFDATA}" "${EBI_PROFILE_RUNTIME}")
-set_tests_properties(llvm_pgo PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
+add_test(NAME llvm_dispatch_profile COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/llvm_dispatch_profile.py" "$<TARGET_FILE:ebi>" "${CMAKE_CXX_COMPILER}"
+    "${EBI_OBJDUMP}" "${EBI_PROFDATA}" "${EBI_PROFILE_RUNTIME}" "${EBI_LLVM_DIS}")
+set_tests_properties(llvm_pgo llvm_dispatch_profile PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 if(EBI_PROFILE_RUNTIME)
+    set(cpu_profile_tools "${EBI_PROFDATA}" "${EBI_PROFILE_RUNTIME}")
     add_test(NAME pgo_measurement COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/benchmarks/native/pgo/measure.py" --smoke
         --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"
@@ -53,7 +57,7 @@ if(EBI_PROFILE_RUNTIME)
 endif()
 ebi_test(llvm_cpu_dispatch llvm_cpu_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
     "${PROJECT_BINARY_DIR}/aot-cpu-dispatch")
-ebi_test(llvm_cpu_features llvm_cpu_features.py "${EBI_BENCH_CLANG}")
+ebi_test(llvm_cpu_features llvm_cpu_features.py "${EBI_BENCH_CLANG}" ${cpu_profile_tools})
 ebi_test(llvm_entry_contracts llvm_entry_contracts.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
     "${PROJECT_BINARY_DIR}/aot-entry-contracts")
 ebi_test(llvm_entry_helpers llvm_entry_helpers.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"

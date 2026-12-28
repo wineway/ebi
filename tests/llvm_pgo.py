@@ -40,7 +40,7 @@ def build(dest, *options, inputs=None, verify=False, error=None):
         check(result.startswith(f"verified {kind} batch orders (read-only"), result)
 
 
-def objects(paths, instrumented):
+def objects(paths, instrumented, *, exports=EXPORTS):
     """Check the public ELF definitions and the actual training counter storage."""
     public, versions, counters = [], [], 0
     for path in paths:
@@ -59,7 +59,7 @@ def objects(paths, instrumented):
         else:
             check("__llvm_prf_" not in table and "__llvm_profile_" not in table, path)
     check(versions == ([paths[0]] if instrumented else []), (paths, versions))
-    check(sorted(public) == sorted(set.union(*EXPORTS.values())), (paths, public))
+    check(sorted(public) == sorted(set.union(*exports.values())), (paths, public))
     return counters
 
 

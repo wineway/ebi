@@ -2,6 +2,7 @@
 
 import ctypes as c
 import itertools
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -9,6 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from llvm_host import check
+from llvm_lto import run, snapshot
 
 SOURCE = Path(__file__).resolve().parents[1] / "benchmarks/ebi/bench_sum.ebi"
 LEAF1 = (0, 9, 19, 20, 23, 26, 27, 28)  # SSE3 through AVX, including OSXSAVE
@@ -46,6 +48,7 @@ define i32 @read_cache() {
             check(0 <= chosen <= (1 if limit == "avx2" else 2), chosen)
         check(host.read_cache() == chosen, (n, host.read_cache(), chosen))
     check(host.ebi_cpu_v1_9_bench_sum() == chosen, chosen)
+    return chosen
 
 
 def check_inlining(ebi, work, limit):
@@ -61,6 +64,59 @@ def check_inlining(ebi, work, limit):
         calls = r"call [^\n]*@ebi_9_bench_sum_accumulate_3\.baseline\("
         check(body and len(re.findall(calls, body[0])) == 1 and
               len(re.findall(calls, ir)) == expected, directory)
+
+
+def short_profile(ebi, clang, root, profdata, runtime):
+    # A workload entirely below the dispatch threshold never probes the CPU.
+    # Keep every cold record so a later host can still use the full selector.
+    train, use = root / "train", root / "use"
+    flags = (ebi, "build", SOURCE, "-O3", "--cpu", "dispatch", "--emit-llvm")
+    run(*flags, "--profile-generate", "-o", train)
+    host = root / "short.cpp"
+    host.write_text("""
+#include <cstdint>
+extern "C" unsigned ebi_9_bench_sum_sum_1(void*, const uint32_t*, uint64_t);
+int main() {
+    uint32_t input[65];
+    for (unsigned i = 0; i < 65; ++i)
+        input[i] = i;
+    for (unsigned n = 0; n < 64; ++n) {
+        uint64_t sum = 42;
+        if (ebi_9_bench_sum_sum_1(&sum, input, n) || sum != n * (n - 1) / 2)
+            return 1;
+    }
+}
+""")
+    raw, indexed = root / "short.profraw", root / "short.profdata"
+    run(clang, "-march=x86-64", host, train / "bench_sum.o", "-Wl,-u,__llvm_profile_runtime",
+        runtime, "-o", root / "trainer")
+    run("env", f"LLVM_PROFILE_FILE={raw}", root / "trainer")
+    run(profdata, "merge", raw, "-o", indexed)
+    run(*flags, "--profile-use", indexed, "-o", use)
+    profile = json.loads((use / "bench_sum.abi.json").read_bytes())["profile"]
+    symbols = {row["symbol"]: row["observed"] for row in profile["functions"]}
+    kernel = "ebi_9_bench_sum_accumulate_3"
+    for name in ("ebi.cpu.detect", "ebi.cpu.select", "ebi_cpu_v1_9_bench_sum",
+                 kernel + ".avx2", kernel + ".avx512", kernel + ".dispatch"):
+        check(symbols[name] is False, (name, symbols))
+    check(symbols[kernel + ".baseline"] is True, symbols)
+
+    expected = check_short_inputs((use / "bench_sum.ll").read_text(), clang, root, "avx512")
+    # Exercise the published machine code as well as the cache probe above.
+    image = root / "short.so"
+    run(clang, "-shared", "-nostdlib", "-Wl,--no-undefined", use / "bench_sum.o", "-o", image)
+    library = c.CDLL(str(image))
+    output = c.c_uint64(0)
+    words = (c.c_uint32 * 65)(*range(65))
+    status = library.ebi_9_bench_sum_sum_1(c.byref(output), words, c.c_uint64(65))
+    check(status == 0 and output.value == 2080, (status, output.value))
+    check(library.ebi_cpu_v1_9_bench_sum() == expected, expected)
+
+    # Sparse merging drops exactly the records for paths that did not run.
+    before = snapshot(use)
+    run(profdata, "merge", "--sparse", raw, "-o", indexed)
+    run(*flags, "--profile-use", indexed, "-o", use, error="E_LLVM_PROFILE")
+    check(snapshot(use) == before, "incomplete profile changed the previous publication")
 
 
 def detector(ebi, clang, root, limit):
@@ -128,6 +184,8 @@ def test(choose, ceiling):
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="ebi-cpu-flags-") as tmp:
+        if len(sys.argv) == 5:
+            short_profile(sys.argv[1], sys.argv[2], Path(tmp), *sys.argv[3:])
         for cap, name in enumerate(("avx2", "avx512"), 1):
             count = test(detector(sys.argv[1], sys.argv[2], Path(tmp), name), cap)
             print(f"PASS {name} selector decisions and XGETBV guard for {count} register sets")
