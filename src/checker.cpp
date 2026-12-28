@@ -124,6 +124,56 @@ void freeTypes(const Ty& t,std::set<std::string>& vars) {
     if (t->kind==K::Var) vars.insert(t->name);
     for (auto& a : t->args) freeTypes(a,vars);
 }
+// Branches check their tails immediately, including branches nested inside
+// constructors. Keep the fixed structure, but leave value positions open
+// until *all* contributions are known. Callback domains, constructor heads
+// and index constraints still use their own contextual typing rules.
+Ty valueHint(const Ty& t) {
+    if (t->kind==K::Var) return ty(K::Any);
+    if (t->kind!=K::Product && t->kind!=K::List && t->kind!=K::Cons &&
+        t->kind!=K::Map && t->kind!=K::Union && !modeType(t)) return t;
+    auto fields=t->args;
+    for (auto& field : fields) field=valueHint(field);
+    return withArgs(t,std::move(fields));
+}
+// A callback can produce another candidate. Only an accumulator must
+// already admit its next iteration. Widen its literal seed in the context
+// of the lambda, without changing a binding or a narrowed machine format.
+Ty lambdaHint(const Ty& formal,Subst& known) {
+    if (formal->args.empty()) return formal;
+    auto& output=formal->args.back();
+    for (size_t i=0;i+1<formal->args.size();++i) {
+        if (output->kind!=K::Var || !equal(output,formal->args[i])) continue;
+        if (auto it=known.find(output->name);it!=known.end()) {
+            auto& seed=it->second;
+            if (seed->kind==K::Integer && !numericFormat(seed)) seed=range({},{});
+            if (seed->kind==K::Nil) seed=list(ty(K::Any));
+        }
+        return formal;
+    }
+    auto fields=formal->args;
+    fields.back()=valueHint(output);
+    return withArgs(formal,std::move(fields));
+}
+// A direct decimal literal can take a machine format from a resolved
+// context. A closed literal constructor has no bindings or effects, so we
+// can type its literals after the independent values, just like callbacks.
+bool contextualLiteral(const Node& e) {
+    bool decimal=false;
+    auto literal=[&](auto&& self,const Node& x) -> bool {
+        if (x->sourceConstraint || x->stack || x->gc ||
+            (x->op==Op::Map && x->text=="update")) return false;
+        switch (x->op) {
+        case Op::Float: decimal=true; return x->numericLiteral;
+        case Op::Int: return x->numericLiteral;
+        case Op::Atom: case Op::String: case Op::Nil: return true;
+        case Op::Map: case Op::Field: case Op::Tuple: case Op::Cons:
+            return std::ranges::all_of(x->args,[&](const Node& arg){return self(self,arg);});
+        default: return false;
+        }
+    };
+    return literal(literal,e) && decimal;
+}
 bool shapeFits(const Ty& actual,const Ty& formal) {
     if (pureVariable(formal)) return true;
     // A variant payload may itself be a generic callback. Infer from its
@@ -136,6 +186,10 @@ bool shapeFits(const Ty& actual,const Ty& formal) {
         return true;
     }
     if (isList(formal) && isList(actual)) return true;
+    // Check the tag and required keys before inferring the payload. An
+    // unresolved value parameter cannot rule out the map alternative.
+    if (formal->kind==K::Map && contains(formal,K::Var))
+        return subtype(actual,valueHint(formal));
     return meet(base(actual),base(formal))->kind!=K::Bottom;
 }
 } // namespace
@@ -653,23 +707,34 @@ void Checker::require(const Node& e,const Ty& actual,const Ty& expected,Env& env
     fail(e->loc,message);
 }
 
-void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst,Env& env) {
+void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst,Env& env,
+                    Subst* callbackInputs) {
     auto a=zonk(actual);
     if (a->kind==K::Bottom) return;
     if (modeType(formal)) {
-        unify(formal->args[0],modeType(a)?a->args[0]:a,e,subst,env);
+        unify(formal->args[0],modeType(a)?a->args[0]:a,e,subst,env,callbackInputs);
         return;
     }
     if (formal->kind==K::Var) {
         auto [it,first]=subst.emplace(formal->name,a);
-        if (!first && !equal(it->second,a))
+        // Equal value domains can retain different machine formats after
+        // narrowing. Let the union operation check that metadata as well.
+        if (!first && it->second!=a)
             it->second=unionOf({it->second,a});
+        return;
+    }
+    // A mode on a whole aggregate or callback leaves its shape intact.
+    // Inspect that shape only for inference. The original argument still
+    // determines ownership, permissions and callback usage.
+    if (modeType(a) && (formal->kind==K::Product || formal->kind==K::Cons ||
+                        formal->kind==K::List || formal->kind==K::Union || formal->kind==K::Fun)) {
+        unify(formal,a->args[0],e,subst,env,callbackInputs);
         return;
     }
     if (formal->kind==K::Hkt && a->kind==K::Hkt) {
         if (formal->name!=a->name || formal->module!=a->module)
             fail(e->loc,"E_HKT_MISMATCH: expected "+show(formal)+", got "+show(a));
-        unify(formal->args.at(0),a->args.at(0),e,subst,env);
+        unify(formal->args.at(0),a->args.at(0),e,subst,env,callbackInputs);
         return;
     }
     // A bound is a constraint, never a candidate for inference by shape.
@@ -679,7 +744,6 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
         // Look up each literal key across the whole actual union. A field
         // absent on one path cannot infer a parameter on the others. The
         // ordinary argument check still validates all fields after inference.
-        Subst inferred;
         for (auto& field : formal->args) {
             auto& key=field->args[0];
             auto& type=field->args[1];
@@ -687,10 +751,8 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
             if (field->name!=":=" || mapKey(key).empty() || !contains(type,K::Var) ||
                 dependent(type)) continue;
             if (auto value=requiredMapField(a,key))
-                unify(type,value,e,inferred,env);
+                unify(type,value,e,subst,env,callbackInputs);
         }
-        // A field must still satisfy parameters fixed by earlier arguments.
-        subst.merge(inferred);
         return;
     }
     if (a->kind==K::Union) {
@@ -698,16 +760,16 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
             // The alternatives describe a single evaluation. Bind its
             // index once, even if the expression has no symbolic name.
             indices(formal,a,e,subst,env,true);
-            if (formal->kind==K::Val) unify(formal->args[1],a,e,subst,env);
+            if (formal->kind==K::Val) unify(formal->args[1],a,e,subst,env,callbackInputs);
             return;
         }
-        for (auto& branch : a->args) unify(formal,branch,e,subst,env);
+        for (auto& branch : a->args) unify(formal,branch,e,subst,env,callbackInputs);
         return;
     }
     if (formal->kind==K::Union) {
         for (auto& branch : formal->args)
             if (shapeFits(a,branch)) {
-                unify(branch,a,e,subst,env);
+                unify(branch,a,e,subst,env,callbackInputs);
                 break;
             }
         return;
@@ -723,15 +785,15 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
                 fail(e->loc,"E_ARRAY_LENGTH: expected shared length "+show(it->second)+
                             ", got "+show(data->args[0]));
         }
-        unify(formal->args.back(),data->args.back(),e,subst,env);
+        unify(formal->args.back(),data->args.back(),e,subst,env,callbackInputs);
         return;
     }
     if (dependent(formal) && formal->kind!=K::Fin)
         indices(formal,a,e,subst,env,true);
     if (formal->kind==K::Val) {
-        unify(formal->args[1],a,e,subst,env);
+        unify(formal->args[1],a,e,subst,env,callbackInputs);
     } else if ((formal->kind==K::List || formal->kind==K::Vector) && isList(a)) {
-        unify(formal->args.back(),itemType(a),e,subst,env);
+        unify(formal->args.back(),itemType(a),e,subst,env,callbackInputs);
     } else if (formal->kind==a->kind && formal->args.size()==a->args.size() &&
                (a->kind==K::Product || a->kind==K::Fun || a->kind==K::Adt || a->kind==K::Cons)) {
         auto alias=a->kind==K::Adt?program.alias(formal):nullptr;
@@ -740,7 +802,14 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
             auto child=a->kind==K::Product && dependent(formal->args[i]) ?
                        tupleField(e,i,a->args[i],env) :
                        e->op==Op::Tuple && i<e->args.size() ? e->args[i] : e;
-            unify(formal->args[i],a->args[i],child,subst,env);
+            // An input to a callback limits what it may receive. Keep
+            // that information separate from produced values and reverse
+            // direction again for a nested callback input.
+            if (callbackInputs && a->kind==K::Fun && i+1<a->args.size() &&
+                !dependent(formal->args[i]))
+                unify(formal->args[i],a->args[i],child,*callbackInputs,env,&subst);
+            else
+                unify(formal->args[i],a->args[i],child,subst,env,callbackInputs);
         }
     }
 }
@@ -748,52 +817,54 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
 Ty Checker::apply(const Node& e,const Signature& sig,const Nodes& args,Env& env,Ty hint,
                   const Subst* heads) {
     if (sig.inputs.size()!=args.size()) fail(e->loc,"wrong number of arguments");
-    Subst subst;
+    Subst subst,callbackInputs;
     Types actual(args.size());
     std::map<size_t,Env> proofSites;
-    std::vector<size_t> order;
-    // Synthesize concrete arguments before checking callbacks against their domains.
-    for (bool callback : {false,true})
-        for (size_t i=0;i<args.size();++i)
-            if ((args[i]->op==Op::Lambda || args[i]->op==Op::Ref)==callback)
-                order.push_back(i);
-    for (auto i : order) {
+    std::vector<size_t> order,literals,callbacks;
+    // Only the checker visits arguments in phases. Core retains source order.
+    for (size_t i=0;i<args.size();++i) {
+        auto& formal=sig.inputs[i];
+        if (args[i]->op==Op::Lambda || args[i]->op==Op::Ref)
+            callbacks.push_back(i);
+        else if (contains(formal,K::Var) && !dependent(formal) && contextualLiteral(args[i]))
+            literals.push_back(i);
+        else order.push_back(i);
+    }
+    const auto literalBegin=order.size();
+    order.insert(order.end(),literals.begin(),literals.end());
+    const auto literalEnd=order.size();
+    order.insert(order.end(),callbacks.begin(),callbacks.end());
+    // Higher-kinded calls solve the shared payload with the selected
+    // Behaviour. Ordinary calls infer values independently of input bounds.
+    const bool ordinaryTypes=!heads && sig.constructors.empty();
+    Subst literalContext;
+    for (size_t step=0;step<order.size();++step) {
+        auto i=order[step];
         auto formal=callable(sig.inputs[i]);
-        // An accumulator passed back into a callback must admit the next
-        // iteration, even when the seed is an integer literal such as 0.
-        if (formal->kind==K::Fun && !formal->args.empty()) {
-            for (size_t j=0;j+1<formal->args.size();++j) {
-                auto param=formal->args[j];
-                if (param->kind==K::Var && equal(param,formal->args.back()) &&
-                    subst.contains(param->name)) {
-                    auto& seed=subst.at(param->name);
-                    if (seed->kind==K::Integer) seed=range({},{});
-                    if (seed->kind==K::Nil) seed=list(ty(K::Any));
-                }
-            }
-        }
         auto& arg=args[i];
-        auto known=formal->kind==K::Fun ? instanceArguments(subst) : subst;
-        if ((heads || formal->application) && arg->op==Op::Call && !dependent(formal)) {
+        bool literal=step>=literalBegin && step<literalEnd;
+        // Do not let the first literal choose the next one's format.
+        if (literal && step==literalBegin) literalContext=subst;
+        auto known=literal ? literalContext : subst;
+        auto context=formal;
+        if (formal->kind==K::Fun) {
+            known.insert(callbackInputs.begin(),callbackInputs.end());
+            known=instanceArguments(known);
+            if (arg->op==Op::Lambda && !dependent(formal))
+                context=lambdaHint(formal,known);
+        } else if ((heads || formal->application) && arg->op==Op::Call && !dependent(formal)) {
             // A nested call can use the named container as a hint. Its
             // missing payload (e.g. an error or none) cannot supply a free
             // type variable from this call as evidence for later callbacks.
             std::set<std::string> elements;
             freeTypes(formal,elements);
             for (auto& name : elements) known.try_emplace(name,ty(K::Bottom));
+        } else if (!literal && contains(formal,K::Var) && !dependent(formal)) {
+            // A bare variable supplies no result context to a nested call.
+            context=formal->kind==K::Var ? Ty{} : valueHint(formal);
         }
-        // A block or branch checks its tail against the hint immediately.
-        // An unbound formal is introduced by this very argument and cannot
-        // be required as an independent equality inside that tail.
+        auto expected=substitute(context,known);
         bool branch=arg->op==Op::Case || arg->op==Op::If || arg->op==Op::Block;
-        if (branch && formal->kind==K::Map && contains(formal,K::Var)) {
-            // Retain required keys, fixed fields and previously inferred
-            // parameters. Only the hint sees these temporary upper bounds.
-            std::set<std::string> names;
-            freeTypes(formal,names);
-            for (auto& name : names) known.try_emplace(name,ty(K::Any));
-        }
-        auto expected=substitute(formal,known);
         if (branch && (formal->kind==K::Nat || formal->kind==K::Index) &&
             formal->args[0]->kind==K::Value && !known.contains(formal->args[0]->name))
             expected=natural();
@@ -820,8 +891,11 @@ Ty Checker::apply(const Node& e,const Signature& sig,const Nodes& args,Env& env,
         auto t=infer(arg,proof?local:env,expected);
         if (proof) --inProof;
         actual[i]=t;
-        unify(formal,t,arg,subst,env);
+        unify(formal,t,arg,subst,env,ordinaryTypes ? &callbackInputs : nullptr);
     }
+    // Retain a domain only if no argument or callback result supplied a
+    // value. The final function subtype check verifies every input bound.
+    subst.merge(callbackInputs);
     std::set<std::string> vars;
     for (auto& input : sig.inputs) freeTypes(input,vars);
     freeTypes(sig.output,vars);
@@ -874,6 +948,7 @@ Ty Checker::apply(const Node& e,const Signature& sig,const Nodes& args,Env& env,
                       (e->module.empty() || e->module=="erlang"));
         require(args[i],actual[i],t,env,ordinary);
     }
+    genericUsage.add(current,e,subst);
     if (heads && !heads->empty()) {
         checkSelectedHeads(e,*heads,actual);
         bindInstance(e,sig,subst,*heads);
@@ -1553,6 +1628,7 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
                 if (usageConstraint(bound)) requireUsage(e,sub.at(name),bound);
                 else require(e,sub.at(name),substitute(bound,sub),env);
             }
+            genericUsage.add(current,e,sub);
             if (requiresResourceInstance(e,sig,sub)) bindInstance(e,sig,sub,{});
             t=substitute(t,instanceArguments(sub));
         }
@@ -1741,6 +1817,7 @@ void Checker::run() {
         aggregateJoins.clear();
         checkedAggregates.clear();
     }
+    genericUsage.resolve(program);
     sortInstances(program);
     nameVersions();
 }

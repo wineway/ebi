@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ebi/core.hpp"
+#include "ebi/generic_resources.hpp"
 
 namespace ebi {
 struct Binding {
@@ -40,6 +41,7 @@ bool openPatternType(const Ty& type);
 class Checker {
     Program& program;
     Function* current{};
+    GenericUsage genericUsage;
     unsigned fresh{}, captureLimit{};
     std::set<unsigned> privateBindings;
     std::map<Node,unsigned> versions;
@@ -122,7 +124,8 @@ class Checker {
                  Subst& args, Env& env, bool calling, IndexCheck check = IndexCheck::InContext);
     void require(const Node& e, const Ty& actual, const Ty& expected, Env& env,
                  bool allowHint = false, IndexCheck check = IndexCheck::InContext);
-    void unify(const Ty& formal, const Ty& actual, const Node& expr, Subst& subst, Env& env);
+    void unify(const Ty& formal, const Ty& actual, const Node& expr, Subst& subst, Env& env,
+               Subst* callbackInputs = nullptr);
     std::vector<const Function*> instanceStack;
     Ty genericCall(const Node& e, Env& env, const Ty& hint);
     Ty moduleCall(const Node& e, Env& env, const Ty& hint);

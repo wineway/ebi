@@ -50,6 +50,8 @@ dispose_or_keep(false, B) -> {kept, B}.
 
 The caller gives up the original binding on both paths. It can continue using the resource only through the result on the `{kept, NewB}` branch. If the second clause returned `ok` instead, that path would also destroy the resource on exit. If one path consumes a resource and another retains it, unconditional use after the join is invalid. The diagnostic should identify the allocation, consumption, and conflicting use.
 
+<a id="generic-ownership"></a>
+
 ## Generics and aggregates
 
 ```erlang
@@ -75,6 +77,10 @@ pass_owned(X) -> X.
 | `Send` | A value may be sent through a verified message representation. Purely numeric aggregates can be sent by value and immutable binaries can be shared. V1 forbids sending manually managed resources, borrows, local values, and closures that capture them |
 
 Infer required capabilities from actual use. A `when` clause may expose the constraints. Check the generic definition, every concrete instance, and any fallback implementation. Instances that require resource destruction cannot be used in totality proofs. `Send` alone gives no guarantee of zero-copy delivery.
+
+For a [shared type parameter](03-generics.md#generic-consistency) inferred as a union, check the required capabilities on every possible alternative, including nested fields. A single unique owner rules out copying the union. Cleanup follows the alternative actually present and releases each remaining owner once on normal and exceptional exits. The caller retains its owner across a read-only borrow. After a transfer, the old binding and its aliases cannot be used even when a new binding receives the same resource back. Widening the possible values of `T` cannot widen the writable payload of `cell(T)`, which remains invariant.
+
+When a generic function forwards a value to another generic function, propagate the callee's usage requirements through the actual substitution. Include requirements inferred from use and requirements declared in a `when` clause. Check them against the original arguments, including through recursive forwarding and specialization. Selecting the data representation of an instance cannot erase a capability requirement or grant a new permission to the callee. A callback receiving the value keeps its restrictions on copying and sending. Its declared input determines whether the callback can write or take ownership. Narrowing a binding with a pattern or a guard preserves these restrictions. Storing the same binding and its alias together requires `Copy`, and sending the value requires `Send`. An independently written literal has its own permissions even when its value matches the narrowed binding.
 
 Native objects are also classified by field. Plain Native objects contain no GC references or destruction obligations and need no scanning. Traced Native objects contain managed fields and require precise roots, safepoints, and reference updates after relocation. Resource Native objects contain resources. They must preserve field identities, track partial moves, and support cleanup on exceptions. If they also contain managed fields, they require scanning. V1 prioritizes Plain Native layouts. Reject a layout if the target lacks the scanning or cleanup support it needs. A plain-data view of manually managed bytes requires valid layout, alignment, initialization, and value ranges. Storing GC pointers or fabricating ownership is forbidden.
 

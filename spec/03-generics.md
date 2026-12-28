@@ -26,6 +26,25 @@ The target’s visibility, arity, parameter categories, and application result m
 
 When a formal parameter is a map with required constant keys, the compiler can infer type parameters from the corresponding fields of the argument. Match fields by key, allowing reordering and extra fields. Every reachable alternative of a union argument must satisfy the required key constraints. Check the whole argument after inference. Unknown keys, missing keys, or incompatible values cannot establish a successful match. This rule also applies to success values in [conditional matches](01-syntax.md#versions) and branches that return the original value.
 
+<a id="generic-consistency"></a>
+
+### Inferring and checking a shared type parameter
+
+When several ordinary value arguments contribute types for the same type parameter, infer the union of their possible values. Collect contributions from direct arguments, tuple fields, list elements and required constant map keys, including nested occurrences. Matching a formal parameter together with its corresponding argument in a different order must give the same value domain. Evaluation still takes place once per argument in source order.
+
+For example, consider these two signatures.
+
+```erlang
+-spec left(A, #{k := A}) -> ok.
+-spec right(#{k := A}, A) -> ok.
+```
+
+For an `i32()` binding `X` and an `f64()` binding `Y`, both `left(X, #{k => Y})` and `right(#{k => Y}, X)` infer `A = i32() | f64()`. Each value retains its format. The union alone cannot justify a [numeric comparison](04-numbers-layout.md#numeric-comparisons) between these values. A result of type `A` must account for both alternatives. A function returning only its first parameter can express that distinction with separate parameters in `first(A, B) -> A`.
+
+During inference a partial solution for a type parameter cannot impose a final upper bound on another contribution, including one obtained from a branch. Preserve fixed requirements on the surrounding type. After solving, check every argument against the instantiated signature, all declared bounds and the result against its use. An optional or unknown key cannot establish the presence of a required field. A callback must accept the entire domain it may receive. The rules for indices, constructor identity, writable storage and [resource permissions](05-ownership.md#generic-ownership) continue to apply.
+
+For `via(A, fun((A) -> ok)) -> A`, passing an `i32()` and a callback accepting `term()` leaves the result at `i32()`. The callback input constrains the values the function may pass to it. Use that input for inference only when there is no value candidate. Callback results contribute values in the ordinary direction. A direct floating-point literal can take a single known floating-point format from its context in either argument order. Bindings keep their original formats even when guards narrow them to the same singleton.
+
 ## Generic behaviors and static calls
 
 Passing a constructor alone requires no behavior. Declare an interface before calling abstract operations. The callbacks in an interface share `M`, and each callback quantifies its own ordinary type parameters. The existing `-behaviour(Name).` form remains compatible.
@@ -119,6 +138,8 @@ The first length specializations accept two integer vectors with the same length
 When one vector is empty and the other is nonempty, an ordinary definition may omit that row only if Rocq proves `False` from the row's original facts `N = 0` and `N > 0` about the same length. A total definition checks those facts inside the corresponding match branch. Both checks apply to the general definition and every requested instance.
 
 All versions preserve the original function body, clause order, arity, input domain, and resource constraints. Specialization makes no guarantees about vectorization, loop unrolling, or zero allocation. V1 and V2 provide no separate `template` syntax, partial specialization rules for user-supplied replacement implementations, or arbitrary compile-time program generation. The empty list `[]` belongs to several list types at once and still matches according to ordinary function clause semantics.
+
+Check a concrete instance against the same requirements as its fully substituted source signature. Reusing an instance must preserve map field requirements, numeric formats, layout identities, callback permissions and the origins of returned resources. A partial instance keeps the constraints on its unresolved parameters. Enabling or disabling partial specialization and loading the definition through a checked package must preserve the call's type, permissions, effects and cleanup obligations.
 
 Each checked instance determines the payload of a [typed heap object](10-library.md#heap) and must satisfy the [fixed storage constraints](04-numbers-layout.md#cell-layout). The compiler cannot generate an access while a type parameter remains unresolved or when only the size is known. Expanding a type alias preserves the original declaration identity, layout, and permissions. The type `cell(T)` is invariant in `T`. Permission to copy `T` grants no permission to copy its owner.
 

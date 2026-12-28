@@ -5,8 +5,25 @@
 namespace ebi {
 // A usage capability is a constraint on a substitution, never a value type.
 bool usageConstraint(const Ty& bound);
+bool containsRestrictedValue(const Ty& type);
+Ty preserveUsage(const Ty& source, const Ty& narrowed);
 bool containsLocalValue(const Ty& type);
 void requireUsage(const Node& at, const Ty& actual, const Ty& bound);
+// Retain the original substitution separately from the data arguments of
+// an instance. A null caller denotes an explicit specialization request.
+class GenericUsage {
+    struct Site {
+        Function* caller;
+        Function* target;
+        Node call;
+        Subst types;
+    };
+    std::vector<Site> sites;
+
+public:
+    void add(Function* caller, const Node& call, const Subst& types);
+    void resolve(Program& program) const;
+};
 bool requiresResourceInstance(const Node& call, const Signature& signature, const Subst& types);
 Subst instanceArguments(const Subst& types);
 Node genericReference(const Function& caller, Node value);

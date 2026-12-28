@@ -36,11 +36,14 @@ send_out(N) ->
 """
 
 
-def execute(host, obj, dest):
+def execute(host, obj, dest, *, generic=False):
     abi = json.loads((dest / "client.abi.json").read_text())
     public = {e["function"] for e in abi["entries"] if e["visibility"] == "external"}
     assert public == {"client:compute/2", "client:send_out/1"}, public
-    transfer, = [t for t in abi["transfers"] if t["function"] == "select"]
+    if generic:
+        transfer, = [t for t in abi["transfers"] if t["function"].startswith("$ebi$inst$")]
+    else:
+        transfer, = [t for t in abi["transfers"] if t["function"] == "select"]
     assert transfer["input"] == 2 and transfer["destructor_inputs"] == [1]
     exe = dest / "host"
     host.link(exe, obj, *sorted(dest.glob("*.o")))

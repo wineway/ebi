@@ -1,6 +1,7 @@
 #include "ebi/types.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/core.hpp"
+#include "ebi/generic_resources.hpp"
 #include "contract_types.hpp"
 #include "map_types.hpp"
 
@@ -18,7 +19,7 @@ Ty withArgs(const Ty& t, Types args) {
     if (args == t->args)
         return t;
     return std::make_shared<const Type>(t->kind,t->name,std::move(args),t->module,t->loc,
-                                        t->layout,t->application,t->numericFormat);
+                                        t->layout,t->application,t->numericFormat,t->usageLimit);
 }
 
 Ty withLayout(const Ty& t, std::shared_ptr<const LayoutSpec> layout) {
@@ -35,13 +36,26 @@ Ty withLayout(const Ty& t, std::shared_ptr<const LayoutSpec> layout) {
         layout=std::move(applied);
     }
     return std::make_shared<const Type>(t->kind,t->name,t->args,t->module,t->loc,
-                                        std::move(layout),t->application,t->numericFormat);
+                                        std::move(layout),t->application,t->numericFormat,t->usageLimit);
 }
 
 Ty withApplication(const Ty& t,const Ty& application) {
     if (application==t->application) return t;
     return std::make_shared<const Type>(t->kind,t->name,t->args,t->module,t->loc,
-                                        t->layout,application,t->numericFormat);
+                                        t->layout,application,t->numericFormat,t->usageLimit);
+}
+
+Ty restrictUsage(const Ty& t, UsageLimit limit) {
+    if (!t || limit<=t->usageLimit) return t;
+    if (t->kind==K::Union) {
+        // A later join can flatten a union. Keep the limit on each arm.
+        auto fields=t->args;
+        for (auto& arm : fields) arm=restrictUsage(arm,limit);
+        return withArgs(t,std::move(fields));
+    }
+    auto result=std::make_shared<Type>(*t);
+    result->usageLimit=limit;
+    return result;
 }
 
 Ty numericFormat(const Ty& t) {
@@ -164,8 +178,10 @@ struct Substitution {
 
     Ty rewrite(const Ty& t) {
         if (t->kind==K::Var || t->kind==K::Value || t->kind==K::Meta || t->kind==K::Level) {
-            if (auto it=map.find(t->name); it!=map.end())
-                return t->layout ? withLayout(it->second,t->layout) : it->second;
+            if (auto it=map.find(t->name); it!=map.end()) {
+                auto actual=restrictUsage(it->second,t->usageLimit);
+                return t->layout ? withLayout(actual,t->layout) : actual;
+            }
         }
         if (t->args.empty()) return t;
         if (t->kind==K::Pi || t->kind==K::Sigma) {
@@ -413,10 +429,6 @@ bool subtype(const Ty& a, const Ty& b) {
 }
 
 namespace {
-bool localField(const Ty& t) {
-    return (t->kind==K::Name && t->module=="ebi" && t->name=="local") ||
-           std::ranges::any_of(t->args,localField);
-}
 bool nativeDeclaration(const Ty& t) {
     return t->kind==K::Product && t->name.starts_with('#') && t->layout &&
            t->layout->key.second==-1 && t->layout->mode=="native";
@@ -493,50 +505,52 @@ bool preservesRecords(const Ty& actual, const Ty& required) {
 }
 
 namespace {
-// A range inclusion is not a conversion. Preserve alternatives whose
-// numeric formats would still have to be checked after a join or projection.
-bool sameNumericFormats(const Ty& a,const Ty& b) {
+// Preserve numeric formats and capability restrictions across a join.
+// Either can still affect a checked use after projecting a nested field.
+bool sameValueMetadata(const Ty& a,const Ty& b) {
     if (a==b) return true;
     // A field may already be a join when its enclosing aggregate joins.
     // Every source alternative needs a covering arm with its own format.
     if (a->kind==K::Union)
-        return std::ranges::all_of(a->args,[&](const Ty& arm){return sameNumericFormats(arm,b);});
+        return std::ranges::all_of(a->args,[&](const Ty& arm){return sameValueMetadata(arm,b);});
     if (b->kind==K::Union)
         return std::ranges::any_of(b->args,[&](const Ty& arm){
-            return subtype(a,arm) && sameNumericFormats(a,arm);
+            return subtype(a,arm) && sameValueMetadata(a,arm);
         });
+    if (a->usageLimit!=b->usageLimit) return false;
     if ((simpleInt(a) && simpleInt(b)) || (a->kind==K::Float && b->kind==K::Float))
         return equal(numericFormat(a),numericFormat(b));
     if (a->kind==K::Cons && b->kind==K::List)
-        return sameNumericFormats(a->args[0],b->args[0]) && sameNumericFormats(a->args[1],b);
+        return sameValueMetadata(a->args[0],b->args[0]) && sameValueMetadata(a->args[1],b);
     if (a->kind==K::Map && b->kind==K::Map) {
         if (equal(a,b)) {
             for (size_t i=0;i<a->args.size();++i)
-                if (!sameNumericFormats(a->args[i]->args[1],b->args[i]->args[1])) return false;
+                if (!sameValueMetadata(a->args[i]->args[1],b->args[i]->args[1])) return false;
             return true;
         }
         // Compare with each declared constraint. The format of one
         // literal field cannot stand in for the rest of a key domain.
         for (auto& field : b->args)
-            if (!sameNumericFormats(mapValueType(a,field->args[0]),field->args[1])) return false;
+            if (!sameValueMetadata(mapValueType(a,field->args[0]),field->args[1])) return false;
         return true;
     }
     if (a->kind!=b->kind || a->args.size()!=b->args.size()) return true;
     for (size_t i=0;i<a->args.size();++i)
-        if (!sameNumericFormats(a->args[i],b->args[i])) return false;
+        if (!sameValueMetadata(a->args[i],b->args[i])) return false;
     return true;
 }
 
-// Domain containment alone cannot remove a shorter lifetime on one arm.
-// Keep differing local paths until a projection or a checked use sees them.
+// A larger structural domain can hide a mode or a resource in a nested
+// field. Keep the alternatives until ownership and usage checks see them.
 bool coveredBy(const Ty& a,const Ty& b) {
-    if (!sameNumericFormats(a,b)) return false;
+    if (!sameValueMetadata(a,b)) return false;
     // base(fin(N)) and base(fin(M)) both denote non-negative integers.
     // This is a representation fact. Removing a branch would change the
     // domain that a declaration assumes and a caller must prove. Recurse
     // through the field types as well so that projections keep their bounds.
-    if (dependent(a) || dependent(b)) return equal(a,b);
-    return subtype(a,b) && (!localField(a) || equal(a,b)) && preservesRecords(a,b);
+    if (dependent(a) || dependent(b) || containsRestrictedValue(a) || containsRestrictedValue(b))
+        return equal(a,b);
+    return subtype(a,b) && preservesRecords(a,b);
 }
 
 // Simplifying an ordinary union can flatten all of its named alternatives.

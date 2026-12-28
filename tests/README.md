@@ -20,6 +20,16 @@ The standard tests cover the frontend, LLVM, and native execution. They include 
 ctest --preset clang -R '^(aggregate_types|llvm_aggregate_types|numeric_comparisons|heap_updates)$'
 ```
 
+## Generic substitution
+
+[Generic consistency](generic_consistency.py) swaps corresponding arguments and parameters, checks inferred unions and exercises ownership and usage constraints. It follows requirements through recursive calls, callbacks and private helpers. It repeats calls through source modules and checked packages with explicit requests and with partial specialization enabled and disabled. A mixed numeric union can pass the type checker while its native result representation remains unsupported.
+
+[Native generic calls](llvm_generic_consistency.py) run the [concrete contract host](llvm_module_contracts.cpp) against specialized functions. The host checks the transferred argument, releases, exceptional result slots and allocation quotas.
+
+```sh
+ctest --preset clang -R '^(generic_consistency|llvm_generic_consistency|generic_resources|specialize)$'
+```
+
 ## Cross-module contracts
 
 [Module contracts](module_contracts.py) compares a local call with qualified and imported calls using source files and checked packages. It checks alias visibility, argument evaluation, immediate and deferred effects, permissions, and owner positions through several modules. Each pair of provider definitions is checked in both directions against a saved summary, a package with replaced definitions, and a directory with a retained consumer.

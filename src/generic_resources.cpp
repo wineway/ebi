@@ -13,14 +13,6 @@ bool handle(const Ty& t) {
             (t->module == "ebi" && (t->name == "buffer" || t->name == "slice")));
 }
 
-bool constrained(const Ty& type) {
-    if (!type)
-        return false;
-    if (modeType(type) || handle(type))
-        return true;
-    return std::ranges::any_of(type->args, constrained);
-}
-
 const Type* findMode(const Ty& type, std::string_view mode) {
     if (!type || type->kind == K::Fun || type->kind == K::Pi)
         return nullptr;
@@ -39,26 +31,47 @@ bool localHere(Ty t) {
     return false;
 }
 
+bool supports(const Ty& t, std::string_view capability, bool* inherited = nullptr);
+
 // Permissions are selected at the formal parameter, including nested fields.
 // The allocation expression may be unique, but an unannotated A still means
 // a read-only argument. An explicit function type has its own fixed contract.
 Ty dataType(const Ty& t) {
     if (t->kind == K::Fun || t->kind == K::Pi)
         return t;
-    if (modeType(t) && (t->name == "unique" || t->name == "borrow" || t->name == "borrow_mut"))
-        return dataType(t->args.front());
+    if (modeType(t) && (t->name == "unique" || t->name == "borrow" || t->name == "borrow_mut")) {
+        auto data = dataType(t->args.front());
+        // Only retain a restriction that the payload does not already
+        // enforce. All buffer permissions have the same underlying handle.
+        if (t->name != "borrow" && supports(data, "copy"))
+            return restrictUsage(data, UsageLimit::NoCopyOrSend);
+        return supports(data, "send") ? restrictUsage(data, UsageLimit::NoSend) : data;
+    }
     Types fields;
     bool changed = false;
     for (auto& field : t->args) {
         fields.push_back(dataType(field));
         changed |= fields.back() != field;
     }
-    return changed ? withArgs(t, std::move(fields)) : t;
+    if (!changed)
+        return t;
+    // A borrowed buffer and an owned buffer contribute distinct restrictions
+    // at the call. Once these are checked, both supply the same data type to
+    // the instance. Preserve named layouts and proof-bearing alternatives.
+    if (t->kind == K::Union && !t->application && !t->layout && !dependent(t))
+        return unionOf(std::move(fields), t->loc);
+    return withArgs(t, std::move(fields));
 }
 
-bool supports(const Ty& t, std::string_view capability) {
+bool supports(const Ty& t, std::string_view capability, bool* inherited) {
     if (!t)
         return true;
+    if ((capability == "send" && t->usageLimit != UsageLimit::None) ||
+        (capability == "copy" && t->usageLimit == UsageLimit::NoCopyOrSend)) {
+        if (inherited)
+            *inherited = true;
+        return false;
+    }
     // The signature of a function does not describe its captures. Those are
     // checked on the closure and at its uses by the flow and ownership passes.
     if (t->kind == K::Fun || t->kind == K::Pi)
@@ -76,7 +89,8 @@ bool supports(const Ty& t, std::string_view capability) {
                             (capability == "send" && (t->name == "local" || t->name == "borrow"))))
             return false;
     }
-    return std::ranges::all_of(t->args, [&](auto& field) { return supports(field, capability); });
+    return std::ranges::all_of(t->args,
+                               [&](auto& field) { return supports(field, capability, inherited); });
 }
 
 std::string capabilityName(std::string_view name) {
@@ -119,6 +133,18 @@ struct UsageInference {
     Usage uses;
     std::map<unsigned, unsigned> aliases;
 
+    void use(const Node& value, const std::string& capability) {
+        record(uses, value->type, capability, value->loc);
+        if (!containsRestrictedValue(value->type))
+            return;
+        // A concrete callback argument can have no type variables left
+        // to record. Check the inherited limit at the actual operation.
+        // The ownership pass still handles moves of resource handles.
+        bool inherited = false;
+        if (!supports(dataType(value->type), capability, &inherited) && inherited)
+            requireUsage(value, value->type, ty(K::Name, capability, {}, "ebi", value->loc));
+    }
+
     unsigned identity(unsigned id) const {
         auto it = aliases.find(id);
         return it == aliases.end() ? id : it->second;
@@ -134,9 +160,9 @@ struct UsageInference {
         }
         if (e->op == Op::Var && fields && e->binding &&
             !fields->insert(identity(e->binding)).second)
-            record(uses, e->type, "copy", e->loc);
+            use(e, "copy");
         if (e->op == Op::BinaryOp && e->text == "!")
-            record(uses, e->args[1]->type, "send", e->loc);
+            use(e->args[1], "send");
         std::set<unsigned> nested;
         auto slots = aggregate(e) ? (fields ? fields : &nested) : nullptr;
         for (auto& arg : e->args)
@@ -165,7 +191,7 @@ Usage inferUsage(const Function& f) {
 // could drop the last mention of a restricted field. A mode on term() does
 // not supply the missing field paths needed to finalize an aggregate.
 void transfer(const Node& at, Ty actual, Ty formal, const Loc& declaration) {
-    if (!actual || !formal || actual->kind == K::Fun || !constrained(actual))
+    if (!actual || !formal || actual->kind == K::Fun || !containsRestrictedValue(actual))
         return;
     if (actual->kind == K::Union) {
         for (auto& arm : actual->args)
@@ -268,6 +294,39 @@ void checkNode(const Node& e) {
 }
 } // namespace
 
+bool containsRestrictedValue(const Ty& type) {
+    if (!type)
+        return false;
+    if (type->usageLimit != UsageLimit::None || modeType(type) || handle(type))
+        return true;
+    return std::ranges::any_of(type->args, containsRestrictedValue);
+}
+
+Ty preserveUsage(const Ty& source, const Ty& narrowed) {
+    if (source == narrowed || narrowed->kind == K::Bottom)
+        return narrowed;
+    // A test can refine an existing binding to a singleton. It cannot
+    // give that binding the permissions of the literal used in the test.
+    if (modeType(source) && !modeType(narrowed)) {
+        auto data = dataType(source);
+        if (data != source)
+            return preserveUsage(data, narrowed);
+    }
+    if (source->kind != K::Union || !containsRestrictedValue(source))
+        return restrictUsage(narrowed, source->usageLimit);
+    if (narrowed->kind == K::Union) {
+        auto arms = narrowed->args;
+        for (auto& arm : arms)
+            arm = preserveUsage(source, arm);
+        return withArgs(narrowed, std::move(arms));
+    }
+    auto result = narrowed;
+    for (auto& arm : source->args)
+        if (meet(arm, narrowed)->kind != K::Bottom)
+            result = preserveUsage(arm, result);
+    return result;
+}
+
 bool containsLocalValue(const Ty& type) {
     return findMode(type, "local") != nullptr;
 }
@@ -278,16 +337,68 @@ bool usageConstraint(const Ty& t) {
 }
 
 void requireUsage(const Node& at, const Ty& actual, const Ty& bound) {
-    if (supports(actual, bound->name))
+    bool inherited = false;
+    if (supports(actual, bound->name, &inherited))
         return;
     auto code = bound->name == "copy" ? "E_COPY" : bound->name == "drop" ? "E_DROP" : "E_SEND";
-    fail(at->loc, std::string(code) + ": " + show(actual) + " does not satisfy " +
-                      capabilityName(bound->name) + "\n" + bound->loc.str() + ": required here");
+    auto detail = inherited ? " with inherited permission restrictions" : "";
+    auto reason = at->loc == bound->loc ? "" : "\n" + bound->loc.str() + ": required here";
+    fail(at->loc, std::string(code) + ": " + show(actual) + detail + " does not satisfy " +
+                      capabilityName(bound->name) + reason);
+}
+
+void GenericUsage::add(Function* caller, const Node& call, const Subst& types) {
+    if (!call->target || call->abstractCall || types.empty())
+        return;
+    Subst relevant;
+    for (auto& [name, type] : types)
+        if (contains(type, K::Var) || containsRestrictedValue(type))
+            relevant.emplace(name, type);
+    if (!relevant.empty())
+        sites.push_back({caller, call->target, call, std::move(relevant)});
+}
+
+void GenericUsage::resolve(Program& program) const {
+    for (auto* f : program.order)
+        f->usage = inferUsage(*f);
+    // Every step adds a previously unseen (parameter, capability) pair.
+    // Follow the substitutions recorded before selecting an instance, so
+    // a recursive cycle cannot hide a requirement or keep growing a type.
+    bool changed;
+    do {
+        changed = false;
+        for (auto& site : sites) {
+            if (!site.caller)
+                continue;
+            auto& uses = site.caller->usage;
+            auto size = uses.size();
+            for (auto& [key, loc] : site.target->usage)
+                if (auto it = site.types.find(key.first); it != site.types.end())
+                    record(uses, it->second, key.second, loc);
+            changed |= size != uses.size();
+        }
+    } while (changed);
+    for (auto& site : sites) {
+        for (auto& [key, loc] : site.target->usage) {
+            auto it = site.types.find(key.first);
+            if (it == site.types.end())
+                continue;
+            try {
+                requireUsage(site.call, it->second, ty(K::Name, key.second, {}, "ebi", loc));
+            } catch (const Error& error) {
+                if (site.caller)
+                    throw;
+                fail(site.call->loc, "E_SPECIALIZE: " + std::string(error.what()) + " for " +
+                                         site.target->name() + "\n" + site.target->sig->loc.str() +
+                                         ": declaration here");
+            }
+        }
+    }
 }
 
 bool requiresResourceInstance(const Node& call, const Signature& signature, const Subst& types) {
     if (!call->target || call->abstractCall ||
-        !std::ranges::any_of(types, [](const auto& pair) { return constrained(pair.second); }))
+        std::ranges::none_of(types, containsRestrictedValue, &Subst::value_type::second))
         return false;
     if (call->target->external)
         fail(call->loc, "E_RESOURCE_ESCAPE: external generic call cannot hide a restricted value"
@@ -303,7 +414,7 @@ bool requiresResourceInstance(const Node& call, const Signature& signature, cons
 Subst instanceArguments(const Subst& types) {
     Subst result = types;
     for (auto& [_, type] : result)
-        if (constrained(type))
+        if (containsRestrictedValue(type))
             type = dataType(type);
     return result;
 }
@@ -371,14 +482,14 @@ void checkGenericUsage(Program& program) {
 
 std::vector<std::pair<std::string, std::string>> usageRequirements(const Function& f) {
     std::vector<std::pair<std::string, std::string>> requirements;
-    for (auto& [key, _] : inferUsage(f))
+    for (auto& [key, _] : f.usage)
         requirements.emplace_back(key.first, capabilityName(key.second));
     return requirements;
 }
 
 std::string dumpGenericUsage(const Function& f) {
     std::ostringstream out;
-    for (auto& [key, loc] : inferUsage(f))
+    for (auto& [key, loc] : f.usage)
         out << "  usage " << key.first << " requires " << capabilityName(key.second) << " at "
             << loc.str() << '\n';
     return out.str();

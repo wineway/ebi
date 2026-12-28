@@ -204,7 +204,8 @@ def negative():
         ("type mismatch", "-spec f(T) -> 1.\nf(A) -> maybe A=1 ?= 1, ok end."),
         ("type mismatch", "-spec f(T) -> 1.\nf(A) -> maybe 1 ?= A end."),
         ("type mismatch", "-spec share(T,#{data := T}) -> T.\n"
-                          "share(_,#{data := X}) -> X.\nf() -> share(1,#{data=>wrong})."),
+                          "share(_,#{data := X}) -> X.\n-spec f() -> 1.\n"
+                          "f() -> share(1,#{data=>wrong})."),
         ("incompatible repeated pattern variable", "-spec f(T,U) -> term().\n"
                                                    "f(A,B) -> {X,X} = {A,B}, ok."),
     ]

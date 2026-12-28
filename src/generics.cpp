@@ -738,6 +738,17 @@ struct InstanceKey {
             token(item, t->layout->mode);
             token(item, std::to_string(t->layout->alignment));
         }
+        // A guard can narrow distinct machine types to the same singleton.
+        // Only refinements carry this extra edge. Ordinary named formats
+        // are already represented by their module and name.
+        if (t->numericFormat) {
+            item += "N";
+            token(item, std::to_string(reference(t->numericFormat)));
+        }
+        if (t->usageLimit != UsageLimit::None) {
+            item += "U";
+            token(item, std::to_string(static_cast<int>(t->usageLimit)));
+        }
         token(item, std::to_string(reference(t->application)));
         for (auto& arg : t->args)
             token(item, std::to_string(reference(arg)));

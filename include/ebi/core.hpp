@@ -143,6 +143,9 @@ struct Function {
     std::string instanceKey;
     Subst constructorBindings;
     Specialization specialization;
+    // Requirements on each type parameter after checked calls have been
+    // followed through forwarding definitions and recursive groups.
+    std::map<std::pair<std::string, std::string>, Loc> usage;
     std::optional<DerivedFunction> derived;
     std::string name() const { return module + ":" + label(key); }
     bool pure() const { return mode != Mode::Runtime; }

@@ -19,6 +19,9 @@ enum class K {
 };
 struct Type;
 struct LayoutSpec;
+// A data argument can retain restrictions after removing the caller's
+// ownership mode. These limits never authorize writing or consumption.
+enum class UsageLimit { None, NoSend, NoCopyOrSend };
 using Ty = std::shared_ptr<const Type>;
 using Types = std::vector<Ty>;
 using Subst = std::map<std::string, Ty>;
@@ -36,11 +39,13 @@ struct Type {
     // Narrowing may produce an anonymous interval or a singleton. The
     // original machine format still determines how this value compares.
     Ty numericFormat;
+    UsageLimit usageLimit{};
 };
 Ty ty(K kind, std::string name = {}, Types args = {}, std::string module = {}, Loc loc = {});
 Ty withArgs(const Ty& type, Types args);
 Ty withLayout(const Ty& type, std::shared_ptr<const LayoutSpec> layout);
 Ty withApplication(const Ty& type, const Ty& application);
+Ty restrictUsage(const Ty& type, UsageLimit limit);
 Ty numericFormat(const Ty& type);
 Ty preserveNumericFormat(const Ty& source, const Ty& refined);
 Ty atom(const std::string& value);

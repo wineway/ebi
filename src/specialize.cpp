@@ -146,8 +146,14 @@ void selectRequested(Program& program, const Function& f, Subst& types) {
             const auto& wanted = binding.type;
             if (actual->layout || wanted->layout || actual->application || wanted->application)
                 break;
-            if (!equal(actual, wanted) &&
-                !(((actual->kind == K::Integer && wanted->kind == K::Range) ||
+            if (equal(actual, wanted)) {
+                // Structural equality omits nested constructor identities
+                // and narrowed formats. Keep them for the instance key.
+                candidate.emplace(binding.name, actual);
+                continue;
+            }
+            if (!(((actual->kind == K::Integer && wanted->kind == K::Range &&
+                    equal(numericFormat(actual), numericFormat(wanted))) ||
                    (actual->kind == K::Literal && wanted->kind == K::Atom) ||
                    (actual->kind == K::Binary && wanted->kind == K::Binary)) &&
                   subtype(actual, wanted)))
@@ -201,6 +207,7 @@ void Checker::explicitInstances(Function& f) {
             types.emplace(binding.name, binding.type);
         auto site = node(Op::Call, request.loc, f.key.first);
         site->target = &f;
+        genericUsage.add(nullptr, site, types);
         try {
             requiresResourceInstance(site, *f.sig, types);
             bindInstance(site, *f.sig, types, {}, InstanceSource::Explicit);

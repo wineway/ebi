@@ -32,13 +32,16 @@ Ty patternField(const Ty& input,size_t i) {
 }
 
 namespace {
+Ty patternTypes(const Ty& subject,const Ty& matched);
+
 // Pattern intersection can rebuild a product from its narrowed fields.
 // Keep the subject's format and preserve records when all matching arms agree.
-Ty patternTypes(const Ty& subject,const Ty& matched) {
+Ty patternShape(const Ty& subject,const Ty& matched) {
     if (subject==matched) return matched;
     if (simpleInt(subject) || simpleInt(matched) || subject->kind==K::Float ||
         matched->kind==K::Float) return preserveNumericFormat(subject,matched);
-    if (!hasNativeRecord(subject) && !contains(subject,K::Range) && !contains(subject,K::Float))
+    if (!hasNativeRecord(subject) && !contains(subject,K::Range) && !contains(subject,K::Float) &&
+        !containsRestrictedValue(subject))
         return matched;
     if (matched->kind==K::Union) {
         Types arms;
@@ -76,6 +79,10 @@ Ty patternTypes(const Ty& subject,const Ty& matched) {
         fields[i]=patternTypes(source->args[i],fields[i]);
     bool record=source->layout && source->layout->key.second==-1 && source->layout->mode=="native";
     return withArgs(record ? source : matched,std::move(fields));
+}
+
+Ty patternTypes(const Ty& subject,const Ty& matched) {
+    return preserveUsage(subject,patternShape(subject,matched));
 }
 
 Ty literal(const Node& p) {
@@ -481,7 +488,7 @@ bool Checker::narrow(const Node& e,Env& env,bool truth) {
             solutions[orig->name]=ty(K::Any);
             orig=ty(K::Any);
         }
-        b.type=preserveNumericFormat(orig,positive ? meet(orig,t) : subtract(orig,t));
+        b.type=preserveUsage(orig,preserveNumericFormat(orig,positive ? meet(orig,t) : subtract(orig,t)));
         if (b.type->kind==K::Bottom) env.reachable=false;
         if (b.type->kind==K::Integer && b.value && b.value->kind!=K::Integer &&
             subtype(b.type,natural())) {
