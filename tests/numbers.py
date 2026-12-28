@@ -470,10 +470,14 @@ def guards(s):
         error = s.run(s.ebi, "build", "float_guards.ebi", "-o", "out", status=1)
         require("E_LLVM_UNSUPPORTED" in error and "atom()" in error, error)
         require(not artifacts(s.work), "unsupported guard entry published an object")
-    reject(s, "non_exhaustive_guard", "f(f32(),f32()) -> atom()",
-           "f(X,Y) when X * Y > 0.0 -> yes", "non-exhaustive patterns")
-    reject(s, "non_exhaustive_if", "f(f32(),f32()) -> atom()",
-           "f(X,Y) -> if X * Y > 0.0 -> yes end", "non-exhaustive patterns")
+    for name, body in (("non_exhaustive_guard", "when X * Y > 0.0 -> yes"),
+                        ("non_exhaustive_if", "-> if X * Y > 0.0 -> yes end")):
+        with s.case(name, "diagnose incomplete coverage and keep the runtime failure"):
+            s.input("partial.ebi", "-module(partial).\n-spec f(f32(),f32()) -> atom().\n"
+                                   f"f(X,Y) {body}.\n")
+            s.run(s.ebi, "build", "partial.ebi", "-o", "out")
+            warning = s.record["commands"][-1]["stderr"]
+            require("W_NON_EXHAUSTIVE" in warning and "coverage not proved" in warning, warning)
     with s.case("resource_guard", "both branches drop the consumed buffer"):
         s.input("guard_owned.ebi", """-module(guard_owned).
 -spec f(unique(buffer()),f32(),f32()) -> ok.

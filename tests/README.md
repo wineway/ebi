@@ -10,6 +10,16 @@ ctest --preset native --parallel 3
 
 The standard tests cover the frontend, LLVM, and native execution. They include `proof_evidence`, `memory_lowering`, and `storage_lowering`, which run without an external verifier. The `backend` test compares the object files and reports from the default build with those from a build that explicitly selects LLVM. It also checks interface publication, rollback on failure, and concurrent reads and writes. The `backend_order` test checks the order of capability checks and artifact verification.
 
+## Ordered selection and match failures
+
+[Coverage tests](pattern_coverage.py) compare guards with boolean truth tables, check repeated names, captured variables, restricted failure values and rejected clauses, and distinguish a warning on ordinary partial code from a totality failure. [Native tests](llvm_patterns.py) inspect the first-column dispatch before optimization and run its generated objects at O0 through O3. The input sets include the full signed byte range and the high bit of a 64-bit unsigned integer.
+
+The [initialization tests](initialization.py) check which handler sees a failed match. The [typed-cell host](heap_updates/cell_select_native.cpp) counts scrutinee loads, selected writes and releases. The [resumption host](llvm_catch/driver.cpp) checks the same failure before and after a message wait, including a second wait in the handler.
+
+```sh
+ctest --preset clang --output-on-failure -R '^(pattern_coverage|llvm_patterns|initialization|llvm_cells|llvm_catch)$'
+```
+
 ## Core numeric semantics
 
 [`numeric_comparisons`](numeric_comparisons.py) checks type errors, contextual literals, guard refinements, checked interfaces and preservation of existing outputs after rejection. [`llvm_numeric_comparisons`](llvm_numeric_comparisons.py) exercises same-type comparisons, contextual literals, exact equality across types and explicit conversion at O0–O3. Cases include both operand orders, integer limits, adjacent floats, signed zero, nested tuples, guard failure and operand evaluation order. Invalid nonfinite inputs must leave the result slot untouched.

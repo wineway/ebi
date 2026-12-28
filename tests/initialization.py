@@ -182,6 +182,30 @@ def exceptional_exits():
 fail(B) -> ok=ebi_mem:write(B,0,<<1>>), erlang:error(stop).""")
 
 
+def match_failures():
+    alloc = "{ok,B}=heap:alloc(2), "
+    read = "{ok,_}=ebi_mem:read(B,0,1),ok"
+    gap = "[0, 1)"
+    helper = "-spec only(boolean())->ok.\nonly(true)->ok."
+    for expr, reason in (("only(F)", "function_clause"),
+                         ("if F -> ok end", "if_clause"),
+                         ("true=F, ok", "{badmatch,false}"),
+                         ("case F of true->ok end", "{case_clause,false}"),
+                         ("case {F,42} of {true,_}->ok end", "{case_clause,{_,42}}"),
+                         ("try F of true->ok catch error:{try_clause,_}->ok end",
+                          "{try_clause,_}")):
+        options = dict(args="F", sig="boolean()", helpers=helper if expr == "only(F)" else "")
+        start = alloc + f"try {expr} catch error:{reason}->"
+        run_check(start + f"{read}; _:_ -> ok end", bad=gap, **options)
+        run_check(start + f"ok; _:_ -> {read} end", **options)
+    # Only the unmatched value, including its unexamined fields, escapes.
+    run_check(alloc + f"try case {{F,42}} of {{true,_}}->ok end "
+              f"catch error:{{case_clause,{{_,43}}}}->{read}; _:_->ok end",
+              args="F", sig="boolean()")
+    run_check(alloc + f"try try only(F) after ok=ebi_mem:write(B,0,<<1>>) end "
+              f"catch error:function_clause->{read} end", helpers=helper, args="F", sig="boolean()")
+
+
 def identities_and_constants():
     alloc = "{ok,B}=heap:alloc(4), "
     both = alloc + "{ok,A}=heap:zalloc(4), "
@@ -370,7 +394,10 @@ def integer_paths():
         run_check(alloc + f"if {guard}->ok; true->{read} end")
         run_check(alloc + f"try if {guard}->ok; true->ok end catch error:badarith->{read} end",
                   bad=gap)
-        run_check(alloc + f"if true orelse ({guard})->ok; true->{read} end")
+        run_check(alloc + f"if true orelse ({guard})->ok; true->{read} end",
+                  why="unreachable clause")
+        run_check(alloc + f"try if true orelse ({guard})->ok end "
+                  f"catch error:badarith->{read} end")
     for n, bad in ((1, None), (2, gap)):
         run_check(alloc + f"if byte_size(<<1>>) =:= {n}->ok; true->{read} end", bad=bad)
         run_check(alloc + f"case <<1>> of <<{n}>>->ok; _->{read} end", bad=bad)
@@ -386,7 +413,10 @@ def division_paths():
         run_check(alloc + f"try {expr}, {read} catch error:badarith->ok end")
         run_check(alloc + f"try {expr}, ok catch error:badarith->{read} end", bad=gap)
         run_check(alloc + f"if not ({expr} == 0.0)->{read}; true->ok end")
-        run_check(alloc + f"if true orelse ({expr} == 0.0)->ok; true->{read} end")
+        run_check(alloc + f"if true orelse ({expr} == 0.0)->ok; true->{read} end",
+                  why="unreachable clause")
+        run_check(alloc + f"try if true orelse ({expr} == 0.0)->ok end "
+                  f"catch error:badarith->{read} end")
     run_check(alloc + f"case 0.0 / -2.0 =:= -0.0 of true->ok; false->{read} end")
     run_check(alloc + f"try 7.0 / 2.0, ok catch error:badarith->{read} end")
     run_check(alloc + f"try X / 2.0, ok catch error:badarith->{read} end",
@@ -519,6 +549,7 @@ with TemporaryDirectory(prefix="ebi-initialization-") as tmp:
     calls()
     path_and_command_results()
     exceptional_exits()
+    match_failures()
     identities_and_constants()
     correlated_paths()
     late_constraints()

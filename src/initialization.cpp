@@ -201,8 +201,25 @@ struct Analysis {
             }
             if (exhaustive)
                 for (auto& remaining : pending.paths) {
-                    auto exception = site && site->op == Op::Catch ? remaining.result : Value{};
-                    raise(std::move(remaining), std::move(exception));
+                    // An unmatched handler propagates its original exception.
+                    // case and try ... of retain the entire scrutinee, even
+                    // after a nested field or a guard failed to match.
+                    if (site && site->op == Op::Catch) {
+                        auto exception = remaining.result;
+                        raise(std::move(remaining), std::move(exception));
+                        continue;
+                    }
+                    auto reason = Value::atom("function_clause");
+                    if (site && site->op == Op::If)
+                        reason = Value::atom("if_clause");
+                    if (site && (site->op == Op::Case || site->op == Op::Try)) {
+                        auto tag = site->op == Op::Case ? "case_clause" : "try_clause";
+                        auto value = input.front();
+                        if (site->op == Op::Case && site->args.front()->op == Op::Var)
+                            value = remaining.lookup(site->args.front());
+                        reason = Value::tuple({Value::atom(tag), value});
+                    }
+                    raise(std::move(remaining), Value::tuple({Value::atom("error"), reason, {}}));
                 }
             return out;
         }

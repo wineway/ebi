@@ -275,6 +275,12 @@ void delivery(uint64_t mode) {
     run("guard_short", 6, 0, 1, "checked", nullptr, ok, y, "++RO");
     run("guard_false", 6, 255, 1, "guarded", nullptr, ok, y, "++RO");
     run("guard_true", 6, 1, 1, "guarded", nullptr, ok, x, "++RO");
+    run("select_first", 6, 1, 1, "select", nullptr, ok, x, "++RO");
+    run("select_second", 6, 2, 1, "select", nullptr, ok, y, "++RO");
+    run("select_miss", 6, 3, 1, "select", nullptr, INT32_MIN, unset, "++RO");
+    run("select_handle", 6, 0, 1, "select", "matched", ok, original, "++RO");
+    run("select_queued", 6, 0, 1, "select", "matched", ok, original, "++RO", Path::queued);
+    run("select_after", 6, 0, 0, "select", "matched", noMatch, unset, "++RO");
     run("body_slot_after", 6, 0, 1, "build", "retry", ok, original, "+++RRO");
     run("body_slot_short", 5, 0, 1, "build", "quota", ok, sum, "++!RO");
     run("body_temp_short", 3, 1, 1, nullptr, "quota", ok, sum, "+!O");

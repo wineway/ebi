@@ -156,31 +156,113 @@ void Emitter::guards(const RuntimeClause& clause, Env& env, Block* failure) {
     b.SetInsertPoint(matched);
 }
 
-Env Emitter::enterClause(const RuntimeClause& clause, const Values& inputs, const Env& outer,
-                         Block* failure) {
-    if (clause.patterns.size() != inputs.size())
-        reject(clause.loc, "inconsistent clause arity");
-    auto local = outer;
-    for (size_t i = 0; i < inputs.size(); ++i)
-        pattern(clause.patterns[i], inputs[i], local, failure);
-    guards(clause, local, failure);
-    return local;
-}
-
-void Emitter::clauses(const RuntimeClauses& choices, const Values& inputs, const Env& outer) {
+// All inputs have already been evaluated. Share a switch only across
+// consecutive literal heads, including the first field of an unpacked tuple.
+// A wildcard or binding in that position is a barrier. Failure of a later
+// column or a guard tries the next row for that key, then resumes at the
+// first row outside the switch.
+void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& inputs, const Env& outer,
+                              Status miss, llvm::function_ref<void(size_t, Env&)> emit) {
     auto incoming = owners;
-    for (const auto& clause : choices) {
-        auto* failure = block("clause.next");
-        auto local = enterClause(clause, inputs, outer, failure);
-        sequence(clause.body, local);
+    const Value* column = inputs.empty() ? nullptr : &inputs.front();
+    bool tuple = column && column->kind == Value::Aggregate && !column->fields.empty();
+    if (tuple)
+        column = &column->fields.front();
+
+    auto row = [&](size_t index, bool keyed, Block* failure) {
+        const auto& clause = choices[index];
+        if (clause.patterns.size() != inputs.size())
+            reject(clause.loc, "inconsistent clause arity");
+        auto local = outer;
+        if (keyed && tuple) {
+            const auto& fields = inputs.front().fields;
+            for (size_t i = 1; i < fields.size(); ++i)
+                pattern(clause.patterns.front()->args[i], fields[i], local, failure);
+        }
+        for (size_t i = keyed ? 1 : 0; i < inputs.size(); ++i)
+            pattern(clause.patterns[i], inputs[i], local, failure);
+        guards(clause, local, failure);
+        emit(index, local);
         owners = incoming;
-        b.SetInsertPoint(failure);
-        if (llvm::pred_empty(failure)) {
+    };
+
+    auto literalHead = [&](size_t i) -> const RuntimeExpr* {
+        if (!column || choices[i].patterns.empty())
+            return nullptr;
+        const auto* pat = choices[i].patterns.front().get();
+        if (tuple) {
+            if (pat->op != Op::Tuple || pat->args.size() != inputs.front().fields.size())
+                return nullptr;
+            pat = pat->args.front().get();
+        }
+        if (pat->op == Op::Int && column->kind == Value::Int)
+            return pat;
+        if (pat->op != Op::Atom)
+            return nullptr;
+        auto kind = pat->text == "true" || pat->text == "false" ? Value::Bool : Value::Atom;
+        return column->kind == kind ? pat : nullptr;
+    };
+
+    for (size_t i = 0; i < choices.size();) {
+        auto* next = block("clause.next");
+        std::vector<const RuntimeExpr*> heads;
+        for (size_t j = i; j < choices.size(); ++j) {
+            auto* pat = literalHead(j);
+            if (!pat)
+                break;
+            heads.push_back(pat);
+        }
+        if (heads.size() < 2) {
+            row(i++, false, next);
+        } else {
+            // Use the same common width as exact integer comparison. Only
+            // mixed signedness needs an extra bit for an unsigned high bit.
+            unsigned signedBits = 0, unsignedBits = 0;
+            auto account = [&](const Value& value) {
+                auto& bits = value.negative ? signedBits : unsignedBits;
+                bits = std::max(bits, value.width());
+            };
+            account(*column);
+            Values keys;
+            for (const auto* pat : heads) {
+                keys.push_back(pat->op == Op::Int ? constant(pat->text, pat->loc)
+                                                  : atomValue(pat->text));
+                account(keys.back());
+            }
+            auto width = std::max(signedBits, unsignedBits + (signedBits != 0));
+            auto* test = b.CreateSwitch(extend(*column, width), next, keys.size());
+            std::vector<Block*> entries(keys.size()), failures(keys.size(), next);
+            std::map<llvm::ConstantInt*, size_t> last;
+            for (size_t j = 0; j < keys.size(); ++j) {
+                auto* key = llvm::cast<llvm::ConstantInt>(extend(keys[j], width));
+                entries[j] = block("clause.key");
+                auto [it, fresh] = last.emplace(key, j);
+                if (fresh)
+                    test->addCase(key, entries[j]);
+                else {
+                    failures[it->second] = entries[j];
+                    it->second = j;
+                }
+            }
+            for (size_t j = 0; j < entries.size(); ++j) {
+                b.SetInsertPoint(entries[j]);
+                row(i + j, true, failures[j]);
+            }
+            i += heads.size();
+        }
+        b.SetInsertPoint(next);
+        if (llvm::pred_empty(next)) {
             b.CreateUnreachable();
             return;
         }
     }
-    stop(b.getInt32(NoMatch));
+    stop(b.getInt32(miss));
+}
+
+void Emitter::clauses(const RuntimeClauses& choices, const Values& inputs, const Env& outer,
+                      Status miss) {
+    dispatchClauses(choices, inputs, outer, miss,
+                    [&](size_t i, Env& local) { sequence(choices[i].body, local); });
 }
 
 const Definition& Emitter::target(const RuntimeNode& node, bool resumable) const {
@@ -654,10 +736,10 @@ void Emitter::sequence(const RuntimeNodes& body, Env& env) {
             lowerBind(*bind, {scrutinee}, env, true);
             return;
         }
-        return clauses(tail->clauses, {scrutinee}, env);
+        return clauses(tail->clauses, {scrutinee}, env, CaseClause);
     }
     if (tail->op == Op::If)
-        return clauses(tail->clauses, {}, env);
+        return clauses(tail->clauses, {}, env, IfClause);
     bool tailCall = tail->op == Op::Call && tail->target && tail->tail && !tail->target->external &&
                     !listLookups.contains({tail->target->module, tail->target->key}) &&
                     !inlineBodies.contains({tail->target->module, tail->target->key});

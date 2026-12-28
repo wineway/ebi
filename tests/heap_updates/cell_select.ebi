@@ -1,5 +1,5 @@
 -module(cell_select).
--export([record/1, guarded/3, conditional/2, branch/2, consume/2, signed/2, joined/1,
+-export([record/1, guarded/3, ordered/2, conditional/2, branch/2, consume/2, signed/2, joined/1,
          after_case/2, guarded_after/3, short/3, nested/2, patterned/1, tagged_record/1]).
 -record(sample,{tag :: u8(), count :: u32()}).
 -layout(sample,native).
@@ -34,6 +34,19 @@ guarded(B,A,N) ->
             _ -> N
         end,
     ok = ebi_heap:store(C,X),
+    ebi_heap:take(C).
+
+%% Evaluate the scrutinee once. Only the second arm for 1 may perform
+%% the extra write. Every exceptional exit still owns the cell.
+-spec ordered(u32(), u32()) -> u32().
+ordered(N,D) ->
+    {ok,C} = ebi_heap:alloc(N),
+    V = case ebi_heap:load(C) of
+            1 when 1 div D > 0 -> 11;
+            2 -> 12;
+            1 -> ok = ebi_heap:store(C,0), 13
+        end,
+    ok = ebi_heap:store(C,V),
     ebi_heap:take(C).
 
 -spec short(boolean(), u32(), u32()) -> u32().

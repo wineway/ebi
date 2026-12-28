@@ -131,7 +131,7 @@ The attribute `-lawful(monad, [option/1]).` requests proofs for the specified lo
 
 ## Guard evaluation
 
-A pattern mismatch advances to the next clause without evaluating its guards. After a match, try guard sequences in source order. Evaluate comma-separated tests from left to right. A `false` result skips the rest of that sequence and tries the next sequence (separated by `;`), or the next clause if none remain. The first sequence whose tests all return `true` selects the body. An unguarded match selects its body immediately.
+A pattern mismatch advances to the next clause without evaluating its guards. The [ordered coverage rules](02-types.md#ordered-pattern-coverage) specify the outcome when no clause succeeds. After a match, try guard sequences in source order. Evaluate comma-separated tests from left to right. A `false` result skips the rest of that sequence and tries the next sequence (separated by `;`), or the next clause if none remain. The first sequence whose tests all return `true` selects the body. An unguarded match selects its body immediately.
 
 An exception while evaluating a guard **propagates** with its original class and reason. Do not try another sequence, clause, body or default on that path. This rule applies wherever a guard is allowed. It differs from Erlang's treatment of guard errors. Guard restrictions on allowed operations remain in force.
 

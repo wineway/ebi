@@ -21,6 +21,26 @@ The checker propagates expected types from the signature into the function body 
 
 Inclusion of one value domain in another does not by itself authorize changes to machine formats, resource permissions, writable location types, reference lifetimes, or cross-process capabilities. A value read as `0..1` can be used as `0..255`, for example. A view that permits writing 255 cannot point to a location that accepts only 0 and 1. See [Layouts and views](04-numbers-layout.md) and [Borrowing](05-ownership.md).
 
+## Ordered pattern coverage
+
+Evaluate the arguments or scrutinee once, in source order. Try each clause against those original values. A fresh name binds a value. A repeated name requires exact equality with its previous binding. The wildcard `_` never binds. A failed pattern discards its tentative bindings. The first matching clause whose [guards](01-syntax.md#guard-evaluation) succeed selects its body. A later failure in that body never retries a sibling clause.
+
+Start with the product of the input domains. Intersect each pattern with the remaining inputs, preserving correlations between arguments, tuple fields and guard alternatives. Subtract only the inputs proved to be covered. For example, `same(X,X)` covers just the two equal pairs of booleans. The two unequal pairs remain. A guard `X < 0 orelse X > 2` on an integer leaves the inclusive interval `0..2`. An immutable captured variable contributes a separate coordinate to the analysis. In `case B of _ when A -> 1; _ when not A -> 2 end`, the two guards cover both values of a boolean `A` independently of `B`. Only the matched value appears in a `case_clause` payload. A test that raises an exception never transfers control to the next clause.
+
+Reject a clause proved unreachable or incompatible with the input. For an ordinary function, report `W_NON_EXHAUSTIVE` at the selection site. For example, `pick(true) -> 1.` leaves `false` uncovered on `boolean()`. With `-total`, a proven hole in a closed input domain is an `E_NON_EXHAUSTIVE` error. Show an uncovered input when established and distinguish uncertainty from a proven example. Keep a failure path in the executable code. An unproved match cannot discharge a totality, dependent type, external input or [escape check](#failure-values-and-exception-boundaries). Existing proof obligations still require checked evidence.
+
+| Selection with no successful clause | Exception |
+|---|---|
+| Function entry | `error:function_clause` |
+| `case V of … end` | `error:{case_clause,V}` |
+| `if … end` | `error:if_clause` |
+| `try … of … end` with protected result `V` | `error:{try_clause,V}` |
+| Ordinary match `Pattern = V` | `error:{badmatch,V}` |
+
+Here `V` is the complete original value. A failure in `of` occurs outside that `try`'s handler. Run pending cleanup on exceptional exits. An unmatched `catch` rethrows the original exception. An unmatched `receive` leaves the message available. [Conditional matches](01-syntax.md#immutable-versions-and-conditional-matching) preserve their own mismatch behavior.
+
+The compiler may share discrimination of a literal or a tag when it preserves clause order for every input. It must retain all later tests for that key in order, including repeated names, nested patterns and guards. Sharing must preserve evaluation counts, exceptional exits, ownership and cleanup.
+
 ## Facts along control-flow paths
 
 1. For each pattern, determine the sets of values that match and fail to match, then account for [guards](01-syntax.md#guard-evaluation). Track success, a normal false result and an exceptional exit separately. Only a normal false result lets the next guard sequence assume that the test was false. Use only facts that hold in the current branch. Two calls with identical source text produce two separate evaluation results. At a join, retain facts supported by every incoming path or preserve explicit path conditions.
@@ -93,5 +113,7 @@ In addition to the values bound by successful patterns, check any value that can
 | `ok = {ok, B}` where `B` is a restricted resource | Reject because the failure payload would expose `B` |
 | Entry clauses have incomplete pattern coverage and the stack trace could carry restricted arguments | Prove that coverage is complete or use a checked entry point guaranteed to hide the arguments. Otherwise reject |
 | Throwing a closure that captures a local reference, or using an arena sub-buffer as an exit reason | Reject at the escape site and identify the origin and the point of invalidation |
+
+Check the residual alternatives against the original permissions. For example, matching a tag may rule out the entire alternative containing a borrowed value. Narrowing a `borrow(boolean())` argument to `false` still leaves a borrow. This check also applies to one-shot closures and arena handles.
 
 Cleanup after disclosure cannot make a payload leak safe. The compiler must never bypass these checks by changing the exception class or discarding the failure value. For ownership and cleanup order on exceptional paths, see [Ownership and destruction](05-ownership.md).

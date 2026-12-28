@@ -71,6 +71,7 @@ parked(X,Y,N,Finish) ->
             divide -> X div N;
             guarded -> if X div N > 0 -> X; true -> Y end;
             checked -> if N /= 0 andalso X div N > 0 -> X; true -> Y end;
+            select -> case N of 1 -> X; 2 -> Y end;
             mismatch -> 1 = N, 73
         end
     catch
@@ -80,6 +81,8 @@ parked(X,Y,N,Finish) ->
                 retry -> {E,F} = Outer, E * 256 + F;
                 again -> 21 div N
             end;
+        error:{case_clause,_} when N == 0 ->
+            receive matched -> {I,J} = Outer, I * 256 + J end;
         error:system_limit ->
             receive quota -> {G,H} = Outer, G + H end
     after

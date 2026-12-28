@@ -11,6 +11,7 @@ This chapter draws on `approved-plan.md`, lines 81–106, 277–289, 594–620, 
 | Capability | Ordinary runtime function | `total` function | `-proof` function |
 |---|---|---|---|
 | General recursion | Allowed | Requires a termination proof | Requires a termination proof |
+| [Incomplete pattern coverage](02-types.md#ordered-pattern-coverage) | Diagnose and preserve match exceptions, subject to failure-value checks | Prove coverage of the declared input domain | Prove coverage before erasure |
 | Type-level computation | Forbidden | Allowed | Allowed |
 | Network access, files, process communication, and unverified external libraries | Allowed under the interface contract | Forbidden | Forbidden |
 | Allocation, reads, writes, freezing, release, and implicit destruction of manually managed resources, and explicit regions | Subject to permission checks | Forbidden | Forbidden |

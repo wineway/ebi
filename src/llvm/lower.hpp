@@ -24,7 +24,13 @@ enum Status : unsigned {
     OutOfMemory = 11,
     SystemLimit = 12,
     Waiting = 13,
-    FirstReason = 16
+    FunctionClause = 14,
+    IfClause = 15,
+    FirstReason = 16,
+    // The two lowest signed codes describe tuple reasons. Literal error
+    // atoms count down from -1 and ordinary Result reasons start at 16.
+    CaseClause = 0x80000000u,
+    TryClause = 0x80000001u
 };
 
 std::string symbol(const std::string& module, const Key& key);

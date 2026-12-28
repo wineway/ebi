@@ -24,17 +24,44 @@ std::optional<Status> builtinError(std::string_view reason) {
         return BadArgument;
     if (reason == "system_limit")
         return SystemLimit;
+    if (reason == "function_clause")
+        return FunctionClause;
+    if (reason == "if_clause")
+        return IfClause;
     return {};
 }
 
-const std::string* caughtReason(const RuntimeClause& arm) {
+// Match the complete source shape. A tuple reason with an ignored
+// payload and the atom spelling its tag are distinct exceptions.
+struct CatchReason {
+    std::string name;
+    std::optional<Status> tuple;
+};
+
+std::optional<CatchReason> caughtReason(const RuntimeClause& arm) {
     if (arm.patterns.size() != 1 || arm.patterns.front()->op != Op::Tuple)
-        return nullptr;
+        return {};
     const auto& fields = arm.patterns.front()->args;
+    auto ignored = [](const RuntimeNode& n) {
+        return n->op == Op::Var && n->text == "_";
+    };
     if (fields.size() != 3 || fields[0]->op != Op::Atom || fields[0]->text != "error" ||
-        fields[1]->op != Op::Atom || fields[2]->op != Op::Var || fields[2]->text != "_")
-        return nullptr;
-    return &fields[1]->text;
+        !ignored(fields[2]))
+        return {};
+    const auto& reason = fields[1];
+    if (reason->op == Op::Atom)
+        return CatchReason{reason->text, {}};
+    if (reason->op != Op::Tuple || reason->args.size() != 2 || reason->args[0]->op != Op::Atom ||
+        !ignored(reason->args[1]))
+        return {};
+    const auto& tag = reason->args[0]->text;
+    if (tag == "badmatch")
+        return CatchReason{"{badmatch,_}", NoMatch};
+    if (tag == "case_clause")
+        return CatchReason{"{case_clause,_}", CaseClause};
+    if (tag == "try_clause")
+        return CatchReason{"{try_clause,_}", TryClause};
+    return {};
 }
 
 Status errorCode(const std::map<std::string, Status>& extra, const std::string& reason) {
@@ -59,10 +86,10 @@ void Emitter::collectErrorAtoms() {
                     remember(node->args.front()->text);
                 if (node->op == Op::Catch)
                     for (const auto& arm : node->clauses)
-                        if (auto* reason = caughtReason(arm))
-                            remember(*reason);
+                        if (auto reason = caughtReason(arm); reason && !reason->tuple)
+                            remember(reason->name);
             });
-    if (errorAtoms.size() > std::numeric_limits<int32_t>::max())
+    if (errorAtoms.size() > std::numeric_limits<int32_t>::max() - 1u)
         reject(owner.loc, "too many distinct literal exception reasons");
     int32_t next{};
     for (auto& [_, code] : errorAtoms)
@@ -147,12 +174,14 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
         scope.protectedDepth = owners.size();
         llvm::json::Array reasons;
         for (const auto& arm : handlers) {
-            auto* name = caughtReason(arm);
-            if (!name)
-                reject(arm.loc, "catch requires a literal error:Atom without trace bindings");
-            auto& choices = scope.handlers[errorCode(errorAtoms, *name)];
+            auto reason = caughtReason(arm);
+            if (!reason)
+                reject(arm.loc, "catch requires a literal error:Atom or match reason with ignored "
+                                "payload and no trace binding");
+            auto code = reason->tuple ? *reason->tuple : errorCode(errorAtoms, reason->name);
+            auto& choices = scope.handlers[code];
             if (choices.empty())
-                reasons.push_back(*name);
+                reasons.push_back(reason->name);
             choices.push_back(&arm);
         }
         // Stack slots and immutable byte roots cannot be transferred. Other
@@ -188,7 +217,7 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
         auto value = blockValue(parts[0]->args, local);
         if (!handlers.empty())
             afterScopes.pop_back();
-        clauses(node->clauses, {value}, local);
+        clauses(node->clauses, {value}, local, TryClause);
     }
     if (finalizer)
         afterScopes.pop_back();

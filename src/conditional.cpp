@@ -2,6 +2,7 @@
 #include "ebi/contracts.hpp"
 #include "ebi/effects.hpp"
 #include "ebi/heap.hpp"
+#include "pattern_coverage.hpp"
 
 #include <algorithm>
 
@@ -62,23 +63,6 @@ Ty patternDomain(const Ty& input, const Ty& wanted) {
     }
 }
 
-// shape() accounts for the literals and constructors. Two occurrences of
-// a fresh variable introduce an additional equality which shape() cannot
-// express. Keep the dynamic test unless both positions are singletons.
-bool singleton(const Ty& t) {
-    switch (t->kind) {
-    case K::Integer:
-    case K::Literal:
-    case K::Nil:
-        return true;
-    case K::Product:
-    case K::Cons:
-        return std::ranges::all_of(t->args, singleton);
-    default:
-        return false;
-    }
-}
-
 struct Repetitions {
     const Env& env;
     Subst seen;
@@ -106,7 +90,7 @@ struct Repetitions {
                 exact = false;
                 return true;
             }
-            exact &= singleton(prior) && equal(prior, t);
+            exact &= coverage::singleton(prior) && equal(prior, t);
             prior = meet(prior, t);
             return prior->kind != K::Bottom;
         }

@@ -84,6 +84,9 @@ def reject(host):
         "wildcard": "try X catch error:_ -> 7 end",
         "wrongclass": "try X catch throw:map_second -> 7 end",
         "trace": "try X catch error:map_second:T -> 7 end",
+        "bound_payload": "try X catch error:{case_clause,V} -> 7 end",
+        "match_trace": "try X catch error:{try_clause,_}:T -> 7 end",
+        "wrong_reason": "try X catch error:{other,_} -> 7 end",
         "guarded_trace": "try X catch error:map_second:T when X > 0 -> 7 end",
     }.items():
         source = host.out / f"{name}.ebi"

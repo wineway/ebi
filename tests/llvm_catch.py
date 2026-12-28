@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -23,6 +24,7 @@ CASES = """success before_write after_write slot_short retry_exact retry_short o
            once many long_success long_fault long_short
            body_success body_after_fails body_match body_divide body_slot_after body_slot_short
            guard_raise guard_queued guard_after guard_short guard_false guard_true
+           select_first select_second select_miss select_handle select_queued select_after
            body_temp_short handler_fault handler_after_fails replace_fault cancel_handler queued
            stage_body stage_inner stage_fault stage_after""".split()
 COLUMNS = """mode status value process_pushes native_pushes peak_bytes limit_failures
@@ -40,7 +42,7 @@ def verify_abi(out, level):
           and abi["mailbox_abi"] == "ebi-atom-receive-v1"
           and abi["stack_abi"] == "ebi-data-stack-v1", abi["abi"])
     for name, value in {"ok": 0, "badarith": 1, "match": 3, "not_owner": 8, "closed": 9,
-                        "resource_system_limit": 12, "waiting": 13}.items():
+                        "resource_system_limit": 12, "waiting": 13, "case_clause": -(2**31)}.items():
         check(abi["status"][name] == value, abi["status"])
     for key in ("stack_sites", "stack_selection", "operations"):
         check(abi[key] == allocation[key] == opt[key], (key, "report drift"))
@@ -77,7 +79,8 @@ def verify_abi(out, level):
                       for f, op in operations("try/catch"))
     check(catches == Counter([("recover_4", reasons, 1), ("chain_4", reasons, 1),
                               ("layers_4", ("badarith",), 1), ("layers_4", ("badarith",), 2),
-                              ("parked_4", reasons[::-1], 1), ("nested_3", ("badarith",), 1),
+                              ("parked_4", ("badarith", "{case_clause,_}", "system_limit"), 1),
+                              ("nested_3", ("badarith",), 1),
                               ("nested_3", ("badarith",), 1), ("masked_3", ("system_limit",), 0),
                               ("masked_3", ("badarith",), 0)]), catches)
     after = Counter(f for f, _ in operations("try/after"))
@@ -94,10 +97,11 @@ def verify_abi(out, level):
         check(callback in functions and plan["live_bytes"] > 0 and plan["timeout_ms"] is None, plan)
         patterns = tuple(plan["patterns"])
         reached.add((name, patterns, plan["cleanup_count"], plan["after_depth"]))
-        if patterns[0] in {"retry", "quota"}:
+        if patterns[0] in {"retry", "quota", "matched"}:
             check("@ebi_rt_v1_stack_push(" not in functions[callback], callback)
     # Several error edges may lead to the same source handler.
-    check(reached == {("parked_4", ("build", "divide", "guarded", "checked", "mismatch"), 2, 2),
+    check(reached == {("parked_4", ("build", "divide", "guarded", "checked", "select", "mismatch"), 2, 2),
+                      ("parked_4", ("matched",), 1, 1),
                       ("parked_4", ("retry", "again"), 1, 1), ("parked_4", ("quota",), 1, 1),
                       ("layers_4", ("stage",), 2, 3),
                       ("layers_4", ("inner_ok", "inner_fault"), 2, 2)}, reached)
@@ -126,8 +130,12 @@ def observations(text, frame_sizes):
 
 def exercise(work, level):
     out = work / level
-    run(EBI, "build", SOURCE, "--backend", "llvm", "-" + level, "--emit-llvm",
-        "--allocation-report", "--opt-report", "-o", out)
+    build = subprocess.run([EBI, "build", SOURCE, "--backend", "llvm", "-" + level, "--emit-llvm",
+                            "--allocation-report", "--opt-report", "-o", out],
+                           capture_output=True, text=True, timeout=90)
+    check(build.returncode == 0 and re.fullmatch(
+        r".*recovery\.ebi:\d+:\d+: warning: W_NON_EXHAUSTIVE: non-exhaustive patterns in "
+        r"recovery:parked/4, uncovered input \{0\}\n", build.stderr), build.stderr)
     abi, frame_sizes = verify_abi(out, level)
     obj = out / "recovery.o"
     traces = []

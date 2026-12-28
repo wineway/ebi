@@ -6,6 +6,7 @@
 #include "ebi/specialize.hpp"
 #include "ebi/generics.hpp"
 #include "ebi/tuple_expansion.hpp"
+#include "pattern_coverage.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -1014,8 +1015,13 @@ Ty Checker::operation(const Node& e,Env& env,const Ty& hint) {
         return lhs;
     }
     auto& y=e->args[1];
+    bool shortCircuit=op=="andalso" || op=="orelse";
+    bool logical=shortCircuit || op=="and" || op=="or" || op=="xor";
+    // Resolve an inferred boolean before narrowing the path to the right.
+    // Both operands still type-check, including a skipped operand.
+    if (logical) require(x,lhs,boolean(),env);
     auto right=env;
-    if (op=="andalso" || op=="orelse") narrow(x,right,op=="andalso");
+    if (shortCircuit) narrow(x,right,op=="andalso");
     auto rhs=infer(y,right,format);
     if (op=="!") {
         if (current->pure() || inGuard) fail(e->loc,"sending a message is not pure");
@@ -1023,8 +1029,7 @@ Ty Checker::operation(const Node& e,Env& env,const Ty& hint) {
                                ty(K::Product,{}, {ty(K::Atom),ty(K::Atom)})}),env);
         return rhs;
     }
-    if (op=="orelse" || op=="andalso" || op=="and" || op=="or" || op=="xor") {
-        require(x,lhs,boolean(),env);
+    if (logical) {
         require(y,rhs,boolean(),right);
         return boolean();
     }
@@ -1451,23 +1456,19 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
         }
         // badmatch carries the complete RHS. Test the residual domain,
         // including siblings of a nested literal, before narrowing it.
-        if (containsLocalValue(t) && !subtype(t,shape(xs[0],env,false)))
-            fail(xs[0]->loc,"E_LOCAL_ESCAPE: badmatch could expose the local value at "+xs[1]->loc.str());
-        if (resourceType(t)) {
+        auto restriction=coverage::failureCode(t,t);
+        if (!restriction.empty()) {
             auto failure = subtract(t, shape(xs[0], env, false));
-            if (resourceType(failure))
-                fail(xs[0]->loc, "E_RESOURCE_MATCH: badmatch could expose " + show(failure) +
+            if (auto code=coverage::failureCode(t,failure); !code.empty())
+                fail(xs[0]->loc, code+": badmatch could expose " + show(failure) +
                      "\n" + xs[1]->loc.str() + ": matched value here");
         }
         bool linear=true;
         bind(xs[0],t,env,linear,false,xs[1]->origin);
         if (linear) rememberAggregate(xs[0],xs[1],env);
-        if (!linear && containsLocalValue(t) && !(xs[0]->op == Op::Var && xs[1]->op == Op::Var &&
-                                                 xs[0]->binding == xs[1]->binding))
-            fail(xs[0]->loc,"E_LOCAL_ESCAPE: equality test may expose a local value on failure");
-        if (!linear && resourceType(t) && !(xs[0]->op == Op::Var && xs[1]->op == Op::Var &&
-                                          xs[0]->binding == xs[1]->binding))
-            fail(xs[0]->loc, "E_RESOURCE_MATCH: refutable equality may expose a restricted value"
+        if (!linear && !restriction.empty() && !(xs[0]->op == Op::Var && xs[1]->op == Op::Var &&
+                                               xs[0]->binding == xs[1]->binding))
+            fail(xs[0]->loc, restriction+": refutable equality may expose a restricted value"
                  "\n" + xs[1]->loc.str() + ": matched value here");
         return t;
     }

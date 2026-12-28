@@ -19,7 +19,7 @@ Value Emitter::selection(const RuntimeNode& node, Env& env) {
     }
     auto result = bind ? lowerBind(*bind, inputs, outer, false).value()
                        : selectClauses(node->clauses, inputs, outer, node->merges, node->type,
-                                       node->loc);
+                                       node->loc, node->op == Op::If ? IfClause : CaseClause);
     if (node->text != "maybe")
         env = std::move(outer);
     return result;
@@ -34,7 +34,7 @@ Value Emitter::selection(const RuntimeFunction& fn, const Values& inputs, const 
 // case, conditional match and specialized callbacks share this continuation.
 Value Emitter::selectClauses(const RuntimeClauses& choices, const Values& inputs, Env& env,
                              const std::vector<BindingMerge>& merges, const Ty& type,
-                             const Loc& loc) {
+                             const Loc& loc, Status miss) {
     if (choices.empty())
         reject(loc, "empty function selection");
     std::vector<Block*> exits;
@@ -43,23 +43,15 @@ Value Emitter::selectClauses(const RuntimeClauses& choices, const Values& inputs
     auto* join = block("selection.join");
     auto incoming = owners;
     std::vector<Owner> outgoing;
-    for (size_t arm = 0; arm < choices.size(); ++arm) {
+    dispatchClauses(choices, inputs, env, miss, [&](size_t arm, Env& local) {
         const auto& clause = choices[arm];
-        auto* failure = block("selection.next");
-        auto local = enterClause(clause, inputs, env, failure);
         // A terminal exception runs the arm's preceding effects but does
         // not contribute a payload or a binding to the normal join.
         if (!clause.body.empty() && isLiteralError(clause.body.back())) {
             for (size_t i = 0; i + 1 < clause.body.size(); ++i)
                 discard(clause.body[i], expression(clause.body[i], local, false));
             literalError(clause.body.back());
-            owners = incoming;
-            b.SetInsertPoint(failure);
-            if (llvm::pred_empty(failure)) {
-                b.CreateUnreachable();
-                break;
-            }
-            continue;
+            return;
         }
         auto result = blockValue(clause.body, local);
 
@@ -76,16 +68,7 @@ Value Emitter::selectClauses(const RuntimeClauses& choices, const Values& inputs
         results.push_back(std::move(result));
         bindings.emplace_back(arm, std::move(local));
         b.CreateBr(join);
-
-        owners = incoming;
-        b.SetInsertPoint(failure);
-        if (llvm::pred_empty(failure)) {
-            b.CreateUnreachable();
-            break;
-        }
-    }
-    if (!b.GetInsertBlock()->getTerminator())
-        stop(b.getInt32(NoMatch));
+    });
     b.SetInsertPoint(join);
     // A filter predicate may raise in every clause. Its continuation has
     // no predecessors, but the enclosing loop still needs a typed SSA

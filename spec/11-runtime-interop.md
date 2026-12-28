@@ -389,6 +389,22 @@ For a [tuple law request](09-proof-erasure.md#tuple-laws), bind the source funct
 
 For synchronous code, the LLVM target may raise a literal atom in a terminal `error(Atom)` or `erlang:error(Atom)` call. Match a supported `catch error:Atom` by the actual reason. Preserve protected cleanup and leave the result slot unread on failure. Keep the existing status values for recognized built-in exceptions. Allocate distinct negative signed 32-bit codes for additional error atoms across the complete source batch and publish their mapping in `error_atoms`. The same atom may also occur in a returned `{error,Atom}`. Such a value uses the ordinary positive result tag and must never be caught as an exception.
 
+### Native match failures
+
+The LLVM [match failure](02-types.md#ordered-pattern-coverage) statuses distinguish function entry, `if`, `case` and `try … of`. Publish them in the ABI report as `function_clause`, `if_clause`, `case_clause` and `try_clause`. Preserve `match` for a failed ordinary `=`. Keep failures disjoint from successful tagged results and from a literal atom used in place of a tuple reason. A failed call leaves its caller's result slot untouched.
+
+Use signed 32-bit status values at the host boundary. Read the status and literal atom tables separately. For example, `erlang:error(case_clause)` uses the `error_atoms` table and a different status from a failed `case`.
+
+| `status` key | Signed code | Example handler |
+|---|---:|---|
+| `match` | 3 | `error:{badmatch,_}` |
+| `function_clause` | 14 | `error:function_clause` |
+| `if_clause` | 15 | `error:if_clause` |
+| `case_clause` | `-2147483648` | `error:{case_clause,_}` |
+| `try_clause` | `-2147483647` | `error:{try_clause,_}` |
+
+These handlers can distinguish the reason without reading the matched value. Reject a native handler requiring a payload or trace the target cannot deliver. Apply all static escape checks to the complete source failure value before lowering. An ABI status never grants permission to expose a restricted value.
+
 ### Numeric sequence loops
 
 For the [ordered array operations](10-library.md#native-execution-of-numeric-sequences), report whether a chain uses one traversal or separate stages. A combined stage has no intermediate array or vector allocation. Explicit allocation, calling conventions, bounds and resource cleanup remain in force. A value held in private scratch storage cannot survive reuse of the current native frame.

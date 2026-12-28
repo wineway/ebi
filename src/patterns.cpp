@@ -1,8 +1,10 @@
 #include "ebi/checker.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/specialize.hpp"
+#include "pattern_coverage.hpp"
 
 #include <algorithm>
+#include <iostream>
 
 namespace ebi {
 bool openPatternType(const Ty& type) {
@@ -582,19 +584,34 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
         &cs == &current->clauses && current->instanceOf && lengthTemplate(program, *current);
     if (lengthInstance)
         space = current->instanceOf->sig->inputs;
-    std::vector<std::string> guardVars;
-    if (conditional) {
-        for (auto& [name,b] : outer.bindings) {
-            guardVars.push_back(name);
-            space.push_back(zonk(b.type));
-        }
+    // A guard can mention the case subject itself. Only the same binding
+    // proves a fact about that input. A different captured value is independent.
+    // Narrowing a value domain must never erase a storage mode, replace a
+    // closure's captured local, or discharge an index obligation.
+    Node subject;
+    if (control && control->op==Op::Case && !scopedMatch(control) &&
+        control->args.front()->op==Op::Var) {
+        const auto& input=inputs.front();
+        const auto& variable=control->args.front();
+        if (outer.bindings.at(variable->text).id==variable->binding && coverage::trackable(input))
+            subject=variable;
     }
+    std::set<std::string> guardVars;
+    if (conditional) {
+        for (const auto& [name,_] : outer.bindings) guardVars.insert(name);
+    } else if (!scopedMatch(control) && !lengthInstance && !outer.bindings.empty())
+        guardVars=coverage::captures(cs,outer,subject);
+    for (const auto& name : guardVars) space.push_back(zonk(outer.bindings.at(name).type));
     for (auto& t : space) t=adtSpace(t);
-    Ty remaining=ty(K::Product,{},space);
+    auto domain=ty(K::Product,{},space);
+    Ty remaining=domain;
+    bool inferredSpace=contains(remaining,K::Meta);
     Types outputs;
     std::vector<Env> exits;
     std::vector<size_t> returning;
     bool coveredConditional=false;
+    bool uncertain=false;
+    std::vector<const Clause*> unresolved;
     for (auto& c : cs) {
         if (remaining->kind==K::Bottom && scopedMatch(control) && outputs.size()==1) {
             // The ordinary pattern checker proved the generated catch-all
@@ -605,9 +622,21 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
         Env start=outer;
         Types raw;
         for (auto& p : c.patterns) raw.push_back(shape(p,start,false));
+        if (!conditional && !guardVars.empty()) raw.resize(space.size(),ty(K::Any));
         Ty matched=conditional?remaining:meet(remaining,ty(K::Product,{},raw));
-        if (matched->kind==K::Bottom)
+        if (matched->kind==K::Bottom || std::ranges::any_of(unresolved,[&](const Clause* prior) {
+                return coverage::subsumes(prior->patterns,c.patterns,outer);
+            }))
             fail(c.loc,"unreachable clause or incompatible pattern");
+        if (subject) {
+            auto& variable=start.bindings.at(subject->text);
+            variable.type=patternTypes(variable.type,patternField(matched,0));
+        }
+        size_t column=inputs.size();
+        for (const auto& name : guardVars) {
+            start.bindings.at(name).type=patternTypes(space[column],patternField(matched,column));
+            ++column;
+        }
         bool linear=true;
         for (size_t i=0;i<c.patterns.size();++i) {
             auto t=patternField(matched,i);
@@ -631,22 +660,45 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
             if (linear && control && control->op==Op::Case)
                 rememberAggregate(c.patterns[i],control->args.front(),start);
         }
-        for (size_t i=0;i<guardVars.size();++i)
-            start.bindings.at(guardVars[i]).type=patternTypes(space[i],patternField(matched,i));
         std::vector<Env> choices;
-        auto cover=[&](const Env& branch) {
-            if (!linear || !branch.reachable) return;
+        bool possible=false;
+        auto subtractRow=[&](const Env& branch) {
             Types row;
             for (auto& p : c.patterns) {
                 // An unguarded cons pattern covers all tails in this
                 // column. Its specialized binder type only refines the body.
                 auto s = shape(p, branch, !lengthInstance || !c.guards.empty());
-                if (p->op==Op::Var && c.guards.empty()) s=ty(K::Any);
+                if (linear && p->op==Op::Var && c.guards.empty()) s=ty(K::Any);
+                if (subject && !c.guards.empty())
+                    s=meet(s,branch.bindings.at(subject->text).type);
                 row.push_back(s);
             }
             for (auto& name : guardVars)
                 row.push_back(branch.bindings.at(name).type);
-            remaining=subtract(remaining,ty(K::Product,{},row));
+            auto product=ty(K::Product,{},row);
+            // A guard can supply the missing type of an inferred parameter.
+            // Compare all three domains under the same solved constraints.
+            if (inferredSpace) {
+                matched=zonk(matched);
+                remaining=zonk(remaining);
+                product=zonk(product);
+            }
+            possible |= meet(matched,product)->kind!=K::Bottom;
+            remaining=subtract(remaining,product);
+        };
+        auto cover=[&](const Env& branch) {
+            if (!branch.reachable) return;
+            if (linear || (subject && c.patterns.front()->op==Op::Var &&
+                           c.patterns.front()->binding==subject->binding))
+                return subtractRow(branch);
+            if (!scopedMatch(control) && !lengthInstance) {
+                if (auto rows=coverage::equalities(c.patterns,outer,branch,guardVars)) {
+                    for (const auto& row : *rows) subtractRow(row);
+                    return;
+                }
+                if (c.guards.empty()) unresolved.push_back(&c);
+            }
+            possible=uncertain=true;
         };
         if (c.guards.empty()) {
             choices.push_back(start);
@@ -654,24 +706,38 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
         }
         for (auto& guard : c.guards) {
             Env branch=start;
-            bool exact=true;
+            bool exact=true, captured=false;
             ++inGuard;
             for (auto& test : guard) {
                 auto t=infer(test,branch,boolean());
                 require(test,t,boolean(),branch);
                 exact=narrow(test,branch,true) && exact;
-                // An unrelated captured value can change this guard's
-                // result without changing the pattern being matched.
+                // An untracked capture cannot justify subtracting the row.
                 if (!conditional)
                     walk(test,[&](const Node& x) {
-                        if (x->op==Op::Var && outer.bindings.contains(x->text)) exact=false;
+                        if (x->op==Op::Var && outer.bindings.contains(x->text) &&
+                            !guardVars.contains(x->text) && !(subject && x->binding==subject->binding))
+                            captured=true;
                     });
             }
             --inGuard;
-            if (exact) cover(branch);
-            if (branch.reachable) choices.push_back(branch);
+            if (!branch.reachable) continue;
+            choices.push_back(branch);
+            if (captured) {
+                possible=uncertain=true;
+            } else if (exact) {
+                cover(branch);
+            } else {
+                auto refine=[&](const Node& test,Env& path,bool truth) {
+                    return narrow(test,path,truth);
+                };
+                auto rows=coverage::alternatives(guard,start,refine);
+                for (const auto& row : rows.matches) cover(row);
+                if (!rows.complete) possible=uncertain=true;
+            }
         }
         if (choices.empty()) fail(c.loc,"guard cannot match the input type");
+        if (!possible) fail(c.loc,"unreachable clause or incompatible pattern");
         auto env=choices.size()==1 ? choices.front() : merge(choices,start);
         auto result=sequence(c.body,env,expected);
         if (result->kind!=K::Bottom) {
@@ -681,17 +747,41 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
         outputs.push_back(result);
     }
     if (coveredConditional) control->clauses.pop_back();
+    if (inferredSpace) remaining=zonk(remaining);
+    if (!conditional && !guardVars.empty() && remaining->kind!=K::Bottom) {
+        // Captures are not arguments, failure payloads or index premises.
+        // Their correlation with the input may be unknown at this site.
+        space.resize(inputs.size());
+        domain=ty(K::Product,{},space);
+        remaining=coverage::projectInputs(remaining,domain);
+        uncertain=true;
+    }
+    // A concrete hole in a closed total input domain needs no solver.
+    // Keep dependent products and unresolved conditions as proof obligations.
+    const bool indexed=std::ranges::any_of(inputs,dependent);
+    if (exhaustive && remaining->kind!=K::Bottom && current->pure() && !indexed &&
+        !uncertain && !openPatternType(remaining) && outer.facts.empty() &&
+        !std::ranges::any_of(current->sig->inputs,dependent))
+        fail(cs.front().loc,"E_NON_EXHAUSTIVE: non-exhaustive patterns in "+current->name()+
+             ", uncovered input "+witness(remaining));
     if (exhaustive && remaining->kind!=K::Bottom &&
         !program.recordCoverage(*current,cs.front().loc,inputs,remaining,outer.facts)) {
-        auto missing=witness(remaining);
-        if (!conditional && resourceType(remaining))
-            fail(cs.front().loc, "E_RESOURCE_MATCH: non-exhaustive patterns in " + current->name() +
-                 " may expose restricted arguments, uncovered input " + missing);
+        auto missing=uncertain ? "coverage not proved for "+show(remaining)
+                               : "uncovered input "+witness(remaining);
+        auto loc=cs.front().loc;
+        if (!conditional) {
+            auto code=coverage::failureCode(inferredSpace ? zonk(domain) : domain,remaining);
+            if (!code.empty())
+                fail(loc,code+": non-exhaustive patterns in "+current->name()+
+                     " may expose restricted arguments, "+missing);
+        }
         if (origin)
-            fail(cs.front().loc,"E_UNTRUSTED_FACT: non-exhaustive patterns for an external value from "+
-                 origin->source.str()+", uncovered input "+missing);
-        fail(cs.front().loc,"non-exhaustive patterns in "+current->name()+
-             ", uncovered input "+missing);
+            fail(loc,"E_UNTRUSTED_FACT: non-exhaustive patterns for an external value from "+
+                 origin->source.str()+", "+missing);
+        auto message="non-exhaustive patterns in "+current->name()+", "+missing;
+        if (current->pure() || indexed)
+            fail(loc,message);
+        std::cerr << loc.str() << ": warning: W_NON_EXHAUSTIVE: " << message << '\n';
     }
     if ((publish || control) && !exits.empty()) {
         if (publish) outer=merge(exits,outer);

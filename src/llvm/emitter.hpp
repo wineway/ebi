@@ -6,6 +6,7 @@
 #include "variant_abi.hpp"
 #include "variant_audit.hpp"
 
+#include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/IR/IRBuilder.h>
 
 namespace ebi::aot {
@@ -292,14 +293,16 @@ class Emitter {
 
     void pattern(const RuntimeNode& pattern, const Value& value, Env& env, Block* failure);
     void guards(const RuntimeClause& clause, Env& env, Block* failure);
-    Env enterClause(const RuntimeClause& clause, const Values& inputs, const Env& outer,
-                    Block* failure);
-    void clauses(const RuntimeClauses& clauses, const Values& inputs, const Env& outer);
+    void dispatchClauses(const RuntimeClauses& choices, const Values& inputs, const Env& outer,
+                         Status miss, llvm::function_ref<void(size_t, Env&)> emit);
+    void clauses(const RuntimeClauses& clauses, const Values& inputs, const Env& outer,
+                 Status miss = FunctionClause);
     Value selection(const RuntimeNode& node, Env& env);
     Value selection(const RuntimeFunction& function, const Values& inputs, const Ty& outputType);
     Value tupleArgument(Value value, const Ty& type, const Loc& loc);
     Value selectClauses(const RuntimeClauses& clauses, const Values& inputs, Env& env,
-                        const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc);
+                        const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc,
+                        Status miss = FunctionClause);
     Value blockValue(const RuntimeNodes& body, Env& env);
     void sequence(const RuntimeNodes& body, Env& env);
     void checkTailCycles() const;

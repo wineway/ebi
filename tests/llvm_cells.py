@@ -64,7 +64,8 @@ def selections(level):
     abi = json.loads((dest / "cell_select.abi.json").read_bytes())
     before = (dest / "cell_select.before.ll").read_text()
     # Only one copy of every effect after the selection, even at -O0.
-    for fn, loads, stores in (("guarded_3", 1, 2), ("conditional_2", 2, 2),
+    for fn, loads, stores in (("guarded_3", 1, 2), ("ordered_2", 1, 2),
+                              ("conditional_2", 2, 2),
                               ("record_1", 1, 1), ("nested_2", 0, 1)):
         body = before.split("@ebi_11_cell_select_" + fn + "(", 1)[1].split("\n}", 1)[0]
         assert body.count("@ebi_rt_v1_cell_alloc(") == body.count("@ebi_rt_v1_cell_take(") == 1
