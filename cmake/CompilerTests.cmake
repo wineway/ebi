@@ -24,13 +24,14 @@ foreach(suite backend drops heap_updates maybe_names update_contracts initializa
     ebi_test(${suite} "${suite}.py")
 endforeach()
 ebi_test(llvm_exception_values llvm_exception_values.py "${EBI_OBJDUMP}")
+ebi_test(llvm_numeric_union llvm_numeric_union.py)
 set(publication_probe)
 if(EBI_ENABLE_RUNTIME)
     set(publication_probe "$<TARGET_FILE:test_llvm_probe>")
     ebi_test(retained_cells retained_cells.py)
-    ebi_test(llvm_module_contracts llvm_module_contracts.py "${CMAKE_CXX_COMPILER}"
-        "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(llvm_generic_consistency llvm_generic_consistency.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_module_contracts llvm_module_contracts.py "${CMAKE_CXX_COMPILER}"
         "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(transfers transfers.py "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
 endif()

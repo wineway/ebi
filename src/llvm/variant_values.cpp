@@ -36,6 +36,8 @@ Value Emitter::logicalTuple(const Value& value, const Loc& loc) {
     if (value.kind == Value::Variant && value.fields.size() == 1 &&
         value.fields.front().kind == Value::Aggregate)
         return value.fields.front();
+    if (value.kind == Value::Variant && value.fields.size() > 1)
+        return numericTuple(value, {}, nullptr, loc);
     reject(loc, "tuple observation needs a proven alternative");
 }
 
@@ -60,6 +62,10 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
             return {Value::Int, b.getInt1(false)};
         if (field->kind == K::Float)
             return {Value::Float, llvm::Constant::getNullValue(storage(field, loc))};
+        // Only the outer tag is observable here. The join supplies zeros
+        // for the other numeric formats without imposing an ABI width.
+        if (numericUnion(field))
+            return self(self, field->args.front());
         if (booleanType(field))
             return {Value::Bool, b.getFalse()};
         if (tupleScope && field->kind == K::Binary) {
@@ -185,7 +191,8 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         }
         if (item.kind != Value::Int && item.kind != Value::Float && item.kind != Value::Bool &&
             item.kind != Value::Atom && item.kind != Value::Result && item.kind != Value::Variant &&
-            item.kind != Value::Aggregate && item.kind != Value::Command)
+            item.kind != Value::Aggregate && item.kind != Value::Command &&
+            item.kind != Value::Numeric)
             reject(loc, "selection retains a branch-local resource");
         if (item.data && item.data->getType()->isPointerTy())
             reject(loc, "selection retains branch-local storage");
@@ -408,6 +415,8 @@ Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exit
         return result;
     }
 
+    if (auto numeric = mergeNumeric(values, exits, expected, loc))
+        return std::move(*numeric);
     bool atomUnion = variantLayouts && all(Value::Atom) &&
                      std::ranges::any_of(values, [&](const auto& item) {
                          return item.data != first.data;

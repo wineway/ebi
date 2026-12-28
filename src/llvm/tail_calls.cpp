@@ -28,14 +28,33 @@ bool Emitter::compatibleTail(const Definition& callee) const {
     if (current->function->getFunctionType() != callee.function->getFunctionType() ||
         current->function->getCallingConv() != callee.function->getCallingConv() ||
         current->callerSlot() != callee.callerSlot() || current->tagged != callee.tagged ||
-        current->command != callee.command || !equal(current->payload, callee.payload))
+        current->command != callee.command)
+        return false;
+    const auto& type = current->payload;
+    // Numeric tags depend only on the format. Keep the full set of
+    // declared domains even when two payloads have the same width.
+    if (!equal(type, callee.payload) &&
+        !(numericUnion(type) && numericUnion(callee.payload) &&
+          std::ranges::is_permutation(type->args, callee.payload->args, equal)))
         return false;
     if (current->callerSlot())
         return true;
-    if (current->tagged && !equal(current->source.output, callee.source.output))
-        return false;
-    const auto& type = current->payload;
-    return simpleInt(type) || booleanType(type) || type->kind == K::Float ||
+    if (current->tagged && !equal(current->source.output, callee.source.output)) {
+        // Only the already checked numeric payload may be permuted.
+        // Preserve the status convention and every error alternative.
+        auto success = [](const Ty& arm, const Ty& payload) {
+            return arm->kind == K::Product && arm->args.size() == 2 &&
+                   arm->args[0]->kind == K::Literal && arm->args[0]->name == "ok" &&
+                   equal(arm->args[1], payload);
+        };
+        auto same = [&](const Ty& left, const Ty& right) {
+            return equal(left, right) || (success(left, type) && success(right, callee.payload));
+        };
+        if (!numericUnion(type) ||
+            !std::ranges::equal(current->source.output->args, callee.source.output->args, same))
+            return false;
+    }
+    return simpleInt(type) || booleanType(type) || numericUnion(type) || type->kind == K::Float ||
            type->kind == K::Literal || type->kind == K::Atom ||
            (type->kind == K::Product && !current->variantOutput && !callee.variantOutput);
 }

@@ -43,12 +43,14 @@ struct Value {
         StackSlot,
         Variant,
         Callback,
-        DeferredSequence
+        DeferredSequence,
+        Numeric
     } kind;
     // View has the ordinary (pointer, length) ABI. BufferView keeps the
     // opaque handle, byte offset and length within checked code.
     // ByteRoot carries only a process-local root number, including across waits.
     // A result is (status, optional payload). Aggregate fields stay ordered.
+    // A numeric union keeps the tag in data and one SSA field per format.
     V* data{};
     bool negative{};
     V* length{};
@@ -287,6 +289,30 @@ class Emitter {
     static bool statusUnion(const Ty& type);
     static bool record(const Ty& type);
     static bool signedInt(const Ty& type);
+    struct NumericLayout {
+        llvm::StructType* slot;
+        T* integer;
+        bool isSigned;
+        unsigned formats;
+    };
+    struct EncodedNumeric {
+        V* tag;
+        V* bits;
+        llvm::StructType* slot;
+    };
+    static bool numericUnion(const Ty& type);
+    NumericLayout numericLayout(const Ty& type, const Loc& loc);
+    void describeNumeric(llvm::json::Object& info, const Ty& type, const Loc& loc);
+    V* fitsNumeric(const Value& integer, const Ty& type, const Loc& loc);
+    EncodedNumeric encodeNumeric(const Value& value, const Ty& type, const Loc& loc);
+    Value unpackNumeric(const Ty& type, V* tag, V* bits, const Loc& loc, bool validate = false);
+    Normal mergeNumeric(const Values& values, const std::vector<Block*>& exits, const Ty& expected,
+                        const Loc& loc);
+    Value numericTuple(const Value& value, std::vector<unsigned> choices, Block* failure,
+                       const Loc& loc);
+    Value narrowNumeric(Value value, const Ty& type, const Loc& loc);
+    V* compareNumeric(const std::string& op, const Value& lhs, const Value& rhs, const Loc& loc);
+    Value castNumeric(const RuntimeNode& node, const Value& value);
     T* storage(const Ty& type, const Loc& loc, bool nativeABI = false);
     Ty resultType(const Ty& type, bool& tagged, const Loc& loc);
     Value unpack(const Ty& type, V* scalar, V* length, const Loc& loc);

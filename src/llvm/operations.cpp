@@ -160,6 +160,13 @@ V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, c
             return eq ? same : b.CreateNot(same);
         }
     }
+    // Only two numeric operands need the active numeric format. A number
+    // and an atom, for example, use the ordinary distinct-kind rule below.
+    if (lhs.kind == Value::Numeric || rhs.kind == Value::Numeric) {
+        auto other = lhs.kind == Value::Numeric ? rhs.kind : lhs.kind;
+        if (other == Value::Int || other == Value::Float || other == Value::Numeric)
+            return compareNumeric(op, lhs, rhs, loc);
+    }
     if (lhs.kind != rhs.kind) {
         if (op == "=:=" || op == "=/=")
             return b.getInt1(ne);
@@ -330,6 +337,8 @@ Normal Emitter::operation(const RuntimeNode& node, Env& env) {
 }
 
 Value Emitter::cast(const RuntimeNode& node, const Value& value) {
+    if (value.kind == Value::Numeric)
+        return castNumeric(node, value);
     bool tagged{};
     auto type = resultType(node->type, tagged, node->loc);
     auto* dest = storage(type, node->loc);

@@ -22,12 +22,14 @@ ctest --preset clang -R '^(aggregate_types|llvm_aggregate_types|numeric_comparis
 
 ## Generic substitution
 
-[Generic consistency](generic_consistency.py) swaps corresponding arguments and parameters, checks inferred unions and exercises ownership and usage constraints. It follows requirements through recursive calls, callbacks and private helpers. It repeats calls through source modules and checked packages with explicit requests and with partial specialization enabled and disabled. A mixed numeric union can pass the type checker while its native result representation remains unsupported.
+[Generic consistency](generic_consistency.py) swaps corresponding arguments and parameters, checks inferred unions and exercises ownership and usage constraints. It follows requirements through recursive calls, callbacks and private helpers. It repeats calls through source modules and checked packages with explicit requests and with partial specialization enabled and disabled.
+
+[Native numeric unions](llvm_numeric_union.py) pass tagged integers and floating-point values through [local selections and calls](llvm_numeric_union/values.ebi), generic specializations and checked packages. A host checks the ABI report, every byte of each result slot, rejected inputs and the status on failed calls. The suite checks exact patterns, narrowing, signed zeros, disjoint integer ranges, wide intermediate values and tail transfers at O0 through O3.
 
 [Native generic calls](llvm_generic_consistency.py) run the [concrete contract host](llvm_module_contracts.cpp) against specialized functions. The host checks the transferred argument, releases, exceptional result slots and allocation quotas.
 
 ```sh
-ctest --preset clang -R '^(generic_consistency|llvm_generic_consistency|generic_resources|specialize)$'
+ctest --preset clang -R '^(generic_consistency|llvm_generic_consistency|llvm_numeric_union|generic_resources|specialize)$'
 ```
 
 ## Cross-module contracts

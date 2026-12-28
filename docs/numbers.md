@@ -19,7 +19,7 @@ single(X) -> ebi_num:checked(f32, X).
 multiply_add(X, Y, Z) -> X * Y + Z.
 ```
 
-Save the example as `conversions.ebi` and run `ebi check conversions.ebi --dump-core` to inspect the result range of `wide/2` and the checked conversions. The ranges of `integer()` and `number()` exceed what these native entry points can represent, so running `build` directly reports `E_LLVM_UNSUPPORTED`. The [native version](#native-numbers) below uses fixed-width inputs.
+Save the example as `conversions.ebi` and run `ebi check conversions.ebi --dump-core` to inspect the result range of `wide/2` and the checked conversions. Run `ebi build conversions.ebi --emit-llvm -o out/conversions` to inspect the native entry points. The native `integer()` input uses a signed 128-bit word. The [numeric union](#numeric-unions) in `single/1` also accepts a binary64 value. The [fixed-width example](#native-numbers) below uses smaller input domains.
 
 ## Conversion function
 
@@ -100,6 +100,31 @@ rounded_equal(X, Y) ->
 
 Use `=:=` and `=/=` to include the numeric category in the comparison. `1 =:= 1.0` is `false` and `1 =/= 1.0` is `true`. Exact equality distinguishes the two floating-point zeros, while `==` treats them as equal. Two equal nonzero floats compare exactly equal across formats. The same [rules](../spec/02-types.md#observable-equality) apply in guards and to corresponding tuple fields. Both operands are evaluated from left to right even when their static types settle exact equality.
 
+<a id="numeric-unions"></a>
+
+## Passing a numeric union
+
+```erlang
+-module(choice).
+-export([choose/3, positive_integer/1]).
+
+-spec pick(boolean(), A, A) -> A.
+pick(true, X, _) -> X;
+pick(false, _, Y) -> Y.
+
+-spec choose(boolean(), i32(), f64()) -> i32() | f64().
+choose(B, X, Y) -> pick(B, X, Y).
+
+-spec positive_integer(i32() | f64()) -> boolean().
+positive_integer(N) -> is_integer(N) andalso N > 0.
+```
+
+The compiler infers `A = i32() | f64()`. The selected value keeps its original bits. On the floating-point path the guard in `positive_integer/1` skips the integer comparison. An exact match on `1` also excludes `1.0`.
+
+Run `ebi build choice.ebi -o out/choice` and inspect `entries` in `choice.abi.json`. On Linux x86-64 the result slot of `choose/3` has 16 bytes. The first eight contain the payload. Byte eight holds the tag, and the remaining seven bytes are zero. For `-1` the tag is 0 and the payload is `0x00000000ffffffff`. For `-0.0` the tag is 1 and the payload is `0x8000000000000000`.
+
+Read the slot only after a successful status. To call `positive_integer/1`, pass its result pointer, the tag and the payload in that order. Use the [ABI report](../spec/11-runtime-interop.md#numeric-union-abi) for each signature. For example, `u8() | f32()` uses tags 0 and 2 with a 32-bit payload. A tag of 1 is invalid for that type.
+
 <a id="native-numbers"></a>
 
 ## Fixed-width native entry points
@@ -132,4 +157,4 @@ Each directory contains `numeric.o`, `numeric.abi.json`, and two IR files. Inspe
 
 The host allocates the result slot according to the ABI report from the same build and calls the symbol using the parameter formats listed in `entries`. Expect `byte_value(255)` to return `status.ok` with the single byte `ff`. For `byte_value(256)`, expect `atoms.overflow` and leave the result slot unread. For `multiply_add/3`, nonfinite input gives `status.nonfinite`. Arithmetic overflow with finite inputs gives `status.badarith`.
 
-After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|numeric_comparisons|llvm_numeric_comparisons|numeric_division|llvm_numeric_division|llvm_integer_division|llvm_guards|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [comparison types](../tests/numeric_comparisons.py), [native comparisons](../tests/llvm_numeric_comparisons.py), [division types](../tests/numeric_division.py), [native floating-point division](../tests/llvm_numeric_division.py), [native integer division](../tests/llvm_integer_division.py), [guard exceptions](../tests/llvm_guards.py) and [native arithmetic and IR checks](../tests/llvm_aot.py).
+After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|numeric_comparisons|llvm_numeric_comparisons|llvm_numeric_union|numeric_division|llvm_numeric_division|llvm_integer_division|llvm_guards|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [comparison types](../tests/numeric_comparisons.py), [native comparisons](../tests/llvm_numeric_comparisons.py), [mixed numeric unions](../tests/llvm_numeric_union.py), [division types](../tests/numeric_division.py), [native floating-point division](../tests/llvm_numeric_division.py), [native integer division](../tests/llvm_integer_division.py), [guard exceptions](../tests/llvm_guards.py) and [native arithmetic and IR checks](../tests/llvm_aot.py).

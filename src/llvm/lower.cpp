@@ -164,6 +164,8 @@ T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
         return b.getIntNTy(bits(type, loc));
     if (type->kind == K::Float)
         return type->name == "f32" ? b.getFloatTy() : b.getDoubleTy();
+    if (numericUnion(type))
+        return numericLayout(type, loc).slot;
     if (booleanType(type))
         return b.getInt8Ty();
     if (type->kind == K::Literal || type->kind == K::Atom)
@@ -198,7 +200,7 @@ T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
 
 Ty Emitter::resultType(const Ty& type, bool& tagged, const Loc& loc) {
     auto result = scalarDomain(type);
-    if (result->kind != K::Union || booleanType(result))
+    if (result->kind != K::Union || booleanType(result) || numericUnion(result))
         return result;
     Ty payload;
     for (const auto& alternative : result->args) {
@@ -229,6 +231,10 @@ Value Emitter::unpack(const Ty& type, V* scalar, V* length, const Loc& loc) {
         return {Value::Int, scalar, signedInt(type)};
     if (type->kind == K::Float)
         return {Value::Float, scalar};
+    if (numericUnion(type)) {
+        auto* tag = b.CreateExtractValue(scalar, 1);
+        return unpackNumeric(type, tag, b.CreateExtractValue(scalar, 0), loc);
+    }
     if (booleanType(type))
         return {Value::Bool, b.CreateTrunc(scalar, b.getInt1Ty())};
     if (type->kind == K::Literal || type->kind == K::Atom)
@@ -285,6 +291,11 @@ V* Emitter::fits(const Value& value, const Ty& type, const Loc& loc) {
 }
 
 V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
+    if (numericUnion(type)) {
+        auto [tag, bits, slot] = encodeNumeric(value, type, loc);
+        auto* payload = b.CreateInsertValue(llvm::Constant::getNullValue(slot), bits, 0);
+        return b.CreateInsertValue(payload, tag, 1);
+    }
     if (value.kind == Value::BufferView)
         reject(loc, "a buffer-backed slice cannot cross a function boundary");
     auto* format = storage(type, loc);
@@ -405,7 +416,9 @@ llvm::json::Object Emitter::describe(const Ty& input, const Loc& loc) {
     Object info{{"type", show(input)},
                 {"bytes", data.getTypeAllocSize(repr).getFixedValue()},
                 {"alignment", data.getABITypeAlign(repr).value()}};
-    if (type->kind == K::Product) {
+    if (numericUnion(type))
+        describeNumeric(info, type, loc);
+    else if (type->kind == K::Product) {
         auto* layout = data.getStructLayout(llvm::cast<llvm::StructType>(repr));
         auto contract = solveLayout(type, layoutAbi(program.wordBits), loc);
         if (contract.size != layout->getSizeInBytes().getFixedValue() ||
@@ -558,7 +571,10 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
         if (type->kind == K::Atom)
             reject(loc, "has no controlled ABI for atom() inputs");
         auto* physical = storage(type, loc);
-        if (view(type) || type->kind == K::Binary) {
+        if (numericUnion(type)) {
+            params.push_back(b.getInt8Ty());
+            params.push_back(physical->getStructElementType(0));
+        } else if (view(type) || type->kind == K::Binary) {
             params.push_back(b.getPtrTy());
             params.push_back(b.getInt64Ty());
         } else
@@ -657,6 +673,11 @@ void Emitter::define(Definition& definition) {
             inputs.push_back(Value::bufferView(data, offset, length, true));
             continue;
         }
+        if (numericUnion(type)) {
+            auto* bits = func->getArg(n++);
+            inputs.push_back(unpackNumeric(type, data, bits, fn.loc, definition.boundary));
+            continue;
+        }
         if (definition.variantInputs.at(inputs.size())) {
             // The private parameter is decoded from the loop PHI below.
             inputs.push_back({Value::Variant, data});
@@ -735,6 +756,10 @@ void Emitter::loop(const Reduction* proof) {
             auto* offset = loopArgs[n++];
             auto* length = loopArgs[n++];
             inputs.push_back(Value::bufferView(data, offset, length, true));
+            continue;
+        }
+        if (numericUnion(type)) {
+            inputs.push_back(unpackNumeric(type, data, loopArgs[n++], fn.loc));
             continue;
         }
         if (const auto& layout = current->variantInputs.at(inputs.size())) {

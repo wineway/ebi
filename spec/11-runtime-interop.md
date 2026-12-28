@@ -117,6 +117,24 @@ The existing native Result convention uses a caller-provided result slot and a s
 
 Every optimization must preserve evaluation count and order, earlier completed operations, active owners, borrows, cleanup on every exit, tail positions and live values across suspension. Verify representation choices using independent inputs, with and without inlining where appropriate. Compare extra calls, storage and decisions with a direct implementation using the same ABI.
 
+<a id="numeric-union-abi"></a>
+
+### Numeric union ABI on Linux x86-64
+
+The ordinary LLVM calling convention represents [closed numeric unions](04-numbers-layout.md#numeric-union) spanning two or more of the following representations. Each tag is independent of the order of the alternatives in the source. The ABI report records the admitted tags, their domains, the significant widths and the storage layout.
+
+| Tag | Value | Significant bits |
+|---|---|---|
+| 0 | Integer | A common integer width of 8, 16, 32, 64 or 128 bits |
+| 1 | Binary64 | 64 |
+| 2 | Binary32 | 32 |
+
+Use the existing integer ABI bounds, including the signed 128-bit boundary of `integer()` in `number()`. The common integer representation is signed when a negative value is possible. Check membership in the declared integer alternatives, including gaps between intervals. Reject an unrepresentable domain. Preserve floating precision and the sign of zero. A requested representation that would require an implicit floating conversion remains unsupported.
+
+Let `W` be the largest significant width. Each numeric union argument occupies two consecutive arguments, an unsigned byte tag followed by an unsigned `W`-bit payload. The low bits hold the integer's two's-complement or unsigned encoding, or the floating-point bit pattern. Any unused high bits must be zero. Validate even unused public inputs. A tag outside the declared alternatives, nonzero unused bits or an integer outside the declared domain gives `BadArgument`. A nonfinite floating value gives `Nonfinite`. Interpret only the active alternative.
+
+The caller owns a result slot of two `W`-bit words aligned like the payload. Store the payload at byte zero and the tag at byte `W / 8`. Set the remaining bytes to zero. The function still returns its ordinary status separately. Only success writes the slot. This also applies to the successful payload of a Result. A callee that fails, raises or returns an error cannot publish a partial result. Preserve the same encoding across private calls, specialization, imported checked definitions and compatible tail transfers. Existing constraints on records, dependent arguments, waiting calls and mandatory entry contracts continue to apply.
+
 ### A native entry point with boundary checks
 
 ```erlang

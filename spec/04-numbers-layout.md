@@ -75,6 +75,18 @@ The two numeric arguments of `==`, `/=`, `<`, `=<`, `>` and `>=` require one com
 
 A direct literal can be typed by either operand position. For `X : u8()`, `X < 255` is valid and `256 > X` fails with `E_NUMERIC_RANGE` at the literal. For `F : f32()`, `F == 1.1` uses the binary32 rounding of the decimal spelling. `F == 1` is a type error. These rules do not change the widening of ordinary integer arithmetic or Ebi's exact comparisons. See [Observable equality](02-types.md#observable-equality).
 
+<a id="numeric-union"></a>
+
+### Mixed numeric unions
+
+An alternative of `i32() | f64()` carries either an integer or a binary64 value. Choosing an alternative preserves the value and its format. The same rule applies when a [generic substitution](03-generics.md#generic-consistency) or a branch join produces the union. For example, choosing between `9007199254740993` and `1.0` preserves every bit of the integer on the integer branch. The representation must distinguish integer zero, positive floating zero and negative floating zero.
+
+Only the selected alternative contributes a value. Evaluate a matched expression once, in source order. Carry the selected alternative through local bindings, tuple fields, calls, normal exits of protected expressions and [ordered matches](02-types.md#ordered-pattern-coverage). An exceptional exit supplies no value. An inactive field cannot justify a match, trigger a conversion failure or supply the result of a projection.
+
+`is_number/1` accepts every numeric alternative. `is_integer/1` and `is_float/1` test the active kind. After narrowing, use the remaining formats for [ordinary comparisons](#numeric-comparisons) and arithmetic. Exact tests and literal patterns follow [observable equality](02-types.md#observable-equality). In particular, the pattern `1` cannot match the floating value `1.0`. The [native encoding](11-runtime-interop.md#numeric-union-abi) adds no conversion to the language.
+
+A decimal pattern with a single known precision rounds directly to that precision. When both floating-point precisions remain possible, the literal keeps ordinary `float()` precision for the exact match.
+
 ## Native aggregates and representations
 
 Native values can participate alongside other values in calls, returns, pattern matching, generics, and dependent types. When no particular layout is required, the compiler may choose any equivalent representation. It must honor explicit layouts. A layout alone grants no ownership, selects neither stack nor heap placement, and makes no guarantee of zero allocation.

@@ -106,11 +106,11 @@ run(_,_) -> ok.
 run(C,X,Y) -> pick(C,X,Y).
 """)
     invoke(root, "check", mixed)
-    dest = root / "unsupported"
-    for flags in FLAGS:
-        invoke(root, "build", mixed, *flags, "-o", dest, error="E_LLVM_UNSUPPORTED")
-        assert not dest.exists()
-    print("PASS narrowed formats, distinct instances and unsupported native union result")
+    for n, flags in enumerate(FLAGS):
+        dest = root / f"native-{n}"
+        invoke(root, "build", mixed, *flags, "-o", dest)
+        assert (dest / "mixed.o").stat().st_size > 0
+    print("PASS narrowed formats, distinct instances and native numeric union result")
 
 
 def identities(root):

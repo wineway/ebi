@@ -1,0 +1,216 @@
+-module(values).
+-export([id/1, small/1, gaps/1, triple/1, fp/1, wide/1, large/1, discard/1,
+         exact/2, not_same/2, matches/2, same/2, distinct/1, lit/1, kind/1, sf/1, guarded/1,
+         pick/3, joined/3, nested/3, caught/2, abort/2, checked/1,
+         reply/2, read/2, product/3, narrowed/1, loop/2, even/2, odd/2, first/3,
+         invariant/2, edge/2, rotate/2, check_fp/2, precise/2, literal/1, raw/1, keep/3,
+         join_fp/3, joined_three/3, widen/1, widen_gap/3, merged_status/2, unwrap/2, fp_check/1,
+         optional/2, tagged/3, field/3, route/3, ok_even/2, ok_odd/2, midpoint/1]).
+
+-type m() :: i32() | f64().
+-type n() :: f64() | i32().
+-type all() :: f32() | i32() | f64().
+-type boxed() :: {value, i32()} | {value, f64()}.
+
+-spec id(m()) -> n().
+id(X) -> X.
+
+-spec small(f32() | u8()) -> u8() | f32().
+small(X) -> X.
+
+-spec gaps(-20..-1 | 5..33 | f64()) -> f64() | 5..33 | -20..-1.
+gaps(X) -> X.
+
+-spec triple(all()) -> all().
+triple(X) -> X.
+
+-spec fp(f32() | f64()) -> f32() | f64().
+fp(X) -> X.
+
+-spec wide(number()) -> number().
+wide(X) -> X.
+
+-spec large(u128() | f32()) -> u128() | f32().
+large(X) -> X.
+
+-spec discard(m()) -> boolean().
+discard(_) -> true.
+
+-spec exact(m(),n()) -> boolean().
+exact(X,Y) -> X =:= Y.
+
+-spec not_same(m(),m()) -> boolean().
+not_same(X,Y) -> X =/= Y.
+
+-spec matches(m(),m()) -> boolean().
+matches(Z,Z) -> true;
+matches(_,_) -> false.
+
+-spec same(m(),m()) -> boolean().
+same(X,Y) -> case X of Y -> true; _ -> false end.
+
+-spec distinct(m()) -> boolean().
+distinct(X) -> not (X == ok) andalso false /= X andalso X /= {ok,1}.
+
+-spec lit(m()) -> u8().
+lit(1) -> 1;
+lit(1.0) -> 2;
+lit(-0.0) -> 3;
+lit(0.0) -> 4;
+lit(0) -> 5;
+lit(_) -> 6.
+
+-spec kind(all()) -> u8().
+kind(X) when is_number(X), is_float(X) -> 1;
+kind(X) when is_integer(X) -> 2.
+
+-spec sf(f32() | u8()) -> boolean().
+sf(X) -> is_float(X) andalso X == 1.1.
+
+-spec guarded(m()) -> boolean().
+guarded(X) -> is_float(X) orelse (X > 0 andalso 10 div X > 0).
+
+-spec pick(boolean(),i32(),f64()) -> m().
+pick(true,X,_) -> X;
+pick(false,_,Y) -> Y.
+
+-spec joined(boolean(),i32(),f64()) -> m().
+joined(B,X,Y) ->
+    case B of true -> Z = X, ok; false -> Z = Y, ok end, Z.
+
+-spec nested(boolean(),i32(),f64()) -> m().
+nested(B,X,Y) ->
+    {A,{N,V}} = if B -> {X,{1,Y}}; true -> {Y,{2,X}} end,
+    case N of 1 -> A; _ -> V end.
+
+-spec caught(i32(),f64()) -> number().
+caught(X,F) ->
+    V = try 7 div X catch error:badarith -> F after ok end, V.
+
+-spec abort(i32(),f64()) -> number().
+abort(X,F) ->
+    V = try 7 div X catch error:badarith -> F after error(stop) end, V.
+
+-spec checked(number()) -> {ok,f32()} | {error,overflow}.
+checked(X) -> ebi_num:checked(f32,X).
+
+-spec reply(boolean(),m()) -> {ok,m()} | {error,empty}.
+reply(true,X) -> {ok,X};
+reply(false,_) -> {error,empty}.
+
+-spec read(boolean(),m()) -> m().
+read(B,X) -> case reply(B,X) of {ok,Y} -> Y; {error,empty} -> 42 end.
+
+-spec product(boolean(),i32(),f64()) -> m().
+product(B,X,F) -> T = case B of true -> {X,F}; false -> {F,X} end, element(1,T).
+
+-spec narrowed(m()) -> number().
+narrowed(X) when is_integer(X) -> X+1;
+narrowed(X) -> X / X.
+
+-spec loop(i32(),m()) -> m().
+loop(N,V) when N > 0 -> loop(N-1,V);
+loop(_,V) -> V.
+
+-spec even(i32(),m()) -> m().
+even(N,V) when N > 0 -> odd(N-1,V);
+even(_,V) -> V.
+
+-spec odd(i32(),n()) -> n().
+odd(N,V) when N > 0 -> even(N-1,V);
+odd(_,V) -> V.
+
+-spec first(boolean(), i32(), f64()) -> m().
+first(B,X,Y) ->
+    pick(B,case X of 0 -> error(left); _ -> X end,
+         case Y of 0.0 -> error(right); _ -> Y end).
+
+-spec invariant(boolean(),i128()) -> number().
+invariant(B,X) ->
+    Z = case B of true -> X * X; false -> -0.0 end,
+    case Z of Y when is_integer(Y) -> Y - X * X; F -> F end.
+
+-spec edge(boolean(),i128()) -> number().
+edge(B,X) -> Z = case B of true -> X * X; false -> -0.0 end, Z.
+
+-spec rotate(i32(),i32() | float()) -> i32() | float().
+rotate(N,X) when N > 0 ->
+    case X of Y when is_integer(Y) -> rotate(N-1,1.0);
+              _ -> rotate(N-1,-1) end;
+rotate(_,X) -> X.
+
+-spec check_fp(all(),all()) -> boolean().
+check_fp(X,Y) -> X =:= Y.
+
+-spec precise(all(),f64()) -> f32() | f64().
+precise(X,_) when is_float(X) -> X;
+precise(_,F) -> F.
+
+-spec literal(f32() | f64()) -> boolean().
+literal(1.1) -> true;
+literal(_) -> false.
+
+% These spellings coincide at binary64 precision but round differently at binary32.
+-spec midpoint(i32() | f32()) -> u8().
+midpoint(1.00000005960464477539062500000001) -> 1;
+midpoint(1.000000059604644775390625) -> 2;
+midpoint(-1.00000005960464477539062500000001) -> 3;
+midpoint(-1.00000005960464477539062499999999) -> 4;
+midpoint(_) -> 0.
+
+-spec raw(u64() | f64()) -> u64() | f64().
+raw(X) -> X.
+
+-spec keep(boolean(),m(),m()) -> m().
+keep(B,X,Y) -> Z = if B -> X; true -> Y end, Z.
+
+-spec join_fp(boolean(), f32(), f64()) -> f32() | f64().
+join_fp(B,X,Y) -> Z = if B -> X; true -> Y end, Z.
+
+-spec joined_three(boolean(), m(), f32()) -> all().
+joined_three(B,X,Y) -> Z = if B -> X; true -> Y end, Z.
+
+-spec widen(m()) -> number().
+widen(X) -> X.
+
+-spec widen_gap(boolean(),u8(),i32()) -> integer() | f64().
+widen_gap(B,X,Y) -> V = case B of true -> X; false -> Y end, V.
+
+-spec merged_status(boolean(),m()) -> {ok,m()} | {error,empty}.
+merged_status(B,X) ->
+    R = case B of true -> reply(true,X); false -> reply(false,X) end, R.
+
+-spec unwrap(boolean(),m()) -> m().
+unwrap(B,X) -> {ok,Y} = reply(B,X), Y.
+
+-spec fp_check(all()) -> {ok,f32()} | {error,overflow}.
+fp_check(X) -> ebi_num:checked(f32,X).
+
+-spec optional(boolean(), m()) -> m().
+optional(B,X) ->
+    V = case B of true -> {value,X}; false -> empty end,
+    case V of {value,Y} -> Y; empty -> 42 end.
+
+-spec tagged(u8(), i32(), f64()) -> m().
+tagged(N,X,Y) ->
+    V = case N of 0 -> {value,X}; 1 -> {value,Y}; _ -> empty end,
+    case V of {value,Z} -> Z; empty -> -1 end.
+
+-spec field(boolean(), i32(), f64()) -> m().
+field(B,X,Y) ->
+    V = case B of true -> {value,X}; false -> {value,Y} end,
+    element(2,V).
+
+-spec unbox(boxed()) -> m().
+unbox({value,Z}) -> Z.
+
+-spec route(boolean(), i32(), f64()) -> m().
+route(B,X,Y) -> unbox(case B of true -> {value,X}; false -> {value,Y} end).
+
+-spec ok_even(i32(), m()) -> {ok,m()} | {error,empty}.
+ok_even(N,V) when N > 0 -> ok_odd(N-1,V);
+ok_even(_,V) -> {ok,V}.
+
+-spec ok_odd(i32(), n()) -> {ok,n()} | {error,empty}.
+ok_odd(N,V) when N > 0 -> ok_even(N-1,V);
+ok_odd(_,_) -> {error,empty}.

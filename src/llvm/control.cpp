@@ -7,8 +7,6 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/Support/SaveAndRestore.h>
 
-#include <cstdlib>
-
 namespace ebi::aot {
 namespace {
 bool exclusiveBytes(const Ty& input) {
@@ -78,7 +76,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         if (!shape || (tuple && (pat->args.empty() || pat->args[0]->op != Op::Atom)))
             reject(pat->loc, "requires an explicit variant head");
         const auto& tag = tuple ? pat->args[0]->text : pat->text;
-        std::optional<unsigned> selected;
+        std::vector<unsigned> selected;
         for (unsigned i = 0; i < shape->alternatives.size(); ++i) {
             const auto& alt = shape->alternatives[i];
             if (alt.tuple != tuple || tag != alt.tag ||
@@ -91,16 +89,20 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
             if (pat->type && !(specialized() && contains(pat->type, K::Var)) &&
                 meet(pat->type, source)->kind == K::Bottom)
                 continue;
-            if (selected)
-                reject(pat->loc, "ambiguous variant pattern");
-            selected = i;
+            selected.push_back(i);
         }
-        if (!selected)
+        if (selected.empty())
             reject(pat->loc, "no matching variant head");
-        check(b.CreateICmpEQ(value.data, b.getInt32(*selected)));
+        if (selected.size() > 1) {
+            auto fields = numericTuple(value, std::move(selected), failure, pat->loc);
+            for (size_t i = 1; i < pat->args.size(); ++i)
+                pattern(pat->args[i], fields.fields.at(i), env, failure);
+            return;
+        }
+        check(b.CreateICmpEQ(value.data, b.getInt32(selected.front())));
         if (tuple)
             for (size_t i = 1; i < pat->args.size(); ++i)
-                pattern(pat->args[i], value.fields.at(*selected).fields.at(i), env, failure);
+                pattern(pat->args[i], value.fields.at(selected.front()).fields.at(i), env, failure);
         return;
     }
     if (pat->op == Op::Atom && value.kind == Value::Command && pat->text == "ok") {
@@ -311,6 +313,10 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
             values.insert(values.end(), {value.data, value.offset, value.length});
         } else if (const auto& layout = callee.variantInputs.at(i)) {
             values.push_back(packVariant(value, *layout, x->loc));
+        } else if (numericUnion(type)) {
+            auto encoded = encodeNumeric(value, type, x->loc);
+            values.push_back(encoded.tag);
+            values.push_back(encoded.bits);
         } else if (type->kind == K::Binary && value.kind == Value::Bytes) {
             values.push_back(value.data);
             values.push_back(value.length);
@@ -542,6 +548,9 @@ Normal Emitter::call(const RuntimeNode& node, Env& env) {
                 }
                 return Value{Value::Bool, matched};
             }
+            if (kind == Value::Numeric && (name == "is_integer" || name == "is_float"))
+                return Value{Value::Bool, name == "is_integer" ? b.CreateIsNull(args[0].data)
+                                                               : b.CreateIsNotNull(args[0].data)};
             if (name == "is_integer")
                 return Value{Value::Bool, b.getInt1(kind == Value::Int)};
             if (name == "is_float")
@@ -551,7 +560,8 @@ Normal Emitter::call(const RuntimeNode& node, Env& env) {
             if (name == "is_atom")
                 return Value{Value::Bool, b.getInt1(kind == Value::Atom || kind == Value::Bool)};
             if (name == "is_number")
-                return Value{Value::Bool, b.getInt1(kind == Value::Int || kind == Value::Float)};
+                return Value{Value::Bool, b.getInt1(kind == Value::Int || kind == Value::Float ||
+                                                    kind == Value::Numeric)};
             if (name == "tuple_size" && kind == Value::Aggregate)
                 return constant(std::to_string(args[0].fields.size()), loc);
             if (variantLayouts && name == "tuple_size" && kind == Value::Result)
@@ -612,6 +622,8 @@ Normal Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
     if (literalError(node))
         return {};
     auto value = emitExpression(node, env, resultUsed);
+    if (value && value->kind == Value::Numeric)
+        return narrowNumeric(std::move(*value), node->type, node->loc);
     if (value && !value->logical)
         value->logical = node->type;
     return value;
@@ -648,9 +660,12 @@ Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUse
     case Op::Int:
         return constant(node->text, loc);
     case Op::Float: {
-        auto* type = storage(node->type, loc);
-        return Value{Value::Float,
-                     llvm::ConstantFP::get(type, std::strtod(node->text.c_str(), nullptr))};
+        // A pattern can intersect several float formats. Without one
+        // contextual format the literal keeps ordinary float precision.
+        auto* type = node->type->kind == K::Union ? b.getDoubleTy() : storage(node->type, loc);
+        // Parse at the selected precision to avoid a second rounding at
+        // a binary32 midpoint. Patterns still carry their source spelling.
+        return Value{Value::Float, llvm::ConstantFP::get(type, node->text)};
     }
     case Op::Atom:
         return atomValue(node->text);
