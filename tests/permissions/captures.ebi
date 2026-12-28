@@ -4,7 +4,8 @@
          before_entry/1, make_late/1, chain/1, delayed_run/1, fields/1,
          factories/1, factory_read/1, factory_take/1, factory_borrow/1,
          selected/2, skipped/2, read_or_write/2, delivery/2, selected_owner/2,
-         joined/2, alternative/2, published/2, named/1, argument/1, repeated/1]).
+         joined/2, alternative/2, published/2, named/1, argument/1, repeated/1,
+         inside/2, paired/2, exposed/2, scoped/1, pending/1, recovered/1]).
 -type cell() :: ebi_heap:cell(u32()).
 -type cb() :: fun(() -> u32()).
 
@@ -346,3 +347,65 @@ repeated(N) ->
         _ -> fun drain_alt/1
     end,
     F({ok,C}).
+
+%% Only owners whose lifetime would end at the branch need to move.
+-spec inside(boolean(),u32()) -> u32().
+inside(B,N) ->
+    {ok,E} = heap:new(N),
+    F = case B of
+        true ->
+            {ok,C} = heap:new(N),
+            H = fun() -> ebi_heap:load(C) end,
+            fun() -> N = ebi_heap:load(E), H() end;
+        false ->
+            {ok,D} = heap:new(other()),
+            fun() -> ok = ebi_heap:store(D,N), ebi_heap:load(D) end
+    end,
+    N = F(),
+    N = relay(F),
+    ebi_heap:take(E).
+
+-spec paired(boolean(),u32()) -> u32().
+paired(B,N) ->
+    {F,X} = case B of
+        true -> {ok,C} = heap:new(N), {fun() -> ebi_heap:load(C) end, C};
+        false -> {ok,D} = heap:new(other()), {fun() -> ebi_heap:load(D) end, D}
+    end,
+    V = F(),
+    V = ebi_heap:take(X).
+
+-spec exposed(boolean(),u32()) -> u32().
+exposed(B,N) ->
+    case B of
+        true -> {ok,C} = heap:new(N), F = fun() -> ebi_heap:load(C) end, ok;
+        false -> {ok,D} = heap:new(other()), F = fun() -> ebi_heap:load(D) end, ok
+    end,
+    relay(F).
+
+-spec scoped(u32()) -> u32().
+scoped(N) ->
+    F = maybe {ok,C} = heap:new(N), fun() -> ebi_heap:load(C) end end,
+    N = F(),
+    F().
+
+-spec pending(u32()) -> u32().
+pending(N) ->
+    F = try
+        {ok,C} = heap:new(N),
+        {ok,D} = heap:new(N),
+        fun() -> N = ebi_heap:load(D), ebi_heap:load(C) end
+    after 1 div N end,
+    N = F(),
+    F().
+
+-spec recovered(u32()) -> u32().
+recovered(N) ->
+    F = try
+        {ok,C} = heap:new(N),
+        1 div N,
+        fun() -> ebi_heap:load(C) end
+    catch error:badarith ->
+        {ok,D} = heap:new(other()),
+        fun() -> ebi_heap:load(D) end
+    after 1 div (N - 1) end,
+    F().

@@ -20,7 +20,8 @@ using KeyedFunction = std::pair<std::string, Key>;
 bool listLookupBody(const std::string& module, const RuntimeFunction& function);
 bool indexedVector(const Ty& type);
 std::optional<uint64_t> vectorExtent(const Ty& type, const Loc& loc);
-bool supportsPendingHandle(const FunctionContract& contract, bool tagged);
+bool supportsPendingOwners(const RuntimeFunction& function, bool handle = false,
+                           bool tagged = false);
 struct LocalClosure;
 
 struct Value {
@@ -153,6 +154,7 @@ struct NormalJoin {
     std::vector<Owner> owners;
     std::vector<Block*> exits;
     Values results;
+    std::vector<std::vector<Owner>> closurePaths;
 };
 
 // Exception paths can be emitted deep inside a specialized callback.

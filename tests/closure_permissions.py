@@ -192,6 +192,48 @@ use(B,C,D) ->
     check(pair.replace("TAIL", "F(), ebi_heap:take(C)"), MOVED)
 
 
+def scope_loans():
+    local = """-spec use(boolean(),u32(),unique(cell())) -> u32().
+use(B,N,E) ->
+    F = case B of
+        true ->
+            {ok,C} = heap:new(N),
+            G = fun() -> ebi_heap:load(E), ebi_heap:load(C) end,
+            G;
+        false ->
+            {ok,D} = heap:new(N),
+            fun() -> ebi_heap:store(D,N), ebi_heap:load(D) end
+    end,
+    F(), F(), ebi_heap:take(E).
+"""
+    # Only C and D expire on the branch. Move at closure creation, even
+    # when a subsequent forwarding closure is what leaves the branch.
+    check(local)
+    check(local.replace("G;", "fun() -> G() end;"))
+    check(local.replace("G;", "ebi_heap:load(C), G;"), MOVED)
+    check(local.replace("G;", "H = fun() -> G() end, G(), H;"), MOVED)
+    check(local.replace("F(), F(), ebi_heap:take(E)", "ebi_heap:take(E), F()"), MOVED)
+    check(local.replace("F(), F()", "F(), ebi_heap:store(E,N), F()"), CONFLICT)
+    check(local.replace("unique(cell())", "borrow(cell())")
+          .replace("F(), F(), ebi_heap:take(E)", "F(), F()"))
+    check(local.replace("G;", "{G,G};")
+          .replace("fun() -> ebi_heap:store(D,N), ebi_heap:load(D) end",
+                   "H = fun() -> ebi_heap:load(D) end, {H,H}")
+          .replace("F = case", "{F,K} = case"), "E_DUPLICATE_OWNER")
+    pair = """-spec use(boolean(),u32()) -> u32().
+use(B,N) ->
+    {F,X} = case B of
+        true -> {ok,C} = heap:new(N), {fun() -> ebi_heap:load(C) end, C};
+        false -> {ok,D} = heap:new(N), {fun() -> ebi_heap:load(D) end, D}
+    end,
+    TAIL.
+"""
+    # When the owner leaves with the closure, a loan still suffices.
+    check(pair.replace("TAIL", "F(), ebi_heap:take(X)"))
+    check(pair.replace("TAIL", "ebi_heap:take(X), F()"), MOVED)
+    check(pair.replace("TAIL", "ebi_heap:store(X,5), F()"), CONFLICT)
+
+
 def factories():
     common = """-spec get(unique(cell())) -> cb().
 get(X) -> fun() -> ebi_heap:take(X) end.
@@ -265,4 +307,5 @@ with TemporaryDirectory(prefix="ebi-closure-") as tmp:
     returned_fields()
     uses()
     alternatives()
+    scope_loans()
     factories()

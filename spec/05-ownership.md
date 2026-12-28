@@ -114,6 +114,8 @@ Infer storage and invocation separately for every captured resource. Use the bin
 
 A returned closure must keep its captures live. When a loan would end too soon, transfer the resource at creation if the creator owns it and there is no conflicting borrow. Otherwise reject the escape. A local nested closure may keep a loan from its enclosing scope when that scope covers all uses. A closure cannot capture an exclusive slice or use a transfer to extend an arena's lifetime.
 
+Check the lifetime again when a binding leaves a branch or a protected expression. A reader of an owner local to a branch takes ownership at creation if it leaves the branch alone. If the branch yields `{Reader, Owner}` to a local binding, the reader can borrow the owner until the last call. Moving the owner before that call invalidates the reader. When an `after` block raises, discard the pending closure and release any owned captures in reverse acquisition order.
+
 For example, `make_reader(unique(cell()))` can return `fun() -> ebi_heap:load(C) end`. Its environment owns `C` and supports repeated reads. A function with only a read or write loan on `C` cannot return that reader. The final holder destroys any remaining owned captures, even if the closure was skipped. A closure with an owner or exclusive loan cannot be copied. If any invocation may consume a capture, all aliases of the same closure together may invoke it at most once. Separate invocations of a factory may create distinct closures. Check each result and [the permissions of receivers](07-functions-effects.md#permission-inference) independently.
 
 <a id="exclusive-slice-loans"></a>

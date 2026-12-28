@@ -161,6 +161,8 @@ build/native/ebi check examples/heap/record_retry.ebi examples/heap/step_result.
 - The retry example reports `capture for unique`. A [returned reader](../tests/permissions/captures.ebi) reports `storage=unique` when the closure took ownership at creation. `invoke=borrow` allows repeated reads of that storage. `invoke=unique` limits invocation to once across aliases. A closure that borrows a cell locally lets the enclosing function take the cell after its final use.
 - `maximum calls` bounds calls made by one receiver. A function can retain a closure without calling it. Transferring an owning closure into a returned field invalidates the original holder. Repeatedly calling a factory is valid if each call hands out a distinct owner.
 
+Compare `inside/2` and `paired/2` in the [capture examples](../tests/permissions/captures.ebi). In `inside/2`, the local reader takes its branch's cell with it. The outer cell `E` stays live, so the reader borrows it. In `paired/2`, each branch yields `{F,X}`. Call `F()` before `ebi_heap:take(X)` to keep its loan valid. The example `recovered/1` releases the failed attempt's cell before entering `catch`. If `after` raises, the pending reader releases its own cell without running.
+
 See the [capture examples](../tests/permissions/captures.ebi), [permission tests](../tests/permissions/permissions.ebi) and [interface replay rules](interfaces.md#comparing-a-contract-across-modules).
 
 ## Checking region origins

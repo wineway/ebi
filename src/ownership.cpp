@@ -25,6 +25,18 @@ struct Ref {
 };
 using Value = std::vector<Ref>;
 
+// Binding IDs and source projections are stable across ownership passes.
+// A binding can contain multiple captures (including nested closures).
+// Distinguish their original acquisitions even at the same callable slot.
+struct CaptureSite {
+    unsigned lambda;
+    std::pair<unsigned, Path> slot;
+    unsigned acquisition;
+    Path origin;
+    auto operator<=>(const CaptureSite&) const = default;
+};
+using CaptureMoves = std::set<CaptureSite>;
+
 struct Resource {
     Loc loc;
     Permission permission;
@@ -50,6 +62,8 @@ struct Resource {
     // An owner can be dead at the join but alive on every edge that
     // produced this loan. This exemption is specific to that holder.
     Id movedElsewhere{};
+    const CaptureSite* captureLoan{};
+    unsigned acquisition{};
 };
 struct State {
     std::map<std::string, Value> vars;
@@ -286,6 +300,8 @@ class Ownership {
     const LocalResults& locals;
     const bool trackOwners;
     const CallbackCreations* instantiation;
+    CaptureMoves& requiredMoves;
+    CaptureMoves loans;
     // One stable identity can pass through multiple ownership bindings.
     // The old binding is dead after a move, even if the callee returns it.
     std::vector<Resource> resources{{}};
@@ -348,6 +364,8 @@ class Ownership {
     }
 
     void event(Action action, Id id, const Node& e, const std::string& source = {}) {
+        if (action == Action::Acquire && resources.at(id).identity == id)
+            resources[id].acquisition = e->valueId;
         auto borrow = action == Action::Read || action == Action::Write;
         if (borrow || action == Action::Move || action == Action::Return)
             requireCapture(id, borrow ? (action == Action::Read ? read : write) : own);
@@ -363,6 +381,22 @@ class Ownership {
     Id holder(Id id) const {
         while (resources[id].borrowedFrom) id = resources[id].borrowedFrom;
         return id;
+    }
+
+    // A loan returned by a branch can outlive its owner without escaping
+    // the whole function. Only a chain of closure captures may acquire
+    // ownership this way. Local views and borrowed parameters stay loans.
+    bool requireCaptureMove(Id id) {
+        if (!resources[id].captureLoan)
+            return false;
+        for (auto item = id; resources[item].borrowedFrom; item = resources[item].borrowedFrom)
+            if (!resources[item].captureLoan)
+                return false;
+        while (resources[id].borrowedFrom) {
+            requiredMoves.insert(*resources[id].captureLoan);
+            id = resources[id].borrowedFrom;
+        }
+        return true;
     }
 
     struct Inputs {
@@ -535,11 +569,15 @@ class Ownership {
         auto& [expr, ref, immediate, operand, binding, alternatives] = anchor;
         if (resources[ref.id].permission != own || resources[ref.id].region) return;
         auto moved = exit.moved.contains(ref.id) && !exit.conditional.contains(ref.id);
+        bool delivered = has(result, ref.id) && !exit.conditional.contains(ref.id);
         std::vector<Path> forwarded;
         const auto origin = resources[ref.id].identity;
         for (auto& value : result) {
             const auto& candidate = resources[value.id];
-            if (!published && candidate.borrowedFrom && holder(value.id) == ref.id)
+            // A local pair {Reader, Owner} can carry the loan alongside
+            // its owner. Uses outside the arm still need a live holder.
+            if (!published && candidate.borrowedFrom && holder(value.id) == ref.id &&
+                !(delivered && candidate.captureLoan) && !requireCaptureMove(value.id))
                 reject(expr, value.id, "E_LOCAL_ESCAPE: borrowed owner is destroyed at scope exit");
             if ((!binding.empty() || candidate.identity == origin || candidate.transferred.contains(origin)) &&
                 std::ranges::find(forwarded, value.path) == forwarded.end())
@@ -547,7 +585,6 @@ class Ownership {
         }
         // A plain pass-through returns the existing object directly. No
         // destructor record, boxing, move call or ownership flag is generated.
-        bool delivered = has(result, ref.id) && !exit.conditional.contains(ref.id);
         bool exceptionOnly = delivered || moved || published;
         if (exceptionOnly && !canFail) return;
         event(Action::Drop, ref.id, expr, immediate ? "full-expression" :
@@ -827,7 +864,9 @@ class Ownership {
         }
         for (auto& [owner, alias] : needed)
             if (!outgoing.contains(owner) && !has(result, owner) && !state.moved.contains(owner) &&
-                std::ranges::none_of(scopes.back().anchors, [&](auto& a) { return a.ref.id == owner; }))
+                std::ranges::none_of(scopes.back().anchors,
+                                     [&](auto& a) { return a.ref.id == owner; }) &&
+                !requireCaptureMove(alias))
                 reject(control, alias, "E_LOCAL_ESCAPE: a local borrow outlives its branch owner at " +
                                        resources[owner].loc.str());
         for (auto& [id, owner] : outgoing) {
@@ -972,16 +1011,18 @@ class Ownership {
         Value result;
         for (auto& [id, invocation] : frame.required) {
             live({id}, state, e);
+            auto& slots = frame.positions[id];
+            if (slots.empty())
+                reject(e, id, "E_RESOURCE_CAPTURE: cannot establish the captured binding");
             const bool local = returned && holder(id) >= environments.back()->firstLocal;
-            auto storage = escapes || local ? own : invocation;
             auto capture = resources[id];
+            const auto& origin = resources[capture.identity];
+            CaptureSite site{e->valueId, *slots.begin(), origin.acquisition, origin.sourcePath};
+            auto storage = escapes || local || requiredMoves.contains(site) ? own : invocation;
             if (storage > capture.permission || (storage == own && capture.region))
                 reject(e, id,
                        "E_RESOURCE_CAPTURE: a returned closure requires ownership of its capture");
             conflict(id, storage, e, state);
-            auto& slots = frame.positions[id];
-            if (slots.empty())
-                reject(e, id, "E_RESOURCE_CAPTURE: cannot establish the captured binding");
             for (auto& [binding, path] : slots)
                 contract.captures[e->valueId].push_back(
                     {binding, path, storage, invocation, capture.identity});
@@ -993,9 +1034,11 @@ class Ownership {
             auto next = static_cast<Id>(resources.size());
             if (storage == own) {
                 state.moved[id] = e->loc;
+                capture.captureLoan = nullptr;
             } else {
                 state.localBorrows[holder(id)].insert(next);
                 capture.borrowedFrom = id;
+                capture.captureLoan = &*loans.insert(std::move(site)).first;
             }
             capture.loc = e->loc;
             capture.permission = storage;
@@ -1747,9 +1790,9 @@ class Ownership {
 
 public:
     Ownership(const Function& f, OwnerFlow& owners, const LocalResults& results,
-              const CallbackCreations* context = nullptr)
+              const CallbackCreations* context, CaptureMoves& moves)
         : fn(f), contract(*owners.contract), flow(owners), locals(results),
-          trackOwners(resourceType(f.sig->output)), instantiation(context) {}
+          trackOwners(resourceType(f.sig->output)), instantiation(context), requiredMoves(moves) {}
     void check(bool onlyAliases) {
         for (auto& c : fn.clauses) {
             State state;
@@ -1782,6 +1825,24 @@ public:
         }
     }
 };
+
+// The normal pass also discovers which local captures cannot remain
+// loans. Replay only when an additional capture needs ownership. A move
+// takes effect at construction, so later aliases, errors and cleanup must
+// all be checked again. Never publish events from a provisional pass.
+void checkWithCaptures(const Function& fn, OwnerFlow& flow, const LocalResults& locals,
+                       bool onlyAliases, const CallbackCreations* context = nullptr) {
+    CaptureMoves moves;
+    auto initial = *flow.contract;
+    for (;;) {
+        auto before = moves.size();
+        Ownership(fn, flow, locals, context, moves).check(onlyAliases);
+        if (moves.size() == before)
+            return;
+        *flow.contract = initial;
+        flow = OwnerFlow{flow.contract};
+    }
+}
 
 // Only variable reads and fresh variable bindings can be erased as direct
 // transfers. A repeated variable is a match which can fail, as are patterns.
@@ -1831,7 +1892,7 @@ void checkCallbackResults(const Function& f, const LocalResults& locals) {
             // cleanup from one instantiation is published for other callers.
             OwnerFlow flow{std::make_shared<FunctionContract>()};
             flow.contract->callbacks = f.callbacks;
-            Ownership(f, flow, locals, &context).check(false);
+            checkWithCaptures(f, flow, locals, false, &context);
         }
     }
 }
@@ -1846,7 +1907,7 @@ void checkOwnership(const Function& f, OwnerFlow& flow, const LocalResults& loca
     });
     if (!relevant) return;
     auto input = directInput(f);
-    Ownership(f, flow, locals).check(input.has_value());
+    checkWithCaptures(f, flow, locals, input.has_value());
     if (!input) return;
     auto& contract = *flow.contract;
     auto& c = f.clauses.front();

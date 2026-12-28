@@ -213,6 +213,19 @@ struct Trace {
         }
         if (e->op == Op::Block && !args.empty())
             return std::move(args.back());
+        if (e->op == Op::Try) {
+            // The protected expression (or its of clauses) and any
+            // handler may deliver a callback. The after block has effects
+            // but its value never reaches a subsequent application.
+            if (release)
+                releases.push_back(at(release));
+            auto result = e->clauses.empty() ? std::move(args.front())
+                                             : rows(e->clauses, args, env, finalizer);
+            if (release)
+                releases.pop_back();
+            result.merge(args.at(1));
+            return result;
+        }
         if (!e->clauses.empty()) {
             auto outer = env;
             return rows(e->clauses, args, outer, finalizer, e.get(), &env);

@@ -416,7 +416,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     const auto& contract = fn.contract;
     bool resources = contract && (hasResourceBoundary(fn) || !contract->events.empty());
     if (!contract || fn.requirements.contains("stack") || !supportsPublishedOwners(fn) ||
-        !contract->pendingCleanups.empty() ||
+        !supportsPendingOwners(fn) ||
         (!resources && (!contract->cleanups.empty() || !contract->argumentCleanups.empty())))
         reject(loc, "cannot specialize a callback with local resource obligations");
     if (mayParkHere(fn))

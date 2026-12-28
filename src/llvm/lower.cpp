@@ -512,10 +512,9 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
                 return !plan.existing.empty() || !plan.forwarded.empty() || !plan.binding.empty();
             });
         });
+        bool handle = !callerSlot && (buffer(payload) || heapCell(payload));
         if (unsupportedOperand || !supportsPublishedOwners(function) ||
-            (!c.pendingCleanups.empty() &&
-             (callerSlot || (!buffer(payload) && !heapCell(payload)) ||
-              !supportsPendingHandle(c, tagged))))
+            !supportsPendingOwners(function, handle, tagged))
             reject(loc, "nested resource scopes need pending-cleanup support");
         // Named selections retain their acquisitions in the scope's
         // conditional owner list. An immediate discard would also drop

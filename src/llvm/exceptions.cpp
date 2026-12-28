@@ -149,17 +149,28 @@ bool Emitter::literalError(const RuntimeNode& node) {
     return true;
 }
 
-bool supportsPendingHandle(const FunctionContract& contract, bool tagged) {
-    // The checked ABI delivers one buffer or cell handle, either directly
-    // or as the sole payload of {ok, B}.
+bool supportsPendingOwners(const RuntimeFunction& function, bool handle, bool tagged) {
+    const auto& pending = function.contract->pendingCleanups;
+    if (pending.empty())
+        return true;
+    // The checked ABI delivers a single handle. A local try can instead
+    // hold a static closure across after. Its owned fields are explicit
+    // SSA values, all retained by carries() and cancelled on failure.
+    std::set<unsigned> closures;
+    visitTerms(function.clauses, [&](const RuntimeNode& node) {
+        if (node->op == Op::Try && node->type && base(node->type)->kind == K::Fun)
+            closures.insert(node->valueId);
+    });
     const Path payload = tagged ? Path{{1, 2, "ok"}} : Path{};
-    for (const auto& [_, plans] : contract.pendingCleanups) {
-        if (plans.size() != 1)
+    for (const auto& [site, plans] : pending) {
+        bool closure = closures.contains(site);
+        if (!closure && (!handle || plans.size() != 1))
             return false;
-        const auto& plan = plans.front();
-        if (plan.path != payload || !plan.exceptionOnly || plan.immediate ||
-            !plan.existing.empty() || !plan.forwarded.empty() || !plan.binding.empty())
-            return false;
+        for (const auto& plan : plans)
+            if ((closure ? !plan.path.empty() : plan.path != payload) || !plan.exceptionOnly ||
+                plan.immediate || !plan.existing.empty() || !plan.forwarded.empty() ||
+                !plan.binding.empty())
+                return false;
     }
     return true;
 }
@@ -186,7 +197,12 @@ void Emitter::joinNormal(AfterScope& scope, const Value& result) {
     if (!scope.join)
         scope.join.emplace(block(scope.cleanup ? "after.join" : "try.join"), owners);
     auto& join = *scope.join;
-    if (join.owners != owners)
+    if (!scope.discarded && !join.results.empty() &&
+        (result.kind == Value::Callback) != (join.results.front().kind == Value::Callback))
+        reject(scope.source->loc, "try paths have incompatible callback representations");
+    if (!scope.discarded && result.kind == Value::Callback)
+        join.closurePaths.push_back(owners);
+    else if (join.owners != owners)
         reject(scope.source->loc, "try paths have different outstanding resource cleanups");
     if (!scope.discarded)
         join.results.push_back(result);
@@ -221,6 +237,18 @@ void Emitter::finishBinds(size_t depth) {
                                       scope.source->loc, true);
             if (!value.logical)
                 value.logical = scope.source->type;
+            if (join.closurePaths.size() > 1) {
+                // A handler can supply a different closure with different
+                // owners. Only names present on every exit are available
+                // independently of the returned environment's PHIs.
+                auto common = owners;
+                std::erase_if(common, [&](const Owner& held) {
+                    return std::ranges::any_of(join.closurePaths, [&](const auto& path) {
+                        return !std::ranges::contains(path, held);
+                    });
+                });
+                joinOwners(common, join.closurePaths, join.exits, value, scope.source->loc);
+            }
         }
         if (scope.cleanup)
             runAfter(scope, &value, nullptr);
