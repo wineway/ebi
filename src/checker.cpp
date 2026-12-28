@@ -664,16 +664,20 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
         unify(formal->args[0],modeType(a)?a->args[0]:a,e,subst,env);
         return;
     }
+    // A variable for the complete argument keeps its mode. Variables
+    // inside its shape infer from the payload after removing access modes.
+    if (formal->kind != K::Var) {
+        while (modeType(a) && a->name != "local" && a->name != "once")
+            a = zonk(a->args[0]);
+        if (a->kind == K::Bottom)
+            return;
+    }
     if (formal->kind==K::Var) {
         auto [it,first]=subst.emplace(formal->name,a);
         if (!first && !equal(it->second,a))
             it->second=unionOf({it->second,a});
         return;
     }
-    // The outer access mode belongs to this argument, not to type
-    // variables nested inside an aggregate or constructor application.
-    if (modeType(a) && a->name != "local" && a->name != "once")
-        return unify(formal, a->args[0], e, subst, env);
     if (formal->kind==K::Hkt && a->kind==K::Hkt) {
         if (formal->name!=a->name || formal->module!=a->module)
             fail(e->loc,"E_HKT_MISMATCH: expected "+show(formal)+", got "+show(a));

@@ -146,12 +146,11 @@ std::map<unsigned, size_t> knownStatuses(const RuntimeClauses& rows, const Env& 
 }
 } // namespace
 
-void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure,
-                      bool soleClause) {
+void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure) {
     auto check = [&](V* matched) {
         // The only alternative is the implicit clause error. Do not
         // prune a later checked row that can contain audited operations.
-        if (soleClause && matched == b.getTrue())
+        if (matchingOnlyClause && matched == b.getTrue())
             return;
         if (failure)
             branch(matched, failure);
@@ -200,7 +199,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
     }
     if (pat->op == Op::Match) {
         for (const auto& p : pat->args)
-            pattern(p, value, env, failure, soleClause);
+            pattern(p, value, env, failure);
         return;
     }
     if (value.kind == Value::Variant && (pat->op == Op::Tuple || pat->op == Op::Atom)) {
@@ -231,8 +230,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         check(b.CreateICmpEQ(value.data, b.getInt32(*selected)));
         if (tuple)
             for (size_t i = 1; i < pat->args.size(); ++i)
-                pattern(pat->args[i], value.fields.at(*selected).fields.at(i), env, failure,
-                        soleClause);
+                pattern(pat->args[i], value.fields.at(*selected).fields.at(i), env, failure);
         return;
     }
     if (pat->op == Op::Atom && value.kind == Value::Command && pat->text == "ok") {
@@ -245,10 +243,10 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         auto& tag = pat->args[0]->text;
         if (tag == "ok" && !value.fields.empty()) {
             check(b.CreateIsNull(value.data));
-            pattern(pat->args[1], value.fields.front(), env, failure, soleClause);
+            pattern(pat->args[1], value.fields.front(), env, failure);
         } else if (tag == "error") {
             check(b.CreateIsNotNull(value.data));
-            pattern(pat->args[1], {Value::Atom, value.data}, env, failure, soleClause);
+            pattern(pat->args[1], {Value::Atom, value.data}, env, failure);
         } else
             reject(pat->loc, "cannot match this Result pattern");
         return;
@@ -257,7 +255,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         if (pat->args.size() != value.fields.size())
             reject(pat->loc, "tuple arity mismatch");
         for (size_t i = 0; i < value.fields.size(); ++i)
-            pattern(pat->args[i], value.fields[i], env, failure, soleClause);
+            pattern(pat->args[i], value.fields[i], env, failure);
         return;
     }
     if (pat->op == Op::Atom && pat->text == "true" && value.kind == Value::Bool) {
@@ -316,22 +314,24 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
         auto local = outer;
         if (common)
             local.evaluated.emplace(clause.body.front().get(), *common);
-        bool soleClause = specialized() && choices.size() == 1;
-        if (keyed && !tuple && column->kind == Value::Result) {
-            const auto& pat = clause.patterns.front();
-            if (pat->args[0]->text == "ok")
-                pattern(pat->args[1], column->fields.front(), local, failure, soleClause);
-            else if (pat->args[1]->op != Op::Atom)
-                pattern(pat->args[1], {Value::Atom, reason ? reason : column->data}, local, failure,
-                        soleClause);
+        {
+            llvm::SaveAndRestore matching(matchingOnlyClause, specialized() && choices.size() == 1);
+            if (keyed && !tuple && column->kind == Value::Result) {
+                const auto& pat = clause.patterns.front();
+                if (pat->args[0]->text == "ok")
+                    pattern(pat->args[1], column->fields.front(), local, failure);
+                else if (pat->args[1]->op != Op::Atom)
+                    pattern(pat->args[1], {Value::Atom, reason ? reason : column->data}, local,
+                            failure);
+            }
+            if (keyed && tuple) {
+                const auto& fields = inputs.front().fields;
+                for (size_t i = 1; i < fields.size(); ++i)
+                    pattern(clause.patterns.front()->args[i], fields[i], local, failure);
+            }
+            for (size_t i = keyed ? 1 : 0; i < inputs.size(); ++i)
+                pattern(clause.patterns[i], inputs[i], local, failure);
         }
-        if (keyed && tuple) {
-            const auto& fields = inputs.front().fields;
-            for (size_t i = 1; i < fields.size(); ++i)
-                pattern(clause.patterns.front()->args[i], fields[i], local, failure, soleClause);
-        }
-        for (size_t i = keyed ? 1 : 0; i < inputs.size(); ++i)
-            pattern(clause.patterns[i], inputs[i], local, failure, soleClause);
         guards(clause, local, failure);
         emit(index, local);
         owners = incoming;
@@ -840,22 +840,7 @@ Normal Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
     }
     if (literalError(node))
         return {};
-    const auto first = acquisitions.size();
     auto value = emitExpression(node, env, resultUsed);
-    if (value && first != acquisitions.size() && activeContract() &&
-        (node->op == Op::Call || node->op == Op::Apply)) {
-        // Exception edges already unwind their live owners. On a normal
-        // return, also end a borrowed temporary's lifetime before the
-        // next operand runs. Named operands have separate scope plans.
-        const auto& plans = activeContract()->argumentCleanups;
-        for (const auto& arg : node->args) {
-            auto it = plans.find(arg->valueId);
-            if (it == plans.end() || std::ranges::all_of(it->second, &Cleanup::exceptionOnly))
-                continue;
-            releaseLocals(first, *value);
-            break;
-        }
-    }
     if (value && !value->logical)
         value->logical = node->type;
     return value;
@@ -916,10 +901,26 @@ Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUse
     case Op::Unary:
         return operation(node, env);
     case Op::Call:
-        return call(node, env);
+    case Op::Apply: {
+        const auto first = acquisitions.size();
+        auto value = node->op == Op::Call ? call(node, env) : callback(node, env);
+        if (!value || first == acquisitions.size() || !activeContract())
+            return value;
+        // Exception edges already unwind their live owners. On a normal
+        // return, also end a borrowed temporary's lifetime before the
+        // next operand runs. Named operands have separate scope plans.
+        const auto& plans = activeContract()->argumentCleanups;
+        for (const auto& arg : node->args) {
+            auto it = plans.find(arg->valueId);
+            if (it == plans.end() || std::ranges::all_of(it->second, &Cleanup::exceptionOnly))
+                continue;
+            releaseLocals(first, *value);
+            break;
+        }
+        return value;
+    }
     case Op::Ref:
     case Op::Lambda:
-    case Op::Apply:
         return callback(node, env);
     case Op::Tuple: {
         // A one-field record named ok or error has a declared layout,

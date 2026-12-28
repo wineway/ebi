@@ -13,14 +13,15 @@ add_test(NAME frontend COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/test.py" frontend "$<TARGET_FILE:ebi>")
 set_tests_properties(frontend PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 foreach(suite backend drops heap_updates maybe_names update_contracts initialization interfaces memory_replay
-        callbacks callback_forwarding effects effect_resources effect_purity effect_interfaces origins tuples
+        callbacks callback_forwarding payload_permissions closure_permissions
+        effects effect_resources effect_purity effect_interfaces origins tuples
         frontend_contracts contracts module_contracts interface_encoding
         aggregate_types llvm_aggregate_types records record_partial_move monad_maybe numbers
         numeric_comparisons llvm_numeric_comparisons
         numeric_division llvm_numeric_division llvm_integer_division llvm_guards pattern_coverage llvm_patterns
         arrays slice_loans slice_intervals mutable_slices
         mutable_slice_interfaces generics
-        generic_resources payload_permissions closure_permissions tuple_expansion specialize derive)
+        generic_resources tuple_expansion specialize derive)
     ebi_test(${suite} "${suite}.py")
 endforeach()
 ebi_test(llvm_exception_values llvm_exception_values.py "${EBI_OBJDUMP}")
