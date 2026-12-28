@@ -48,6 +48,8 @@ The [initialization tests](initialization.py) check which handler sees a failed 
 
 [Conditional ownership](llvm_record_paths.py) runs [branches and ordinary conditional matches](record_moves/paths.ebi). A result can carry a rebuilt record out of a block. The [host](llvm_record_paths.cpp) checks allocation identities, snapshots, quota reuse, exceptions in `after` and cancellation of undelivered results.
 
+[Callback forwarding](callback_forwarding.py) checks inferred call counts through generic operations, aliases, returned tuples and deferred calls. It rechecks a packaged generic definition against concrete implementations, including implementations that omit a required `once` annotation.
+
 [Resource payloads and callbacks](record_moves/payload.ebi) exercise distinct error owners, literal `false`, successive transfers and a statically known callback in a separate checked package. The test changes ownership and call-count summaries and checks that consumers reject the altered package. [Cell audits](llvm_cells.py) also replace a specialized call path with another occurrence of precisely the same source operation.
 
 ```sh

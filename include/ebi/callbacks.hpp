@@ -21,11 +21,19 @@ struct CallbackEvidence {
     CallbackEffect effect;
     std::string target;
 };
+// Paths use positions in the checked signature. Local variable names and
+// compilation-local value IDs never identify a dependency in an interface.
+struct CallbackForward {
+    std::string source, operation, argument;
+    bool single{};
+    auto operator<=>(const CallbackForward&) const = default;
+};
 struct CallbackContract {
     std::vector<CallbackRequirement> requirements;
     std::vector<CallbackEvidence> evidence;
     std::set<size_t> returned, captured;
     std::map<size_t, unsigned> maximumCalls; // 2 denotes two or more
+    std::map<CallbackForward, unsigned> forwards;
     bool pure{};
 };
 

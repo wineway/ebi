@@ -251,6 +251,7 @@ struct Parameter {
     size_t index;
     std::vector<Field> field;
     bool single;
+    std::optional<CallbackForward> route;
     auto operator<=>(const Parameter&) const = default;
 };
 using Counts = std::map<Parameter, unsigned>;
@@ -884,6 +885,23 @@ class Analysis {
     }
 
     void returnedCalls(const Value& value) {
+        // A saved callable may have zero current calls. Preserve which
+        // returned field (or captured field) carries the future obligation.
+        for (auto& s : value) {
+            if (s.kind != Source::Parameter || s.owner != current->function ||
+                !s.symbolType || unmode(s.symbolType)->kind != K::Fun)
+                continue;
+            // A fallback clause can carry alternatives already removed
+            // by a preceding tuple pattern. Match the returned callable's
+            // shape, keeping captures of that callable.
+            auto output = unmode(current->function->sig->output);
+            if (output->kind == K::Fun && !s.path.empty() && s.path.front().kind != Field::Capture)
+                continue;
+            std::string path = "result";
+            for (auto& field : s.path)
+                path = field.kind == Field::Capture ? path + ".capture" : effectPath(path, {field});
+            contracts[s.owner].forwards[{s.symbol, "return", path, once(s.symbolType)}] = 1;
+        }
         Latent returned;
         std::set<const Expr*> expanding;
         auto output = current->function->sig->output;
@@ -998,6 +1016,67 @@ class Analysis {
         }
     }
 
+    // An operation may be abstract while the callback source is known.
+    // Keep the dependency in the interface and use its guaranteed bound
+    // when checking this definition. A concrete clone follows the actual
+    // checked clauses through call() and enqueue() instead.
+    void forward(const Expr& call, const Value& value, Ty formal, size_t argument,
+                 const std::string& operation) {
+        if (current->observing)
+            return;
+        std::map<std::string, Counts> choices;
+        for (const auto& s : value) {
+            auto slot = formal;
+            auto path = "arg" + std::to_string(argument + 1);
+            bool capture = false;
+            for (const auto& field : s.path) {
+                if (field.kind == Field::Capture) {
+                    capture = true;
+                    break;
+                }
+                path = effectPath(path, {field});
+                if (slot)
+                    slot = projectedType(slot, field);
+            }
+            bool single = !s.anyField && slot && once(slot);
+            if (s.kind == Source::Parameter) {
+                auto t = unmode(s.symbolType);
+                if (!t || t->kind != K::Fun)
+                    continue;
+                CallbackForward route{s.symbol, operation, path + (capture ? ".capture" : ""), single};
+                // Count forwarding separately. One unresolved transfer and
+                // two sequential transfers can have the same call bound.
+                Parameter sent{s.owner, s.parameter, s.parameterPath, false, route};
+                accumulate(choices[path], {{sent, 1}});
+                if (s.onResult || capture)
+                    continue;
+                Parameter key{s.owner, s.parameter, s.parameterPath, once(s.parameterType)};
+                accumulate(choices[path], {{key, single ? 1u : 2u}});
+            } else if (!capture && s.kind == Source::Lambda) {
+                // Invocation can enter a wrapper that calls its captures
+                // several times. Count the wrapper body, without adding a
+                // speculative current-effect edge for a latent argument.
+                auto item = value;
+                for (auto& field : s.path)
+                    item = get(item, field);
+                auto arity = s.origin->clauses.front().patterns.size();
+                Context wrapper{s.owner, s.origin, Effect::Runtime, Values(arity, unknown(call)),
+                                captures(item, *s.origin)};
+                auto it = schedule(std::move(wrapper));
+                auto counts = summaries[it->first];
+                if (!single)
+                    for (auto& [_, count] : counts)
+                        if (count)
+                            count = 2;
+                accumulate(choices[path], counts);
+            }
+        }
+        // Different arguments and fields can carry aliases of one source.
+        // Alternative targets in a single field are mutually exclusive.
+        for (auto& [_, counts] : choices)
+            accumulate(uses, counts, &call);
+    }
+
     Value invoke(const Source& s, const Value& value, const Values& args, const Expr& call,
                  Effect effect, bool escapes = false) {
         auto& supplied = s.argument ? *s.argument : *s.origin;
@@ -1014,17 +1093,8 @@ class Analysis {
                 auto receiver = unmode(s.parameterType);
                 if (!s.onResult && receiver && receiver->kind == K::Fun &&
                     receiver->args.size() == args.size() + 1) {
-                    for (size_t i = 0; i < args.size(); ++i) {
-                        if (once(receiver->args[i]))
-                            continue;
-                        for (auto& candidate : args[i])
-                            if ((candidate.path.empty() ||
-                                 candidate.path.front().kind == Field::Capture) &&
-                                candidate.kind == Source::Parameter && !candidate.onResult &&
-                                once(candidate.parameterType))
-                                fail(call.loc,
-                                     "E_ONCE: callback parameter may repeat a single-use argument");
-                    }
+                    for (size_t i = 0; i < args.size(); ++i)
+                        forward(call, args[i], receiver->args[i], i, s.symbol + ".call");
                 }
             } else if (effect != Effect::Runtime)
                 rejectInvocation(effect, supplied, call,
@@ -1134,6 +1204,18 @@ class Analysis {
         }
         if (!e.target && e.module == "ebi")
             return {};
+        if (e.abstractCall) {
+            const auto operation = callName(e);
+            if (current->effect != Effect::Runtime)
+                effectError(e, "unverified call to " + operation, operation);
+            for (size_t i = 0; i < args.size(); ++i) {
+                auto& formal = e.abstractCall->inputs.at(i);
+                if (!current->observing)
+                    checkCallback(formal, args[i], *e.args[i]);
+                forward(e, args[i], formal, i, operation);
+            }
+            return carriesFunctions(e.type) ? unknown(e) : Value{};
+        }
         auto primitive = builtinEffect(e);
         if (primitive == BuiltinEffect::RuntimeData) {
             if (current->effect == Effect::Total)
@@ -1485,9 +1567,12 @@ class Analysis {
             changed |= prev != summary;
             if (!current->lambda) {
                 auto& max = contracts[&f].maximumCalls;
-                for (auto& [key, n] : summary)
-                    if (key.owner == &f)
-                        max[key.index] = std::max(max[key.index], n);
+                for (auto& [key, n] : summary) {
+                    if (key.owner != &f)
+                        continue;
+                    auto& count = key.route ? contracts[&f].forwards[*key.route] : max[key.index];
+                    count = std::max(count, n);
+                }
             }
         }
         return changed;
@@ -1553,6 +1638,10 @@ std::string dumpCallbacks(const Function& f) {
         out << "  callback source parameter " << i + 1 << " returned\n";
     for (auto i : c.captured)
         out << "  callback source parameter " << i + 1 << " captured\n";
+    for (auto& [route, count] : c.forwards)
+        out << "  callback forward " << route.source << " -> " << route.operation << " "
+            << route.argument << " bound=" << (route.single ? "one" : "dependent")
+            << " transfers=" << (count > 1 ? "many" : "one") << '\n';
     return out.str();
 }
 } // namespace ebi

@@ -13,7 +13,7 @@ add_test(NAME frontend COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/test.py" frontend "$<TARGET_FILE:ebi>")
 set_tests_properties(frontend PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 foreach(suite backend drops heap_updates maybe_names update_contracts initialization interfaces memory_replay
-        callbacks effects effect_resources effect_purity effect_interfaces origins tuples
+        callbacks callback_forwarding effects effect_resources effect_purity effect_interfaces origins tuples
         frontend_contracts contracts module_contracts interface_encoding
         aggregate_types llvm_aggregate_types records record_partial_move monad_maybe numbers
         numeric_comparisons llvm_numeric_comparisons

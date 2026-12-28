@@ -185,10 +185,15 @@ void summary(std::ostringstream& out, const Function& f) {
         for (auto& [at, effect, returned] : requirements)
             out << "  callback " << at+1 << " effect=" << callbackEffectName(effect)
                 << " on-result=" << returned << '\n';
-        for (auto& [at, count] : callbacks.maximumCalls)
-            out << "  calls " << at+1 << " maximum=" << (count > 1 ? "many" : count ? "one" : "zero") << '\n';
         for (auto at : callbacks.returned) out << "  returns parameter " << at+1 << '\n';
         for (auto at : callbacks.captured) out << "  captures parameter " << at+1 << '\n';
+        for (auto& [route, count] : callbacks.forwards)
+            out << "  forwards " << std::quoted(route.source) << " to "
+                << std::quoted(route.operation) << " " << std::quoted(route.argument)
+                << " bound=" << (route.single ? "one" : "dependent")
+                << " transfers=" << (count > 1 ? "many" : "one") << '\n';
+        for (auto& [at, count] : callbacks.maximumCalls)
+            out << "  calls " << at+1 << " maximum=" << (count > 1 ? "many" : count ? "one" : "zero") << '\n';
     }
     for (auto& [parameter, capability] : usageRequirements(f))
         out << "  usage " << parameter << " requires " << capability << '\n';

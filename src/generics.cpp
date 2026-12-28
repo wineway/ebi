@@ -329,7 +329,9 @@ void validateApplications(Program& p, const Signature& sig, bool proof) {
         validateApplications(p, bound, Category::Type, checked);
 }
 
-void checkImplementation(Program& p, const Module& m, const Behaviour& impl) {
+using OnceObligations = std::map<Function*, std::set<size_t>>;
+void checkImplementation(Program& p, const Module& m, const Behaviour& impl,
+                         OnceObligations& obligations) {
     auto it = p.modules.find(impl.name);
     if (!impl.constructor && it == p.modules.end())
         return; // an external behaviour without a local interface
@@ -363,7 +365,20 @@ void checkImplementation(Program& p, const Module& m, const Behaviour& impl) {
                  "E_BEHAVIOUR_CALLBACK: missing implementation with an exported -spec for " +
                      label(key) + " declared at " + callback.loc.str());
         auto expected = instantiateSignature(p, callback, heads);
-        if (!signaturesAgree(expected, *f->sig))
+        auto offered = *f->sig;
+        // A Behaviour's call bound is an obligation on the implementation.
+        // Preserve the implementation's complete callable type (including
+        // its parameter modes) when comparing an omitted outer once.
+        for (size_t i = 0; i < expected.inputs.size() && i < offered.inputs.size(); ++i) {
+            auto& want = expected.inputs[i];
+            auto& got = offered.inputs[i];
+            if (want->kind == K::Name && want->module == "ebi" && want->name == "once" &&
+                got->kind == K::Fun) {
+                got = withArgs(want, {got});
+                obligations[f].insert(i);
+            }
+        }
+        if (!signaturesAgree(expected, offered))
             fail(f->sig->loc, "E_BEHAVIOUR_TYPE: " + f->name() + " does not implement " +
                                   impl.name + ":" + label(key) + " at " + callback.loc.str() +
                                   ", expected (" + display(expected.inputs) + ") -> " +
@@ -549,6 +564,7 @@ void resolveOperation(Program& p, Function& f, const Node& e) {
 }
 
 void validateBehaviours(Program& p) {
+    OnceObligations obligations;
     for (auto& [_, m] : p.modules) {
         std::map<std::pair<std::string, Key>, Loc> seen;
         for (auto& impl : m.behaviours) {
@@ -557,7 +573,7 @@ void validateBehaviours(Program& p) {
             if (!it.second)
                 fail(impl.loc, "E_BEHAVIOUR_CONFLICT: duplicate implementation of " + impl.name +
                                    " first declared at " + it.first->second.str());
-            checkImplementation(p, m, impl);
+            checkImplementation(p, m, impl, obligations);
         }
         for (auto& [_, sig] : m.callbacks)
             validateApplications(p, sig, false);
@@ -570,6 +586,13 @@ void validateBehaviours(Program& p) {
                                      " requires -export_ebi or a concrete wrapper");
         }
     }
+    // Check each body even when no client selected it. The callback
+    // analysis computes uses from the clauses, never from this promise.
+    for (auto& [f, slots] : obligations)
+        for (auto i : slots) {
+            auto& input = f->sig->inputs.at(i);
+            input = ty(K::Name, "once", {input}, "ebi", input->loc);
+        }
 }
 
 std::string dumpGenerics(const Function& f) {
