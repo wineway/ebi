@@ -10,6 +10,10 @@ ctest --preset native --parallel 3
 
 The standard tests cover the frontend, LLVM, and native execution. They include `proof_evidence`, `memory_lowering`, and `storage_lowering`, which run without an external verifier. The `backend` test compares the object files and reports from the default build with those from a build that explicitly selects LLVM. It also checks interface publication, rollback on failure, and concurrent reads and writes. The `backend_order` test checks the order of capability checks and artifact verification.
 
+## Core numeric semantics
+
+[`llvm_numeric_comparisons`](llvm_numeric_comparisons.py) compares native entries at O0–O3 to exact rational values. Its cases include both operand orders, integer limits, adjacent floats, signed zero, nested tuples, guard failure and operand evaluation order. Invalid nonfinite inputs must leave the result slot untouched.
+
 ## Standalone execution
 
 [Process groups](process_groups.cpp) and [compiled process programs](llvm_processes.py) exercise cooperative scheduling in independent concurrent groups. The host records the creating worker, one-time claim, published PID and local order for each process. Tests check overlapping lifetimes, parent and child messages, selective receive, repeated yields, a failed child, quota limits, stale PIDs, nested spawns, cancellation, owner-only cleanup and failure before publication. An idle group cannot take work from another. The standalone comparison repeats the source cases across optimization levels and verifies the fixed ownership and work stealing fields of the link report.

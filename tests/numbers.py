@@ -473,8 +473,6 @@ def guards(s):
            "f(X,Y) when X * Y > 0.0 -> yes", "non-exhaustive patterns")
     reject(s, "non_exhaustive_if", "f(f32(),f32()) -> atom()",
            "f(X,Y) -> if X * Y > 0.0 -> yes end", "non-exhaustive patterns")
-    reject(s, "unsupported_case_guard", "f(f32(),f32()) -> boolean()",
-           "f(X,Y) -> case X of _ when X * Y > 0.0 -> true; _ -> false end", "E_LLVM_UNSUPPORTED")
     with s.case("resource_guard", "both branches drop the consumed buffer"):
         s.input("guard_owned.ebi", """-module(guard_owned).
 -spec f(unique(buffer()),f32(),f32()) -> ok.

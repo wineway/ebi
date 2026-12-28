@@ -58,11 +58,14 @@ Comparisons use Ebi’s observable values, numeric categories, tags, and **every
 | Expression or input | Result or requirement |
 |---|---|
 | `1 == 1.0`, `1 =:= 1.0` | `true` and `false`, respectively |
+| `9007199254740993 > 9007199254740992.0` | `true`. Rounding the integer to binary64 first would lose the difference |
 | Exact comparison of the integer 1 in `byte()` and `u8()` | `true`. The ABI format adds no observable runtime tag |
 | `{1} =:= 1` | `false`. A one-field tuple retains its tuple boundary |
 | `{1,2,3} =:= {1,{2,3}}` | `false`. The outer tuples have different field counts |
 | `{1,{2,3}} =:= {1,{2,3}}` | `true`. Compare fields of matching shapes at each level |
 | `left() =:= right()` with provably disjoint shapes | The result is known to be false. Evaluate in order, preserving any earlier exception, effects, and cleanup |
+
+For `==`, `/=`, `<`, `=<`, `>` and `>=`, compare the mathematical integer to the exact value of the finite floating-point operand. Neither operand undergoes a lossy conversion for comparison. Compare floating-point values in different formats at a precision that preserves both operands. Exact equality distinguishes integers from floats and distinguishes the two floating-point zeros. The widths of two floating-point operands alone do not distinguish them. The same rules apply in guards and when comparing matching fields of tuples.
 
 Construction, matching, projection, and comparison must all use the same shape. The proof model must also distinguish empty, one-field, flat, and nested tuples. If it cannot represent a comparison faithfully, the compiler must reject proofs that depend on it. See [Proofs and erasure](09-proof-erasure.md).
 

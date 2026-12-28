@@ -40,6 +40,12 @@ Integer-to-floating-point conversion determines rounding directly from the origi
 - Guards use short-circuit evaluation in source order. An arithmetic error fails only the current guard sequence, so other sequences or clauses can still be tried. Exceptions in function bodies and branches propagate normally. If a target cannot preserve evaluation order, rounding at each step, or exception semantics, it must reject the build.
 - Checked conversions can appear in runtime expressions in both ordinary and pure functions. Ebi's current Rocq translation lacks a model of floating-point arithmetic and rejects proofs that depend on those results.
 
+## Comparing integers and floats
+
+A comparison preserves the original values. For example, `9007199254740993 > 9007199254740992.0` is true. Converting the integer to binary64 first would round it down and change the answer. The native backend handles both operand orders, including fractions, subnormal values, and 128-bit integers.
+
+`1 == 1.0` is true and `1 =:= 1.0` is false. Two floats with the same value compare exactly equal across formats, except that `=:=` distinguishes positive and negative zero. The same [rules](../spec/02-types.md#observable-equality) apply in guards and to corresponding tuple fields. Both operands are evaluated from left to right even when their static types settle exact equality.
+
 <a id="native-numbers"></a>
 
 ## Fixed-width native entry points
@@ -72,4 +78,4 @@ Each directory contains `numeric.o`, `numeric.abi.json`, and two IR files. Inspe
 
 The host allocates the result slot according to the ABI report from the same build and calls the symbol using the parameter formats listed in `entries`. Expect `byte_value(255)` to return `status.ok` with the single byte `ff`. For `byte_value(256)`, expect `atoms.overflow` and leave the result slot unread. For `multiply_add/3`, nonfinite input gives `status.nonfinite`. Arithmetic overflow with finite inputs gives `status.badarith`.
 
-After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), and [native arithmetic and IR checks](../tests/llvm_aot.py).
+After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|llvm_numeric_comparisons|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [mixed comparisons](../tests/llvm_numeric_comparisons.py), and [native arithmetic and IR checks](../tests/llvm_aot.py).
