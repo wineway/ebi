@@ -3,6 +3,7 @@
 from itertools import product
 import json
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 
@@ -44,6 +45,21 @@ DELAYED = """marks:event(4),
         7 -> marks:event(6), marks:event(5), 11;
         _ -> N
     end"""
+
+
+def check_dispatch(out, pairs, costs, kind):
+    # A two-way callback choice and its direct boolean control can
+    # use different instruction forms. Audit both dispatch counts against
+    # the serialized functions independently of the compiler's counters.
+    for stage, file in (("before", "late.before.ll"), ("after", "late.ll")):
+        ir = (out / file).read_text()
+        for name in set(pairs) | set(pairs.values()):
+            symbol = f"ebi_4_late_{name}_1"
+            body, = re.findall(rf"^define [^\n]+@{symbol}\(.*?^}}", ir, re.M | re.S)
+            branches = len(re.findall(r"^\s+(?:br|switch)\s", body, re.M))
+            check(branches == costs[name][stage]["branches"], (file, name, body))
+            if kind == "delayed":
+                check("closure.target" not in body, (file, name, body))
 
 
 def delayed_owners(host, root):
@@ -112,7 +128,8 @@ direct(N) ->
         host.link(root / "run", root / "host.o", *sorted(out.glob("*.o")),
                   flags=["-Wl,--wrap=ebi_rt_v1_alloc"])
         host.run(root / "run", kind)
-        compare(tools, out, "late", pairs, arity=1)
+        costs = compare(tools, out, "late", pairs, arity=1)
+        check_dispatch(out, pairs, costs, kind)
     delayed_owners(host, root)
 
 

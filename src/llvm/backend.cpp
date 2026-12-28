@@ -236,7 +236,9 @@ llvm::json::Array countSites(const llvm::Module& module) {
                     ++indirect;
             }
             stack += llvm::isa<llvm::AllocaInst>(instruction);
-            branches += llvm::isa<llvm::BranchInst>(instruction);
+            // A single switch is one dispatch site, just like a branch.
+            // A change in dispatch representation must not hide its cost.
+            branches += llvm::isa<llvm::BranchInst, llvm::SwitchInst>(instruction);
             loads += llvm::isa<llvm::LoadInst>(instruction);
             stores += llvm::isa<llvm::StoreInst>(instruction);
             fp += instruction.getOpcode() == llvm::Instruction::FMul ||
