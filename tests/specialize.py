@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B06/B07. Explicit, partial and checked generic specialization paths."""
+"""B06/B07/B13. Explicit, partial and checked generic specialization paths."""
 import os
 from pathlib import Path
 import re
@@ -119,6 +119,38 @@ use(B) -> fixed(B), ok.
     (work / "fake.hrl").write_text("-specialize(id/1,[{A,integer()}]).\n")
     invoke('-include("fake.hrl").\n' + ID, code="E_UNTRUSTED_INTERFACE")
     print("PASS invalid requests and untrusted headers")
+
+    # Binding validation runs before proof generation. This constant body
+    # needs no coverage or equality proof, even for an unused instance.
+    indexed = """-spec score(vec(Width, integer()), vec(Width, integer())) -> integer().
+score(_, _) -> 0.
+"""
+    valid = "-specialize(score/2, [{Width,0}, {Width,4}, {Width,4}]).\n" + indexed
+    report = invoke(valid, "--dump-core")
+    expect(report, "specialization full Width=0 requests=1", "specialization full Width=4 requests=2")
+    assert report.count("  instance special:score/2") == 2, report
+    for binding, reason in [
+        ("{N,4}", "unknown parameter N"),
+        ("[{Width,4},{Width,8}]", "conflicting binding for Width"),
+        ("[{Width,4},{Width,4}]", "conflicting binding for Width"),
+        ("{Width,-1}", "nonnegative integer literal"),
+        ("{Width,Length}", "nonnegative integer literal"),
+        ("{Width,integer()}", "nonnegative integer literal"),
+        ("{Width,ebi:add(2,2)}", "nonnegative integer literal"),
+        ("{Width,3..5}", "nonnegative integer literal"),
+    ]:
+        source = f"-specialize(score/2, [{binding}]).\n" + indexed
+        expect(invoke(source, code="E_SPECIALIZE"), reason, "special:score/2", ": declaration here")
+    for wrong in (
+        indexed.replace("Width", "Other", 1),
+        indexed.replace("Width", "ebi:add(Width,0)", 1),
+        indexed.replace("integer()", "A", 1),
+        indexed.replace("-> integer()", "-> non_neg_integer()"),
+        indexed.replace("vec(Width, integer())", "ebi:nat(Width)"),
+    ):
+        source = "-specialize(score/2, [{Width,4}]).\n" + wrong
+        expect(invoke(source, code="E_SPECIALIZE"), "sharing a length parameter", ": declaration here")
+    print("PASS length parameters require a shared index and a nonnegative integer literal")
 
     recursion = """-spec loop(A) -> ok.
 loop(X) -> loop({X,X}).

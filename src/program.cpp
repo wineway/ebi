@@ -984,7 +984,7 @@ std::string Program::dump() const {
         }
         out << dumpContract(*f);
         out << dumpGenerics(*f);
-        out << dumpSpecialization(*f);
+        out << dumpSpecialization(*this, *f);
         out << dumpGenericUsage(*f);
         out << dumpCallbacks(*f);
         out << dumpEffects(*f);

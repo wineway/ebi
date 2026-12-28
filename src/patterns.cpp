@@ -1,5 +1,6 @@
 #include "ebi/checker.hpp"
 #include "ebi/contracts.hpp"
+#include "ebi/specialize.hpp"
 
 #include <algorithm>
 
@@ -567,6 +568,13 @@ bool Checker::narrow(const Node& e,Env& env,bool truth) {
 Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected,
                     bool exhaustive,bool publish,bool conditional,Origin origin,const Node& control) {
     Types space=inputs;
+    // A fixed length can make one original clause impossible. Recheck the
+    // same pattern matrix as the template and retain the fixed inputs for
+    // the branch bindings, coverage premises and recursive arguments.
+    bool lengthInstance =
+        &cs == &current->clauses && current->instanceOf && lengthTemplate(program, *current);
+    if (lengthInstance)
+        space = current->instanceOf->sig->inputs;
     std::vector<std::string> guardVars;
     if (conditional) {
         for (auto& [name,b] : outer.bindings) {
@@ -623,7 +631,9 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
             if (!linear || !branch.reachable) return;
             Types row;
             for (auto& p : c.patterns) {
-                auto s=shape(p,branch,true);
+                // An unguarded cons pattern covers all tails in this
+                // column. Its specialized binder type only refines the body.
+                auto s = shape(p, branch, !lengthInstance || !c.guards.empty());
                 if (p->op==Op::Var && c.guards.empty()) s=ty(K::Any);
                 row.push_back(s);
             }

@@ -128,7 +128,8 @@ class Checker {
     void bindInstance(const Node& e, const Signature& sig, const Subst& types, const Subst& heads,
                       InstanceSource source = InstanceSource::Required);
     void explicitInstances(Function& function);
-    void automaticInstance(const Node& call, const Signature& signature, const Subst& types);
+    void automaticInstance(const Node& call, const Signature& signature, const Subst& types,
+                           const Env& env);
     Ty apply(const Node& e, const Signature& sig, const Nodes& args, Env& env, Ty hint,
              const Subst* heads = nullptr);
     Ty builtin(const Node& e, Env& env, Ty hint);

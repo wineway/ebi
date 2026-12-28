@@ -15,6 +15,8 @@ using Block = llvm::BasicBlock;
 using KeyedFunction = std::pair<std::string, Key>;
 bool inlineCallbackBody(const RuntimeFunction& function);
 bool listLookupBody(const std::string& module, const RuntimeFunction& function);
+bool indexedVector(const Ty& type);
+std::optional<uint64_t> vectorExtent(const Ty& type, const Loc& loc);
 bool supportsPendingBuffer(const FunctionContract& contract, bool tagged);
 struct LocalClosure;
 
@@ -263,6 +265,8 @@ class Emitter {
     V* fits(const Value& value, const Ty& type, const Loc& loc);
     V* finite(V* value);
     void validateIndices(const Values& inputs);
+    Value indexedLiteral(const RuntimeNode& node, const Ty& type, Env& env);
+    bool indexedFold(const Values& inputs);
     void validateInputs(const Values& inputs);
     void scan(const Value& input);
     void declare(const RuntimeModule& module, const RuntimeFunction& function);

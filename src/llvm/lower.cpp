@@ -144,8 +144,8 @@ Value Emitter::atomValue(const std::string& name) {
 }
 
 bool Emitter::view(const Ty& type) {
-    return type->kind == K::Name && type->module == "ebi" &&
-           (type->name == "slice" || type->name == "array");
+    return indexedVector(type) || (type->kind == K::Name && type->module == "ebi" &&
+                                   (type->name == "slice" || type->name == "array"));
 }
 
 bool Emitter::record(const Ty& type) {
@@ -174,7 +174,9 @@ T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
         return b.getInt32Ty();
     if (view(type)) {
         const auto& element = type->args.back();
-        if ((!simpleInt(element) && element->kind != K::Float) || element->module != "ebi")
+        if (indexedVector(type))
+            vectorExtent(type, loc);
+        else if ((!simpleInt(element) && element->kind != K::Float) || element->module != "ebi")
             reject(loc, "requires scalar machine elements, got " + show(type));
         return llvm::StructType::get(context, {b.getPtrTy(), b.getInt64Ty()});
     }
@@ -741,7 +743,8 @@ void Emitter::loop(const Reduction* proof) {
     for (size_t i = 0; i < inputs.size(); ++i)
         if (takes(fn.inputs[i]))
             acquire(inputs[i], b.getTrue());
-    clauses(fn.clauses, inputs, {});
+    if (!indexedFold(inputs))
+        clauses(fn.clauses, inputs, {});
     owners.clear();
     active = nullptr;
 }

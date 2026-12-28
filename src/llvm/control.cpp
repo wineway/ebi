@@ -204,8 +204,11 @@ std::vector<V*> Emitter::arguments(const RuntimeNode& node, const Definition& ca
     bool borrowed = false;
     for (size_t i = 0; i < node->args.size(); ++i) {
         const auto& x = node->args[i];
-        auto value = expression(x, env);
         auto type = scalarDomain(callee.source.inputs.at(i));
+        bool list =
+            x->op == Op::Cons || x->op == Op::Nil || (x->op == Op::BinaryOp && x->text == "++");
+        auto value =
+            indexedVector(type) && list ? indexedLiteral(x, type, env) : expression(x, env);
         if (value.data && (value.kind == Value::Aggregate || value.kind == Value::View))
             borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
         if (writableSlice(callee.source.inputs[i])) {

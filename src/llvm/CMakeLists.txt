@@ -6,7 +6,7 @@ message(STATUS "Ebi AOT: LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_DIR})")
 add_library(ebi_llvm STATIC backend.cpp binding.cpp runtime_binding.cpp link_code.cpp lower.cpp operations.cpp control.cpp reductions.cpp resources.cpp cells.cpp cell_audit.cpp
     transfers.cpp update_ir.cpp update_code.cpp update_descriptor.cpp update_report.cpp indices.cpp stack.cpp stack_arrays.cpp frame_audit.cpp stack_variants.cpp
     stack_contracts.cpp receive.cpp exceptions.cpp waiters.cpp wait_callbacks.cpp continuation.cpp resident.cpp invoke.cpp selection.cpp
-    host_integer.cpp list_lookup.cpp sequences.cpp sequence_plan.cpp cell_segments.cpp processes.cpp
+    host_integer.cpp list_lookup.cpp index_vectors.cpp sequences.cpp sequence_plan.cpp cell_segments.cpp processes.cpp
     variant_abi.cpp variant_audit.cpp callback_variants.cpp variant_values.cpp variant_calls.cpp variant_fusion.cpp)
 if(EBI_ENABLE_RUNTIME)
     target_compile_definitions(ebi_llvm PRIVATE EBI_WITH_RUNTIME=1)

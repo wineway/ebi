@@ -69,6 +69,9 @@ struct RuntimeFunction {
     // Keep selected Behaviour heads separate from structural value shapes.
     Subst constructorBindings;
     TupleExpansion tupleExpansion{TupleExpansion::None};
+    // Both the general body and its checked length instances identify the
+    // general entry in this module. A private ordinal has no source identity.
+    std::optional<Key> indexTemplate;
 };
 
 struct RuntimeModule {

@@ -841,7 +841,8 @@ Ty Checker::apply(const Node& e,const Signature& sig,const Nodes& args,Env& env,
     // specialization rechecks this call with the selected implementation.
     else if (e->target && e->target->sig->constructors.empty()) {
         if (requiresResourceInstance(e,sig,subst)) bindInstance(e,sig,subst,{});
-        else if (!subst.empty()) automaticInstance(e,sig,subst);
+        else if (!subst.empty())
+            automaticInstance(e, sig, subst, env);
     }
     auto source=substitute(sig.output,subst);
     // The kernel receives the uncancelled term. Keep the inferred singleton

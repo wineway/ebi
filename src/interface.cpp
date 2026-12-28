@@ -8,6 +8,7 @@
 #include "ebi/effects.hpp"
 #include "ebi/generic_resources.hpp"
 #include "ebi/rocq_memory.hpp"
+#include "ebi/specialize.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -209,6 +210,9 @@ void exports(std::ostringstream& out, const Module& m) {
     for (auto& [key, instance] : requested) {
         if (!instance->effects)
             throw Error("E_INTERFACE: missing specialization effects for " + key.first);
+        if (auto length = lengthParameter(*instance->instanceOf->sig))
+            out << "  length instance " << std::quoted(key.first) << " " << *length << "="
+                << show(instance->specialization.arguments.at(*length)) << '\n';
         out << "  inferred " << std::quoted(key.first) << " instance=" << std::quoted(key.second)
             << " " << instance->effects->normalized() << '\n';
     }

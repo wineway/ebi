@@ -8,6 +8,10 @@ namespace ebi::aot {
 // A finite union is represented by one natural number. Keep the original
 // alternatives until the ordinary entry has validated their disjunction.
 Ty scalarDomain(const Ty& source) {
+    // Preserve the extent of a native integer vector. Ordinary erasure
+    // would turn it into a list and lose its boundary length check.
+    if (indexedVector(source))
+        return source;
     auto domain = base(source);
     return finUnion(domain) ? natural() : domain;
 }

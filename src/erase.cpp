@@ -1,13 +1,14 @@
-#include "ebi/driver.hpp"
-#include "ebi/numbers.hpp"
-#include "ebi/contracts.hpp"
-#include "ebi/updates.hpp"
 #include "ebi/arrays.hpp"
-#include "ebi/runtime_ir.hpp"
+#include "ebi/contracts.hpp"
+#include "ebi/driver.hpp"
 #include "ebi/flow.hpp"
 #include "ebi/interface.hpp"
-#include "ebi/tuple_expansion.hpp"
 #include "ebi/layout.hpp"
+#include "ebi/numbers.hpp"
+#include "ebi/runtime_ir.hpp"
+#include "ebi/specialize.hpp"
+#include "ebi/tuple_expansion.hpp"
+#include "ebi/updates.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -281,6 +282,8 @@ RuntimeProgram lower(Verified checked) {
             function.output = f.sig->output;
             function.requested = !f.specialization.requests.empty();
             function.instance = f.instanceOf != nullptr;
+            if (auto* source = lengthTemplate(p, f))
+                function.indexTemplate = source->runtimeKey();
             function.constructorBindings = f.constructorBindings;
             if (f.instanceOf && isTupleTemplate(*f.instanceOf)) {
                 const auto& op = f.instanceOf->clauses.front().body.front();

@@ -438,8 +438,36 @@ class Emitter {
         return result;
     }
 
+    // Ordinary functions do not enter Gallina. A missing nil/cons row of
+    // two equally indexed integer vectors has a standalone theorem. Check
+    // the original column order and both row facts before asking the kernel
+    // to derive False. No specialization request supplies a premise.
+    bool vectorCoverage(const Obligation& o) const {
+        const auto& row = o.goal.lhs;
+        if (o.goal.op != "empty" || !row || row->kind != K::Product || row->args.size() != 2 ||
+            o.assumptions.size() != 2 || row->args[0]->kind == row->args[1]->kind)
+            return false;
+        auto it = std::ranges::find(unit.order, o.context, &Function::name);
+        if (it == unit.order.end() || (*it)->pure() || !(*it)->sig || (*it)->clauses.empty() ||
+            (*it)->clauses.front().loc != o.loc)
+            return false;
+        const auto& inputs = (*it)->sig->inputs;
+        if (inputs.size() != 2 || !equal(inputs[0], inputs[1]) || inputs[0]->kind != K::Vector ||
+            !equal(inputs[0]->args[1], range({}, {})))
+            return false;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto k = row->args[i]->kind;
+            const auto& premise = o.assumptions[i];
+            if ((k != K::Nil && k != K::Cons) || premise.op != (k == K::Nil ? "=" : ">") ||
+                !equal(premise.lhs, inputs[i]->args[0]) || !equal(premise.rhs, integer(0)) ||
+                premise.sources.size() != 1 || premise.sources.front() != EvidenceSite{o.loc})
+                return false;
+        }
+        return true;
+    }
+
     void goal(const Obligation& o) {
-        if (o.kind == GoalKind::Coverage)
+        if (o.kind == GoalKind::Coverage && !vectorCoverage(o))
             unsupported(o.loc, "coverage outside a definition");
         Context ctx{o.loc};
         std::vector<std::string> args;
@@ -452,7 +480,8 @@ class Emitter {
                 paren("h_" + std::to_string(i + 1) + " : " + relation(o.assumptions[i], ctx)));
         auto name = "ebi_goal_" + std::to_string(o.id);
         auto error = code(o.kind);
-        begin(name, args, relation(o.goal, ctx), o.loc, error);
+        begin(name, args, o.kind == GoalKind::Coverage ? "False" : relation(o.goal, ctx), o.loc,
+              error);
         doc.add(o.kind == GoalKind::Reflexivity ? "  eq_refl." : "  ltac:(ebi_auto).", o.loc,
                 error);
         doc.goals.emplace(o.id, name);

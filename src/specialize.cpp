@@ -7,6 +7,31 @@
 #include <sstream>
 
 namespace ebi {
+std::optional<std::string> lengthParameter(const Signature& sig) {
+    if (sig.inputs.size() != 2 || sig.inputs.front()->kind != K::Vector ||
+        !sig.constraints.empty() || !sig.constructors.empty() || !sig.interfaces.empty() ||
+        sig.output->layout || !equal(sig.output, range({}, {})))
+        return {};
+    for (const auto& t : sig.inputs)
+        if (t->kind != K::Vector || t->layout || t->args[0]->kind != K::Value ||
+            t->args[1]->layout || !equal(t->args[1], sig.output))
+            return {};
+    const auto& n = sig.inputs[0]->args[0];
+    if (!equal(n, sig.inputs[1]->args[0]))
+        return {};
+    return n->name;
+}
+
+const Function* lengthTemplate(const Program& program, const Function& function) {
+    const auto& source = function.instanceOf ? *function.instanceOf : function;
+    if (source.external || !source.sig || !lengthParameter(*source.sig))
+        return nullptr;
+    const auto& requests = program.modules.at(source.module).specializations;
+    return std::ranges::find(requests, source.key, &SpecializationRequest::key) != requests.end()
+               ? &source
+               : nullptr;
+}
+
 namespace {
 using Names = std::set<std::string>;
 
@@ -54,9 +79,14 @@ void validate(Program& program, Function& f, SpecializationRequest& request) {
     if (!f.sig || f.external)
         invalid(request.loc, f, "a local definition with -spec is required");
     const auto& sig = *f.sig;
-    if (isTupleTemplate(f) || needsDependentInstantiation(sig))
-        invalid(request.loc, f, "only ordinary type parameters may be requested");
+    const auto length = lengthParameter(sig);
+    if (isTupleTemplate(f) || (needsDependentInstantiation(sig) && !length))
+        invalid(request.loc, f,
+                "expected ordinary type parameters or two integer vectors "
+                "sharing a length parameter and an integer() result");
     auto names = variables(sig);
+    if (length)
+        names.insert(*length);
     if (names.empty())
         invalid(request.loc, f, "no type parameters");
     Subst bindings;
@@ -65,6 +95,13 @@ void validate(Program& program, Function& f, SpecializationRequest& request) {
             invalid(binding.loc, f, "unknown parameter " + binding.name);
         if (bindings.contains(binding.name))
             invalid(binding.loc, f, "duplicate or conflicting binding for " + binding.name);
+        if (length) {
+            if (binding.type->kind != K::Integer || binding.type->name.starts_with('-'))
+                invalid(binding.loc, f,
+                        "expected a nonnegative integer literal for length " + *length);
+            bindings.emplace(binding.name, binding.type);
+            continue;
+        }
         try {
             binding.type = program.resolveType(f.module, binding.type);
         } catch (const Error& error) {
@@ -173,8 +210,32 @@ void Checker::explicitInstances(Function& f) {
     }
 }
 
-void Checker::automaticInstance(const Node& call, const Signature& sig, const Subst& types) {
+void Checker::automaticInstance(const Node& call, const Signature& sig, const Subst& types,
+                                const Env& env) {
     auto& f = *call->target;
+    if (!f.instanceOf && call->op == Op::Call && lengthTemplate(program, f)) {
+        // Unification and require() have already recorded both original
+        // operands. A folded extent may select a version, never discharge a
+        // goal. Preserve the general definition's structural recursion.
+        if (current == &f || current->instanceOf == &f)
+            return;
+        for (const auto& arg : call->args) {
+            const auto n = sizeOf(arg, env, false);
+            if (!n || n->kind != K::Integer)
+                continue;
+            for (const auto& request : program.modules.at(f.module).specializations) {
+                if (request.key != f.key)
+                    continue;
+                const auto& binding = request.bindings.front();
+                if (equal(binding.type, n))
+                    return bindInstance(call, sig, {{binding.name, binding.type}}, {});
+            }
+            ++f.specialization.fallbacks["unrequested length"];
+            return;
+        }
+        ++f.specialization.fallbacks["symbolic length"];
+        return;
+    }
     if (f.external || f.instanceOf || f.inferred || f.pure() || current->pure() ||
         isTupleTemplate(f) || needsDependentInstantiation(sig))
         return;
@@ -205,7 +266,7 @@ void Checker::automaticInstance(const Node& call, const Signature& sig, const Su
     bindInstance(call, sig, concrete, {}, InstanceSource::Automatic);
 }
 
-std::string dumpSpecialization(const Function& f) {
+std::string dumpSpecialization(const Program& program, const Function& f) {
     if (!f.sig)
         return {};
     std::ostringstream out;
@@ -217,9 +278,13 @@ std::string dumpSpecialization(const Function& f) {
         out << " requests=" << info.requests.size() << " reused=" << info.reused << '\n';
         for (auto& loc : info.requests)
             out << "  requested at " << loc.str() << '\n';
-    } else if (!variables(*f.sig).empty()) {
-        out << "  specialization generic automatic_limit=" << AutomaticInstanceLimit
-            << " instance_limit=" << InstanceLimit << " depth_limit=" << InstanceDepth
+    } else if (!variables(*f.sig).empty() || lengthTemplate(program, f)) {
+        out << "  specialization generic ";
+        if (auto length = lengthParameter(*f.sig))
+            out << "length=" << *length;
+        else
+            out << "automatic_limit=" << AutomaticInstanceLimit;
+        out << " instance_limit=" << InstanceLimit << " depth_limit=" << InstanceDepth
             << " recursive_shape_limit=" << RecursiveShapeLimit << '\n';
         for (auto& [reason, count] : info.fallbacks)
             out << "  generic reuse " << count << " (" << reason << ")\n";

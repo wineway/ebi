@@ -47,7 +47,27 @@ Here `one/0` always returns 1, so evaluating `main/0` by hand gives `{0,42,<<1>>
 | `specialization full A=integer()` | This is a complete instance requested by `-specialize`. The `requests` field counts explicit requests. Duplicate requests share an instance. You can still call `id(ok)` through the generic signature. |
 | `specialization partial A=7` | The call to `transform/2` in `fixed/1` fixes only the first type and retains the `Copy` constraint on `B`. With partial specialization disabled, look for `partial specialization disabled`. |
 
-To request a full specialization with multiple parameters, write `-specialize(transform/2, [[{A, integer()}, {B, atom()}]]).` Explicit requests currently support ordinary type parameters. Higher-kinded constructors use [named implementations](generics.md). Dependent value indices do not yet accept explicit requests. The report lists limits on automatic and required instance counts, depth, and the shape of recursive expansion. For ordinary data, the compiler can reuse the checked generic implementation when it reaches the automatic specialization limit. If a required resource instance exceeds a limit, the checker reports `E_INSTANCE_LIMIT` with the call chain.
+To request a full specialization with multiple parameters, write `-specialize(transform/2, [[{A, integer()}, {B, atom()}]]).` Higher-kinded constructors use [named implementations](generics.md). The report lists limits on automatic and required instance counts, depth, and the shape of recursive expansion. For ordinary data, the compiler can reuse the checked generic implementation when it reaches the automatic specialization limit. If a required resource instance exceeds a limit, the checker reports `E_INSTANCE_LIMIT` with the call chain.
+
+### Vector length requests
+
+The first [length specializations](../spec/03-generics.md) cover two integer vectors with the same length variable and an `integer()` result. For example, save this module as `weights.ebi` and run `ebi check weights.ebi --dump-core --dump-runtime` with Rocq available.
+
+```erlang
+-module(weights).
+-export([main/0]).
+-total([dot/2, main/0]).
+-specialize(dot/2, [{N, 4}, {N, 8}, {N, 16}]).
+-spec dot(vec(N, integer()), vec(N, integer())) -> integer().
+dot([], []) -> 0;
+dot([X | Xs], [Y | Ys]) -> X * Y + dot(Xs, Ys).
+-spec main() -> integer().
+main() -> dot([1,2,3,4], [5,6,7,8]) + dot([2], [3]).
+```
+
+The first call selects the private instance marked `specialization full N=4`. The second uses the general `dot/2`, as does a call on two vectors known only to have equal lengths. The total is 76. Each request binds the signature's length variable to a nonnegative integer literal. The checker retains the original equal-length obligations, even when one argument already has a requested length. Checked interfaces identify each instance by its defining function and length.
+
+Use one shared length variable in both vector types. The current Rocq model rejects a total wrapper that takes separate lengths `A` and `B` and a third, erased `ebi:eq(A,B)` argument.
 
 ### Total callback proofs
 

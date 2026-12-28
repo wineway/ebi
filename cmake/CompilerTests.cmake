@@ -85,6 +85,11 @@ if(EBI_TEST_ROCQ)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 1800 LABELS "rocq")
     endforeach()
     ebi_test(llvm_aot_proofs llvm_aot.py ${aot_tools} --proofs-only)
+    ebi_test(specialize_indices specialize_indices.py)
+    ebi_test(llvm_index_specialization llvm_index_specialization.py
+        "${CMAKE_CXX_COMPILER}" "${CMAKE_EXE_LINKER_FLAGS}")
+    set_tests_properties(specialize_indices llvm_index_specialization
+        PROPERTIES LABELS "rocq" TIMEOUT 1800)
     ebi_test(guarded_indices llvm_host_integer.py "${CMAKE_CXX_COMPILER}" --proofs)
     set_tests_properties(guarded_indices PROPERTIES LABELS "rocq" TIMEOUT 1800)
     ebi_test(interface_proofs interfaces.py --proofs-only)

@@ -587,6 +587,16 @@ void sortInstances(Program& p) {
     std::function<void(Function*)> visit = [&](Function* f) {
         if (!seen.insert(f).second || f->external)
             return;
+        // Rebinding one call replaces its edge in the dependency set.
+        // Another call in the same body may still use the general length
+        // signature. Restore those edges before ordering proof definitions.
+        if (std::ranges::any_of(f->calls, [&](const Function* target) {
+                return target->instanceOf && lengthTemplate(p, *target);
+            }))
+            walk(f->clauses, [&](const Node& e) {
+                if (e->target && lengthTemplate(p, *e->target))
+                    f->calls.insert(e->target);
+            });
         std::vector<Function*> deps(f->calls.begin(), f->calls.end());
         std::ranges::sort(deps, {}, &Function::name);
         for (auto dep : deps)
