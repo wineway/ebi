@@ -47,12 +47,13 @@ class Checker {
     static bool scopedMatch(const Node& x) {
         return x && x->op==Op::Case && (x->text=="maybe" || x->text=="?=");
     }
+    struct StepDeclarations;
     struct MaybeContext {
         Ty head, expected;
         Loc selected;
         std::optional<Loc> arrow;
         Node tail;
-        std::set<Node> checked;
+        std::set<Node> checked, producers;
     };
     MaybeContext* maybe{};
     Ty maybeBlock(const Node& e, Env& outer, const Ty& hint);

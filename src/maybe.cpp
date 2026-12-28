@@ -26,7 +26,173 @@ Node stepInput(const Node& edge) {
     auto& body = subject->args[1]->args;
     return body[body.size() - 2]->args[1];
 }
+
 } // namespace
+
+// This pass collects named type evidence, not values. In particular a
+// statically impossible prefix may erase a later step before the ordered
+// checker sees it. Never create obligations, consume owners or instantiate
+// functions on that edge. Unknown results are left to ordinary inference.
+struct Checker::StepDeclarations {
+    Checker& checker;
+    Env env;
+
+    void remember(const Node& pattern, const Ty& type, bool shadow = false) {
+        if (shadow)
+            walk(pattern, [&](const Node& p) {
+                if (p->op == Op::Var)
+                    env.bindings.erase(p->text);
+            });
+        if (pattern->op == Op::Var && pattern->text != "_" && type)
+            env.bindings.try_emplace(pattern->text, Binding{type, 0});
+        if (pattern->op == Op::Match)
+            for (auto& p : pattern->args)
+                remember(p, type);
+        if (type && (pattern->op == Op::Tuple || pattern->op == Op::Cons))
+            for (size_t i = 0; i < pattern->args.size(); ++i)
+                remember(pattern->args[i], patternField(type, i));
+    }
+
+    Ty sequence(const Nodes& body, bool producer) {
+        for (auto& x : body)
+            if (x != body.back() && x->op == Op::Match)
+                expression(x);
+        return expression(body.back(), producer);
+    }
+
+    Ty expression(const Node& x, bool producer = false) {
+        switch (x->op) {
+        case Op::Var:
+            if (auto it = env.bindings.find(x->text); it != env.bindings.end())
+                return it->second.type;
+            return {};
+        case Op::Call:
+            if (x->recordField) {
+                auto t = expression(x->args.back());
+                if (!t)
+                    t = x->args.back()->sourceConstraint;
+                return t ? patternField(t, x->recordField->slot) : Ty{};
+            }
+            if (producer && x->target && x->target->sig && x->target->sig->output->kind == K::Hkt) {
+                checker.maybe->producers.insert(x);
+                if (auto t = declaredCallType(x, env))
+                    return t;
+                return checker.maybeStepHint(x);
+            }
+            [[fallthrough]];
+        case Op::Ref:
+            return declaredCallType(x, env);
+        case Op::Apply:
+            if (auto t = expression(x->args.front());
+                t && base(t)->kind == K::Fun && !base(t)->args.empty())
+                return base(t)->args.back();
+            return {};
+        case Op::Tuple: {
+            if (x->sourceConstraint)
+                return x->sourceConstraint;
+            Types fields;
+            for (auto& arg : x->args) {
+                auto field = expression(arg);
+                fields.push_back(field ? field : ty(K::Any));
+            }
+            return ty(K::Product, {}, std::move(fields));
+        }
+        case Op::Match: {
+            auto t = expression(x->args.at(1), producer);
+            remember(x->args.front(), t, x->text == ":=");
+            return t;
+        }
+        case Op::Block:
+            return sequence(x->args, producer);
+        case Op::Case:
+            if (scopedMatch(x)) {
+                auto inner = *this;
+                return inner.layer(x, nullptr);
+            }
+            [[fallthrough]];
+        case Op::If:
+        case Op::Try:
+        case Op::Receive: {
+            Types results;
+            auto branches = [&](const Clauses& clauses, const Ty& input = {}) {
+                for (auto& c : clauses) {
+                    auto arm = *this;
+                    if (input && !c.patterns.empty())
+                        arm.remember(c.patterns.front(), input);
+                    results.push_back(arm.sequence(c.body, producer));
+                }
+            };
+            if (x->op == Op::Try) {
+                auto body = *this;
+                auto result = body.expression(x->args.front(), producer && x->clauses.empty());
+                if (x->clauses.empty())
+                    results.push_back(result);
+                else
+                    branches(x->clauses, result);
+                branches(x->args.at(1)->clauses);
+            } else {
+                branches(x->clauses, x->op == Op::Case ? expression(x->args.front()) : Ty{});
+                if (x->op == Op::Receive && !x->args.empty()) {
+                    auto timeout = *this;
+                    results.push_back(timeout.expression(x->args.back(), producer));
+                }
+            }
+            if (std::ranges::contains(results, Ty{}))
+                return {};
+            return unionOf(std::move(results));
+        }
+        default:
+            return {};
+        }
+    }
+
+    // Nested layers have their own receiver. Only their result type can
+    // contribute to the enclosing layer. They receive no hints from it.
+    Ty layer(Node edge, MaybeContext* context) {
+        Ty nested;
+        bool conditional = false;
+        for (;;) {
+            auto step = edge->maybeStep;
+            if (step == MaybeStep::Match || step == MaybeStep::Bind || step == MaybeStep::Field) {
+                conditional = true;
+                auto rhs = stepInput(edge);
+                auto t = expression(rhs, context != nullptr);
+                auto app = checker.monadApplication(t, rhs->loc);
+                if (context) {
+                    if (step != MaybeStep::Match && !context->arrow)
+                        context->arrow = edge->loc;
+                    checker.selectMonad(app, rhs->loc);
+                    if (edge->finalStep && context->head)
+                        fail(edge->loc,
+                             "E_MONAD_TAIL: a Monad match requires a following result expression");
+                } else if (app)
+                    nested = app;
+                if (step != MaybeStep::Field)
+                    remember(edge->clauses.front().patterns.front(), app ? app->args.front() : t,
+                             step == MaybeStep::Bind);
+            }
+            auto& body = edge->clauses.front().body;
+            auto& last = body.back();
+            for (auto& item : body)
+                if (item != last && item->op == Op::Match)
+                    expression(item);
+            if (last->op == Op::Case && last->text == "?=") {
+                edge = last;
+                continue;
+            }
+            if (context) {
+                context->tail = last;
+                return {};
+            }
+            if (conditional && !nested)
+                return {};
+            auto result = expression(last);
+            if (nested && !checker.monadApplication(result, last->loc))
+                return withArgs(nested, {ty(K::Any)});
+            return result;
+        }
+    }
+};
 
 Ty Checker::monadApplication(const Ty& type, const Loc& at) const {
     if (!type)
@@ -147,66 +313,7 @@ Ty Checker::maybeBlock(const Node& e, Env& outer, const Ty& hint) {
     // receiver even past a statically failing prefix or before the generic
     // operation that needs it. Other inputs contribute their actual types
     // as the ordered pattern environments become available.
-    std::map<std::string, Ty> known;
-    for (auto& [name, binding] : env.bindings)
-        known.emplace(name, binding.type);
-    auto declared = [&](const Node& x) -> Ty {
-        auto variable = [&](const Node& v) -> Ty {
-            if (v->op == Op::Var && known.contains(v->text))
-                return known.at(v->text);
-            return {};
-        };
-        if (x->op == Op::Call && x->abstractCall)
-            return x->abstractCall->output;
-        if (x->op == Op::Call && x->target && x->target->sig) {
-            auto& output = x->target->sig->output;
-            // A free receiver in the callee's declaration is not the
-            // caller's constructor of the same spelling.
-            if (output->kind != K::Hkt)
-                return output;
-        }
-        if (x->op == Op::Apply)
-            if (auto f = variable(x->args.front());
-                f && base(f)->kind == K::Fun && !base(f)->args.empty())
-                return base(f)->args.back();
-        return variable(x);
-    };
-    auto remember = [&](const Node& pattern, Ty t, bool shadow) {
-        if (shadow)
-            walk(pattern, [&](const Node& p) {
-                if (p->op == Op::Var)
-                    known.erase(p->text);
-            });
-        if (pattern->op == Op::Var && pattern->text != "_" && t)
-            known.try_emplace(pattern->text, t);
-    };
-    for (auto edge = e;;) {
-        auto step = edge->maybeStep;
-        if (step == MaybeStep::Match || step == MaybeStep::Bind || step == MaybeStep::Field) {
-            auto rhs = stepInput(edge);
-            if (step != MaybeStep::Match && !context.arrow)
-                context.arrow = edge->loc;
-            auto t = declared(rhs);
-            auto app = monadApplication(t, rhs->loc);
-            selectMonad(app, rhs->loc);
-            if (edge->finalStep && context.head)
-                fail(edge->loc,
-                     "E_MONAD_TAIL: a Monad match requires a following result expression");
-            if (step != MaybeStep::Field)
-                remember(edge->clauses.front().patterns.front(), app ? app->args.front() : t,
-                         step == MaybeStep::Bind);
-        }
-        auto& body = edge->clauses.front().body;
-        for (auto& item : body)
-            if (item->op == Op::Match)
-                remember(item->args[0], declared(item->args[1]), item->text == ":=");
-        auto last = body.back();
-        if (last->op != Op::Case || last->text != "?=") {
-            context.tail = last;
-            break;
-        }
-        edge = last;
-    }
+    StepDeclarations{*this, {env.bindings}}.layer(e, &context);
     auto result = maybeStatement(e, env, hint);
     if (context.arrow && !context.head)
         fail(*context.arrow, "E_MONAD_CONTEXT: <- requires a named Monad step in this maybe");
@@ -238,7 +345,7 @@ Ty Checker::maybeStatement(const Node& e, Env& env, const Ty& hint) {
             maybe->checked.insert(save);
         }
     }
-    auto input = infer(subject, env, pending ? maybeStepHint(subject) : Ty{});
+    auto input = infer(subject, env);
     auto app = pending ? monadApplication(input, subject->loc) : Ty{};
     if (pending) {
         selectMonad(app, subject->loc);

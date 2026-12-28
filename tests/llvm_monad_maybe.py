@@ -39,7 +39,7 @@ OPERATIONS = {
 }
 PROGRAM = """-module(steps).
 -export([direct/2, explicit/2, statement/2, field/2, chain/1, version/1, compare/2, shadow/2,
-         repeated/2, plain/1, nested/1, keep/1]).
+         repeated/2, plain/1, nested/1, keep/1, skipped/1]).
 -record(r, {t :: i32(), other :: i32()}).
 
 -spec permitted(i32()) -> boolean().
@@ -92,6 +92,15 @@ field(I, D) ->
         R := R#r{t <- source(R#r.t)},
         R := R#r{t <- R#r.t},
         true ?= gate(R#r.t),
+        save(R#r.t, R#r.other)
+    end.
+
+-spec skipped(i32()) -> outcome:result(i32()).
+skipped(I) ->
+    R = #r{t = I, other = 1},
+    maybe
+        true ?= false,
+        R := R#r{t <- begin source(R#r.t) end},
         save(R#r.t, R#r.other)
     end.
 

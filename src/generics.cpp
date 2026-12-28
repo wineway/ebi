@@ -697,22 +697,7 @@ struct Selector {
             break;
         case Op::Call:
         case Op::Ref:
-            if (auto sig = e->abstractCall               ? e->abstractCall.get()
-                           : e->target && e->target->sig ? &*e->target->sig
-                                                         : nullptr) {
-                Ty result = e->op == Op::Call ? sig->output : function(sig->inputs, sig->output);
-                if (e->op == Op::Call && !sig->constructors.empty()) {
-                    Selector inner{env};
-                    for (size_t i = 0; i < e->args.size(); ++i)
-                        inner.expression(sig->inputs.at(i), e->args[i]);
-                    if (result->kind == K::Hkt && inner.heads.contains(result->name)) {
-                        auto& chosen = inner.heads.at(result->name);
-                        result = withArgs(chosen, result->args);
-                    } else if (contains(result, K::Hkt))
-                        return;
-                }
-                type(formal, result, e->loc);
-            }
+            type(formal, declaredCallType(e, env), e->loc);
             break;
         case Op::Tuple:
             if (formal->kind == K::Product && formal->args.size() == e->args.size())
@@ -914,6 +899,27 @@ Ty Checker::moduleCall(const Node& e, Env& env, const Ty& hint) {
     e->moduleVariable = false;
     e->clauses = std::move(branches);
     return inferNode(e, env, hint);
+}
+
+Ty declaredCallType(const Node& call, const Env& env) {
+    auto sig = call->abstractCall                  ? call->abstractCall.get()
+               : call->target && call->target->sig ? &*call->target->sig
+                                                   : nullptr;
+    if (!sig)
+        return {};
+    if (call->op == Op::Ref)
+        return function(sig->inputs, sig->output);
+    auto& result = sig->output;
+    if (sig->constructors.empty() || !contains(result, K::Hkt))
+        return result;
+    // A free constructor in a callee is not the caller's variable of the
+    // same spelling. Only return a higher-kinded result after selection.
+    Selector inner{env};
+    for (size_t i = 0; i < call->args.size(); ++i)
+        inner.expression(sig->inputs.at(i), call->args[i]);
+    if (result->kind == K::Hkt && inner.heads.contains(result->name))
+        return withArgs(inner.heads.at(result->name), result->args);
+    return {};
 }
 
 void checkSelectedHeads(const Node& call, const Subst& heads, const Types& arguments) {

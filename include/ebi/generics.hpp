@@ -3,6 +3,7 @@
 #include "ebi/core.hpp"
 
 namespace ebi {
+struct Env;
 // Interface declarations are resolved before any implementation is checked.
 // Dispatch only considers named constructor applications from typed contexts.
 Ty applyConstructor(Program& program, const Ty& head, const Ty& element);
@@ -11,6 +12,9 @@ void prepareBehaviours(Program& program);
 void collectKinds(Program& program, Module& module, Signature& sig);
 std::set<std::string> moduleCandidates(const Function& f, const std::string& receiver);
 void resolveOperation(Program& program, Function& f, const Node& e);
+// Declared result with any receiver fixed by the call arguments. This
+// does not instantiate a generic or check/evaluate its body.
+Ty declaredCallType(const Node& call, const Env& env);
 void requireMonadFail(Program& program, const Ty& head, const Loc& loc, const std::string& missing);
 void validateBehaviours(Program& program);
 void checkSelectedHeads(const Node& call, const Subst& heads, const Types& arguments);

@@ -121,6 +121,41 @@ def fields():
     step(r + "maybe R := R#r{t <- save(I)}, save(I) end", "expected")
 
 
+def skipped_steps():
+    wrap = """-spec wrap(T) -> M(T) when M :: monad().
+wrap(X) -> M:pure(X).
+"""
+    # Selecting a layer is static, including steps on a discarded edge.
+    # Checking that edge must not cause the producer or its bind to run.
+    suffixes = (
+        "X <- begin fetch(I) end, save(X)",
+        "X <- case I of 0 -> fetch(1); _ -> fetch(I) end, save(X)",
+        "{A,B} = {fetch(I),I}, X <- A, save(X)",
+        "X <- wrap(I), save(X)",
+        "F = fun fetch/1, X <- F(I), save(X)",
+        "X <- try fetch(I) after I end, save(X)",
+        "X <- maybe Y ?= fetch(I), fetch(Y) end, save(X)",
+        "R = #r{t=I,other=2}, R := R#r{t <- begin fetch(R#r.t) end}, save(R#r.t)",
+    )
+    for suffix in suffixes:
+        text = "maybe true ?= false, " + suffix + " end"
+        step(text, "E_MONAD_FAIL", extra=wrap)
+        result.write_text(CAPABLE)
+        dump = step(text, extra=wrap)
+        assert dump.count("atom pattern_mismatch") == 1, dump
+        assert " lambda " not in dump and "call fetch" not in dump, dump
+        result.write_text(BASE)
+    step("maybe true ?= false, X <- begin fetch(I) end, Y <- other(X), save(Y) end",
+         "E_HKT_MISMATCH")
+    for rhs in ("begin wrap(I) end", "case I of 0 -> wrap(1); _ -> wrap(I) end",
+                "case I of 0 -> wrap(1); _ -> fetch(I) end", "try wrap(I) after I end"):
+        dump = step(f"maybe X <- {rhs}, save(X) end", extra=wrap)
+        assert dump.count(" lambda ") == 1, dump
+    # An argument or discarded statement does not select a receiver.
+    step("maybe X <- begin fetch(I), I end, save(X) end", "E_MONAD_CONTEXT")
+    step("maybe X <- begin wrap(I), fetch(I) end, save(X) end", "E_HKT_AMBIGUOUS", extra=wrap)
+
+
 def failure():
     for body in ("I ?= fetch(I), save(I)", "{X, X} <- pair(I), save(X)",
                  "true ?= valid(I), X <- fetch(I), save(X)",
@@ -177,5 +212,6 @@ with TemporaryDirectory(prefix="ebi-monad-maybe-") as tmp:
     result.write_text(BASE)
     selection()
     fields()
+    skipped_steps()
     failure()
     generic()
