@@ -216,9 +216,7 @@ Value Emitter::operation(const RuntimeNode& node, Env& env) {
                                                        {"value_id", node->valueId},
                                                        {"atom", message->text}});
         }
-        auto* error = b.CreateSelect(b.CreateIsNull(status), b.getInt32(Success),
-                                     processError(status));
-        propagate(error, false);
+        propagate(processStatus(status), false);
         return atomValue(message->text);
     }
     auto lhs = expression(node->args[0], env);

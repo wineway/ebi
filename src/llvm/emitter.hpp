@@ -214,6 +214,7 @@ class Emitter {
     static bool takes(const Ty& raw);
     V* runtimeCall(llvm::StringRef name, llvm::ArrayRef<V*> args);
     V* processError(V* status);
+    V* processStatus(V* status);
     V* resourceStatus(V* raw, bool allocation, bool bounds = false, bool regional = false);
     Value memory(const RuntimeNode& node, const Values& args);
     Value cell(const RuntimeNode& node, const Values& args);

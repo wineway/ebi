@@ -88,8 +88,7 @@ V* Emitter::stackDestination(const RuntimeNode& node, const Ty& physical) {
     auto* status =
         runtimeCall("stack_push", {out, runtimeContext, b.getInt64(size), b.getInt64(alignment),
                                    llvm::ConstantPointerNull::get(b.getPtrTy())});
-    propagate(b.CreateSelect(b.CreateIsNull(status), b.getInt32(Success), processError(status)),
-              false);
+    propagate(processStatus(status), false);
     auto* destination = b.CreateLoad(b.getPtrTy(), out, "stack.slot");
     owners.push_back({Value::StackSlot, destination, b.getTrue(), nullptr, afterScopes.size()});
     return destination;

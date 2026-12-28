@@ -281,7 +281,11 @@ V* Emitter::fits(const Value& value, const Ty& type, const Loc& loc) {
     auto* n = extend(value, width);
     auto* low = b.getInt(llvm::APInt(width, lo.get_str(), 10));
     auto* high = b.getInt(llvm::APInt(width, hi.get_str(), 10));
-    return b.CreateAnd(b.CreateICmpSGE(n, low), b.CreateICmpSLE(n, high));
+    // Builder calls append instructions. Sequence them explicitly so the
+    // host C++ compiler's argument order cannot change a rechecked batch.
+    auto* aboveLower = b.CreateICmpSGE(n, low);
+    auto* belowUpper = b.CreateICmpSLE(n, high);
+    return b.CreateAnd(aboveLower, belowUpper);
 }
 
 V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
@@ -370,8 +374,9 @@ void Emitter::validateInputs(const Values& inputs) {
             require(b.CreateICmpULE(value.length, b.getInt64(INT64_MAX / size)), BadArgument);
             auto* bytes = b.CreateMul(value.length, b.getInt64(size));
             auto* pointer = b.CreatePtrToInt(value.data, b.getInt64Ty());
-            require(b.CreateOr(b.CreateIsNotNull(value.data), b.CreateIsNull(value.length)),
-                    BadArgument);
+            auto* present = b.CreateIsNotNull(value.data);
+            auto* empty = b.CreateIsNull(value.length);
+            require(b.CreateOr(present, empty), BadArgument);
             require(b.CreateICmpULE(bytes, b.CreateNot(pointer)), BadArgument);
         } else if (value.kind == Value::Float)
             require(finite(value.data), Nonfinite);

@@ -96,13 +96,21 @@ V* Emitter::runtimeCall(llvm::StringRef name, llvm::ArrayRef<V*> args) {
 // Internal reservations and suspension records have no user-visible
 // allocation result. Translate their failures to the controlled entry ABI.
 V* Emitter::processError(V* status) {
-    auto* limit = b.CreateOr(b.CreateICmpEQ(status, b.getInt32(EBI_RT_SYSTEM_LIMIT)),
-                             b.CreateICmpEQ(status, b.getInt32(EBI_RT_ENOMEM)));
+    auto* systemLimit = b.CreateICmpEQ(status, b.getInt32(EBI_RT_SYSTEM_LIMIT));
+    auto* noMemory = b.CreateICmpEQ(status, b.getInt32(EBI_RT_ENOMEM));
+    auto* limit = b.CreateOr(systemLimit, noMemory);
     auto* error = b.CreateSelect(b.CreateICmpEQ(status, b.getInt32(EBI_RT_CLOSED)),
                                  b.getInt32(Closed), b.getInt32(ResourceTrap));
     error = b.CreateSelect(b.CreateICmpEQ(status, b.getInt32(EBI_RT_NOT_OWNER)),
                            b.getInt32(NotOwner), error);
     return b.CreateSelect(limit, b.getInt32(SystemLimit), error);
+}
+
+V* Emitter::processStatus(V* status) {
+    // Emit the success test before the error mapping on every host compiler.
+    auto* success = b.CreateIsNull(status);
+    auto* error = processError(status);
+    return b.CreateSelect(success, b.getInt32(Success), error);
 }
 
 void Emitter::acquire(const Value& value, V* acquired, V* slot) {
@@ -205,8 +213,7 @@ Value Emitter::bytes(const RuntimeNode& node) {
     // or the movable payload becomes part of the value or its continuation.
     auto* slot = temporary(b.getInt64Ty());
     auto* status = runtimeCall("view_create", {slot, runtimeContext, ptr, count});
-    propagate(b.CreateSelect(b.CreateIsNull(status), b.getInt32(Success), processError(status)),
-              false);
+    propagate(processStatus(status), false);
     Value root{Value::ByteRoot, b.CreateLoad(b.getInt64Ty(), slot), false, nullptr, node->type};
     acquire(root, b.getTrue());
     operations.push_back(llvm::json::Object{{"function", current->function->getName().str()},

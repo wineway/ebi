@@ -130,9 +130,11 @@ void Emitter::Resident::push(const Values& inputs) {
     builder.SetInsertPoint(room);
     auto* top = field(builder, cursor, offsetof(Cursor, top));
     auto* end = field(builder, cursor, offsetof(Cursor, end));
-    auto* available = builder.CreateSub(
-        builder.CreatePtrToInt(builder.CreateLoad(builder.getPtrTy(), end), builder.getInt64Ty()),
-        builder.CreatePtrToInt(builder.CreateLoad(builder.getPtrTy(), top), builder.getInt64Ty()));
+    auto* endAddress =
+        builder.CreatePtrToInt(builder.CreateLoad(builder.getPtrTy(), end), builder.getInt64Ty());
+    auto* topAddress =
+        builder.CreatePtrToInt(builder.CreateLoad(builder.getPtrTy(), top), builder.getInt64Ty());
+    auto* available = builder.CreateSub(endAddress, topAddress);
     auto* bytes = builder.getInt64(extent);
     builder.CreateCondBr(builder.CreateICmpUGE(available, bytes), install, grow);
     builder.SetInsertPoint(grow);
@@ -153,8 +155,8 @@ void Emitter::Resident::push(const Values& inputs) {
     auto* frame = builder.CreateLoad(builder.getPtrTy(), top, "process.frame");
     auto* currentLink = field(builder, cursor, offsetof(Cursor, frame));
     builder.CreateStore(cursor, field(builder, frame, offsetof(Link, cursor)));
-    builder.CreateStore(builder.CreateLoad(builder.getPtrTy(), currentLink),
-                        field(builder, frame, offsetof(Link, previous)));
+    auto* previous = builder.CreateLoad(builder.getPtrTy(), currentLink);
+    builder.CreateStore(previous, field(builder, frame, offsetof(Link, previous)));
     builder.CreateStore(frame, currentLink);
     builder.CreateStore(field(builder, frame, extent), top);
     auto* stats = field(builder, cursor, offsetof(Cursor, stats));
@@ -191,9 +193,9 @@ void Emitter::Resident::pop(llvm::Instruction* before) {
     auto* start =
         builder.CreateLoad(builder.getPtrTy(), field(builder, cursor, offsetof(Cursor, base)));
     auto* shrink = Block::Create(emitter.context, "frame.shrink", fn, done);
-    builder.CreateCondBr(
-        builder.CreateAnd(builder.CreateICmpEQ(frame, start), builder.CreateIsNotNull(previous)),
-        shrink, done);
+    auto* atBase = builder.CreateICmpEQ(frame, start);
+    auto* hasPrevious = builder.CreateIsNotNull(previous);
+    builder.CreateCondBr(builder.CreateAnd(atBase, hasPrevious), shrink, done);
     builder.SetInsertPoint(shrink);
     auto restore = emitter.output.getOrInsertFunction("ebi_rt_v1_frame_shrink",
                                                       builder.getInt32Ty(), builder.getPtrTy());

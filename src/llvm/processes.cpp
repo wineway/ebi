@@ -30,8 +30,7 @@ Value Emitter::processId(const RuntimeNode& node) {
         reject(node->loc, "self/0 requires an active process group");
     auto* dest = temporary(b.getInt64Ty());
     auto* status = runtimeCall("self_pid", {dest, runtimeContext});
-    propagate(b.CreateSelect(b.CreateIsNull(status), b.getInt32(Success), processError(status)),
-              false);
+    propagate(processStatus(status), false);
     processCalls.push_back(llvm::json::Object{
         {"operation", "self"}, {"source", node->loc.str()}, {"value_id", node->valueId}});
     return {Value::Process, b.CreateLoad(b.getInt64Ty(), dest), false, nullptr, node->type};
@@ -123,8 +122,7 @@ Value Emitter::spawnProcess(const RuntimeNode& node, Env& env) {
     emit.CreateRet(emit.CreateCall(child.function, args));
     auto* pid = temporary(b.getInt64Ty());
     auto* status = runtimeCall("spawn", {pid, runtimeContext, data, b.getInt64(bytes), start});
-    propagate(b.CreateSelect(b.CreateIsNull(status), b.getInt32(Success), processError(status)),
-              false);
+    propagate(processStatus(status), false);
     processCalls.push_back(llvm::json::Object{{"operation", "spawn"},
                                               {"source", loc.str()},
                                               {"value_id", node->valueId},

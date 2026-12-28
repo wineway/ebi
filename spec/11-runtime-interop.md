@@ -49,6 +49,12 @@ Each module retains its independently linkable ordinary `.o` and supplies a sepa
 
 Every member's ABI report identifies the mode, bitcode inputs, optimized object list and resolved imports. Verify the exported symbol set and the closure of native references across those objects. Reproduce the entire batch from compiler-owned inputs before it becomes visible. Rebuild all members together when changing code, switching modes or returning to ordinary objects. A failed replacement preserves the previous set. Repeat a build with `--verify-only` to check the published objects, bitcode and reports against an independent build without loading or changing them. This profile makes no claim about code already loaded by a host.
 
+### Rebuilding a batch with another compiler build
+
+A read-only check compares the complete requested artifacts. This includes the unoptimized IR when requested, optimized IR, bitcode, native objects and reports. A compiler built with a different host C++ compiler must reproduce the same bytes to accept the batch. The emitter fixes the order of instruction creation for range checks, views, process frames and dispatch. It must preserve source evaluation, failure and cleanup order. A change in the host compiler's argument evaluation order must not change these paths.
+
+The comparison assumes the same Ebi sources, paths, target, LLVM version, options and applicable proof and profile inputs. It does not establish compatibility across toolchain versions or grant missing runtime capabilities. A mismatch leaves the original batch intact.
+
 ### CPU dispatch in an LTO group
 
 A group using `--lto thin` or `--lto full` may also request `--cpu dispatch` and a dispatch ceiling. Apply the same prerequisites to the original reduction. Only a reduction defined in its owning module can supply a dispatch site in this group. Retain its public query and all eligible implementations, including after cross-module inlining. The `lto.selectors` list gives the public queries in module name order. A private copy from another module cannot authorize an additional query. The dispatcher, imported scalar code and strict floating-point operations must remain usable on the baseline CPU.
