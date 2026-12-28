@@ -493,7 +493,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         }
         // A callback may only be known at this call. Taking a consuming
         // receiver transfers its environment even on a skipped branch.
-        auto receive = [&](this auto&& self, const Value& input, CallbackSlot slot) -> void {
+        auto receive = [&](auto&& self, const Value& input, CallbackSlot slot) -> void {
             if (input.resourceCallback()) {
                 resources = true;
                 const auto* callbacks = contract->callbacks.get();
@@ -510,10 +510,10 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
                 auto next = slot;
                 if (input.kind != Value::Variant)
                     next.fields.push_back(input.kind == Value::Result ? 1 : j);
-                self(input.fields[j], std::move(next));
+                self(self, input.fields[j], std::move(next));
             }
         };
-        receive(inputs[i], {i});
+        receive(receive, inputs[i], {i});
     }
     prepareCallback(inputs, tailCall && !resources, loc);
     auto expansion = std::pair{key, node->valueId};

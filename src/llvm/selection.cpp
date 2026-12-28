@@ -68,6 +68,7 @@ void Emitter::joinOwners(const std::vector<Owner>& incoming,
         std::vector<V*> active;
     };
     std::vector<Group> groups;
+    auto* join = b.GetInsertBlock();
     for (size_t i = 0; i < paths.size(); ++i) {
         for (const auto& held : paths[i]) {
             Owner out = held;
@@ -105,7 +106,7 @@ void Emitter::joinOwners(const std::vector<Owner>& incoming,
                 auto collect = [&](this auto&& self, const Value& field) -> void {
                     if (field.kind == held.kind) {
                         auto* phi = llvm::dyn_cast<llvm::PHINode>(field.data);
-                        auto* operand = phi && phi->getParent() == b.GetInsertBlock()
+                        auto* operand = phi && phi->getParent() == join
                                             ? phi->getIncomingValueForBlock(exits[i])
                                             : field.data;
                         if (held.names(operand))

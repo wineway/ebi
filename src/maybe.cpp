@@ -180,22 +180,22 @@ struct Checker::StepDeclarations {
             return producer && !output->application && output->kind == K::Var &&
                    formal->kind == K::Var && formal->name == output->name;
         };
-        auto collect = [&](this auto&& self, const Ty& formal, const Ty& value) -> void {
+        auto collect = [&](auto&& self, const Ty& formal, const Ty& value) -> void {
             if (!value)
                 return;
             if (formal->kind == K::Hkt) {
                 auto head = value->application ? value->application : value;
                 if (head->kind == K::Hkt && head->args.size() == 1)
-                    self(formal->args.at(0), head->args.front());
+                    self(self, formal->args.at(0), head->args.front());
                 return;
             }
             auto input = base(formal), arg = base(value);
             if (input->kind == arg->kind && input->args.size() == arg->args.size()) {
                 if (input->kind == K::Fun && !input->args.empty())
-                    return self(input->args.back(), arg->args.back());
+                    return self(self, input->args.back(), arg->args.back());
                 if (input->kind == K::Product) {
                     for (size_t i = 0; i < input->args.size(); ++i)
-                        self(input->args[i], arg->args[i]);
+                        self(self, input->args[i], arg->args[i]);
                     return;
                 }
             }
@@ -206,28 +206,29 @@ struct Checker::StepDeclarations {
                 checker.unify(formal, value, call, actual, env);
         };
         std::vector<std::pair<Ty, Node>> callbacks;
-        auto argument = [&](this auto&& self, const Ty& formal, const Node& arg) -> void {
+        auto argument = [&](auto&& self, const Ty& formal, const Node& arg) -> void {
             if (!contains(formal, K::Var))
                 return;
             auto input = base(formal);
             if (input->kind == K::Product && arg->op == Op::Tuple && !arg->sourceConstraint &&
                 input->args.size() == arg->args.size()) {
                 for (size_t i = 0; i < arg->args.size(); ++i)
-                    self(input->args[i], arg->args[i]);
+                    self(self, input->args[i], arg->args[i]);
             } else if (input->kind == K::Fun && !input->args.empty() && arg->op == Op::Lambda)
                 callbacks.emplace_back(input, arg);
             else
-                collect(input, expression(arg, selected(input)));
+                collect(collect, input, expression(arg, selected(input)));
         };
         for (size_t i = 0; i < sig.inputs.size(); ++i)
             if (i < known.size() && known[i])
-                collect(sig.inputs[i], known[i]);
+                collect(collect, sig.inputs[i], known[i]);
             else
-                argument(sig.inputs[i], call->args[i + first]);
+                argument(argument, sig.inputs[i], call->args[i + first]);
         // A callback can return an input unchanged. Its parameter types
         // can be fixed by data arguments on either side of the callback.
         for (auto& [input, arg] : callbacks)
-            collect(input, lambda(arg, selected(input->args.back()), substitute(input, actual)));
+            collect(collect, input,
+                    lambda(arg, selected(input->args.back()), substitute(input, actual)));
         return actual.empty() ? output : substitute(output, actual);
     }
 
