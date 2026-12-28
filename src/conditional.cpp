@@ -355,6 +355,8 @@ void Checker::nameVersions() {
         walk(f->clauses, [&](const Node& x) {
             if (x->op == Op::Var && x->binding)
                 x->text = name(x->text, x->binding);
+            for (auto& merge : x->merges)
+                merge.name = name(merge.name, merge.binding);
         });
 }
 

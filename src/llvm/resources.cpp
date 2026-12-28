@@ -207,9 +207,15 @@ void Emitter::discard(const RuntimeNode& term, const Value& result) {
             else
                 reject(term->loc, "unsupported immediate resource projection");
         }
-        if (actual->kind == Value::Callback && actual->closure) {
-            for (auto& field : actual->fields)
-                dropping.insert(field.data);
+        if (actual->kind == Value::Callback && (actual->closure || actual->callbackChoice())) {
+            auto collect = [&](this auto&& self, const Value& value) -> void {
+                if (value.kind == Value::Callback)
+                    for (const auto& field : value.fields)
+                        self(field);
+                else
+                    dropping.insert(value.data);
+            };
+            collect(*actual);
             continue;
         }
         if ((actual->kind != Value::Buffer && actual->kind != Value::Cell) ||

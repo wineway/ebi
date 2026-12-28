@@ -1,6 +1,6 @@
 -module(retry_field).
 -export([direct/2, explicit/2, statement/2, field/2, chain/2, same/2, both/2, guarded/2,
-         early/2, early_direct/2, late/2, late_direct/2]).
+         early/2, early_direct/2, late/2, late_direct/2, selected/2]).
 -type cell() :: ebi_heap:cell(u32()).
 -type answer() :: bind_result:result(u32()).
 -record(r, {t :: cell(), other :: cell()}).
@@ -64,6 +64,19 @@ statement(N, Saved) ->
 -spec field(u32(), u32()) -> answer().
 field(N, Saved) ->
     {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    maybe
+        R := R#r{t <- attempt(R#r.t,true)},
+        save(R)
+    end.
+
+-spec selected(u32(), u32()) -> answer().
+selected(N, Saved) ->
+    C = case Saved =:= 0 of
+        true -> {ok,A} = heap:new(N), A;
+        _ -> {ok,B} = heap:new(N), B
+    end,
     {ok,D} = heap:new(Saved),
     R = #r{t=C,other=D},
     maybe

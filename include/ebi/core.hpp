@@ -56,6 +56,8 @@ struct ValueOrigin {
 struct BindingMerge {
     unsigned binding;
     std::map<size_t, unsigned> inputs;
+    // The checked scope name connects a published binding to its cleanup.
+    std::string name;
 };
 struct Expr {
     Op op;

@@ -10,6 +10,9 @@ extern "C" {
 int32_t ebi_5_paths_branch_2(uint32_t*, Context*, uint8_t, uint32_t);
 int32_t ebi_5_paths_choose_2(uint32_t*, Context*, uint8_t, uint32_t);
 int32_t ebi_5_paths_consume_2(uint32_t*, Context*, uint8_t, uint32_t);
+int32_t ebi_5_paths_published_2(uint32_t*, Context*, uint8_t, uint32_t);
+int32_t ebi_5_paths_retained_2(uint32_t*, Context*, uint8_t, uint32_t);
+int32_t ebi_5_paths_expired_2(uint32_t*, Context*, uint8_t, uint32_t);
 int32_t ebi_5_paths_after_call_1(uint32_t*, Context*, uint32_t);
 int32_t ebi_5_paths_rebuild_1(uint32_t*, Context*, uint32_t);
 int32_t ebi_5_paths_direct_1(uint32_t*, Context*, uint32_t);
@@ -74,6 +77,18 @@ int main(int argc, char** argv) {
         Run consume;
         consume.call(ebi_5_paths_consume_2, 0, 82, choose, 82);
         consume.check(1, !choose, 0, choose, choose ? "" : "1");
+        Run record(8);
+        record.call(ebi_5_paths_published_2, 0, 42, choose, 82);
+        record.check(2, 1, 1, 1, choose ? "2" : "1");
+        Run retained(8);
+        retained.call(ebi_5_paths_retained_2, 0, 82, choose, 82);
+        retained.check(2, 0, 0, 2, "");
+        Run tight;
+        tight.call(ebi_5_paths_retained_2, match, 99, choose, 82);
+        tight.check(1, 0, 0, 0, "1");
+        Run expired;
+        expired.call(ebi_5_paths_expired_2, 0, 82, choose, 82);
+        expired.check(2, 0, 0, 1, "1");
     }
     for (auto fn : {ebi_5_paths_direct_1, ebi_5_paths_deliver_1}) {
         Run attempt;

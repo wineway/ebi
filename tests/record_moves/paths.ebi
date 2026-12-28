@@ -1,6 +1,7 @@
 -module(paths).
 -export([branch/2, choose/2, consume/2, after_call/1, rebuild/1,
-         direct/1, deliver/1, nested/1, local/1, throw/1, sibling/1]).
+         direct/1, deliver/1, nested/1, local/1, throw/1, sibling/1,
+         published/2, retained/2, expired/2]).
 -type cell() :: ebi_heap:cell(u32()).
 -record(r, {t :: cell(), other :: u32()}).
 
@@ -30,6 +31,36 @@ f(C) ->
     V = ebi_heap:load(C),
     ok = ebi_heap:store(C, V div 2 + 1),
     C.
+
+-spec published(boolean(),u32()) -> u32().
+published(B,A) ->
+    {ok,C} = heap:new(A),
+    {ok,D} = heap:new(A),
+    case B of
+        true -> R = #r{t=C,other=A}, ok;
+        false -> R = #r{t=D,other=A}, ok
+    end,
+    R := R#r{t = f(R#r.t)},
+    ebi_heap:take(R#r.t).
+
+-spec retained(boolean(),u32()) -> u32().
+retained(B,A) ->
+    case B of
+        true -> {ok,X} = heap:new(A), ok;
+        false -> {ok,X} = heap:new(A), ok
+    end,
+    {ok,D} = heap:new(A),
+    ebi_heap:take(D),
+    ebi_heap:take(X).
+
+-spec expired(boolean(),u32()) -> u32().
+expired(B,A) ->
+    case B of
+        true -> {ok,X} = heap:new(A), ok;
+        false -> {ok,X} = heap:new(A), ok
+    end,
+    {ok,D} = heap:new(A),
+    ebi_heap:take(D).
 
 -spec attempt(unique(cell()), u32()) -> cell().
 attempt(C, N) ->

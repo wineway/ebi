@@ -100,7 +100,7 @@ bool specializeOperation(const RuntimeFunction& fn, bool normalize) {
         !fn.contract || fn.requirements.contains("stack"))
         return false;
     const auto& c = *fn.contract;
-    return !c.directForward && !c.update && c.boundCleanups.empty() && c.pendingCleanups.empty() &&
+    return !c.directForward && !c.update && supportsPublishedOwners(fn) && c.pendingCleanups.empty() &&
            std::ranges::all_of(fn.requirements, [](const auto& check) {
                return check.first == "pure" || check.first == "total";
            });

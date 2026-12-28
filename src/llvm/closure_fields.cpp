@@ -6,6 +6,16 @@
 
 namespace ebi::aot {
 
+bool Value::resourceCallback() const {
+    return (closure && closure->resources) ||
+           (callbackChoice() && std::ranges::any_of(fields, &Value::resourceCallback));
+}
+
+bool Value::consumingCallback() const {
+    return (closure && closure->consuming) ||
+           (callbackChoice() && std::ranges::any_of(fields, &Value::consumingCallback));
+}
+
 // Keep the environment in SSA. The ordinary value traversal (handoffs,
 // branch cleanup and joins) sees only its owned fields. Rebuild those
 // projections after a join so they refer to exactly the capture PHIs.
@@ -35,11 +45,15 @@ void Emitter::captureFields(LocalClosure& closure) {
         if (recorded.insert(slot.data).second)
             closure.owned.emplace_back(binding, std::move(fields));
     };
-    auto nested = [&](unsigned binding, const std::vector<size_t>& fields, const Value& slot) {
+    auto nested = [&](this auto&& self, unsigned binding, const std::vector<size_t>& fields,
+                      const Value& slot) -> void {
         for (size_t i = 0; i < slot.fields.size(); ++i) {
             auto path = fields;
             path.push_back(i);
-            keep(binding, std::move(path), slot.fields[i]);
+            if (slot.callbackChoice())
+                self(binding, path, slot.fields[i]);
+            else
+                keep(binding, std::move(path), slot.fields[i]);
         }
     };
     auto plan = contract->captures.find(node->valueId);
@@ -87,12 +101,12 @@ void Emitter::captureFields(LocalClosure& closure) {
     // A checked higher-order wrapper can capture the caller's closure
     // without mentioning its storage in the wrapper's declared types.
     for (auto& [binding, slot] : closure.captures) {
-        if (!slot.closure || !slot.closure->resources)
+        if (!slot.resourceCallback())
             continue;
         closure.resources = true;
-        if (slot.closure->consuming ||
+        if (slot.consumingCallback() ||
             (contract->callbacks && contract->callbacks->escapingLambdas.contains(node->valueId))) {
-            closure.consuming |= slot.closure->consuming;
+            closure.consuming |= slot.consumingCallback();
             nested(binding, {}, slot);
         }
     }
@@ -109,9 +123,8 @@ Value Emitter::joinClosures(const Values& values, const std::vector<Block*>& exi
     Ty type;
     for (size_t i = 0; i < values.size(); ++i) {
         auto add = [&](const Value& value) {
-            if (!value.closure || value.closure->resources)
-                reject(loc, "cannot merge different local callback targets with resource or ABI "
-                            "obligations");
+            if (!value.closure)
+                reject(loc, "cannot merge different local callback targets with named references");
             if (!type)
                 type = value.type;
             auto [it, added] = indices.try_emplace(value.closure->source.get(), columns.size());
@@ -148,6 +161,7 @@ Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, cons
     std::vector<Block*> exits;
     Values results;
     auto incoming = owners;
+    std::vector<std::vector<Owner>> paths;
     for (unsigned i = 0; i < receiver.fields.size(); ++i) {
         auto* arm = i ? block("closure.arm") : first;
         if (i)
@@ -156,18 +170,25 @@ Normal Emitter::applyChoice(const Value& receiver, const RuntimeNode& node, cons
         owners = incoming;
         auto value = applyClosure(receiver.fields[i], node, inputs, false, false);
         if (value) {
+            paths.push_back(owners);
             exits.push_back(b.GetInsertBlock());
             results.push_back(std::move(*value));
             b.CreateBr(join);
         }
     }
-    owners = std::move(incoming);
     if (results.empty()) {
+        owners = std::move(incoming);
         join->eraseFromParent();
         return {};
     }
     b.SetInsertPoint(join);
-    return mergeValues(results, exits, node->type, node->loc, true);
+    // An invocation can consume its environment and arguments, or
+    // return owners of its own. Merge the surviving cleanup obligations
+    // through the same handle PHIs as an ordinary case.
+    owners = paths.front();
+    auto result = mergeValues(results, exits, node->type, node->loc, true);
+    joinOwners(incoming, paths, exits, result, node->loc);
+    return result;
 }
 
 } // namespace ebi::aot

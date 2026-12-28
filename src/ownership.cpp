@@ -44,12 +44,19 @@ struct Resource {
     Permission invocation{};
     Path sourcePath;
     size_t parameter{};
+    // Only loans created on a single arm acquire that arm's constraint.
+    // Reborrowing the loan preserves the same execution path.
+    std::map<unsigned, size_t> arms;
+    // An owner can be dead at the join but alive on every edge that
+    // produced this loan. This exemption is specific to that holder.
+    Id movedElsewhere{};
 };
 struct State {
     std::map<std::string, Value> vars;
     std::map<Id, Loc> moved, invalidated;
     std::set<Id> conditional;
     std::map<Id, std::pair<Permission, Loc>> reserved;
+    std::map<Id, std::set<Id>> localBorrows;
     bool reachable{true};
 };
 
@@ -288,7 +295,7 @@ class Ownership {
     std::map<unsigned, Node> fieldSources;
     // Receipts for the checked field continuation, keyed by its version
     // statement. Its payload is bound only after the old owner left.
-    std::map<const Expr*, Ref> deliveredFields;
+    std::map<const Expr*, Path> deliveredFields;
     struct Scope {
         std::vector<Anchor> anchors;
         const Nodes& body;
@@ -324,8 +331,15 @@ class Ownership {
         }
         return false;
     }
-    unsigned loan{};
-    std::map<Id, std::vector<Id>> localBorrows;
+    unsigned loan{}, nextJoin{};
+
+    bool separate(Id a, Id b) const {
+        auto& other = resources[b].arms;
+        for (auto& [join, arm] : resources[a].arms)
+            if (auto it = other.find(join); it != other.end() && it->second != arm)
+                return true;
+        return false;
+    }
 
     [[noreturn]] void reject(const Node& site, Id id, const std::string& reason) const {
         auto& resource = resources.at(id);
@@ -417,7 +431,10 @@ class Ownership {
                                      parent,
                                      {},
                                      path});
-                if (parent) localBorrows[holder(parent)].push_back(id);
+                if (parent) {
+                    resources.back().arms = resources[parent].arms;
+                    resources.back().movedElsewhere = resources[parent].movedElsewhere;
+                }
                 event(Action::Acquire, id, e, source);
                 result.push_back({id, path});
             }
@@ -439,7 +456,9 @@ class Ownership {
     void live(const Ref& ref, const State& state, const Node& at) const {
         auto owner = holder(ref.id);
         auto previous = state.moved.contains(ref.id) ? ref.id : owner;
-        if (auto it = state.moved.find(previous); it != state.moved.end()) {
+        if (auto it = state.moved.find(previous);
+            it != state.moved.end() &&
+            (previous == ref.id || previous != resources[ref.id].movedElsewhere)) {
             auto message = "E_USE_AFTER_MOVE: resource was consumed at " + it->second.str();
             if (owner != ref.id) message += ", local borrow at " + resources[ref.id].loc.str();
             reject(at, owner, message);
@@ -481,14 +500,14 @@ class Ownership {
                 reject(arg, ref.id, mode == own
                     ? "E_PERMISSION: ownership required by " + target
                     : "E_PERMISSION: exclusive write access required by " + target);
-            auto [it, fresh] = state.reserved.try_emplace(holder(ref.id), mode, arg->loc);
-            if (!fresh && it->second.first == mode && has(accepted, ref.id) && !repeated(accepted, ref)) {
+            auto it = state.reserved.find(ref.id);
+            if (it != state.reserved.end() && it->second.first == mode && has(accepted, ref.id) &&
+                !repeated(accepted, ref)) {
                 accepted.push_back(ref);
                 continue;
             }
-            if (!fresh && (mode != read || it->second.first != read))
-                reject(arg, ref.id, "E_BORROW_CONFLICT: overlapping access, reserved at " +
-                                          it->second.second.str());
+            conflict(ref.id, mode, arg, state);
+            state.reserved.try_emplace(ref.id, mode, arg->loc);
             accepted.push_back(ref);
             event(mode == own ? Action::Move : mode == write ? Action::Write : Action::Read,
                   ref.id, arg, target);
@@ -498,9 +517,12 @@ class Ownership {
     // Record interference now but diagnose it only if the earlier alias
     // really is used again. Its last use ends the loan, without annotations.
     void invalidate(Id id, Permission mode, const Loc& where, State& state) const {
-        auto aliases = localBorrows.find(holder(id));
-        if (aliases == localBorrows.end()) return;
+        auto aliases = state.localBorrows.find(holder(id));
+        if (aliases == state.localBorrows.end())
+            return;
         for (Id alias : aliases->second) {
+            if (separate(id, alias))
+                continue;
             if (mode == read && resources[alias].permission == read) continue;
             Id parent = id;
             while (parent && parent != alias) parent = resources[parent].borrowedFrom;
@@ -646,6 +668,40 @@ class Ownership {
         Value result;
         ExitPlan plan;
     };
+
+    void joinBorrows(const std::vector<Branch>& branches, State& state,
+                     const std::map<Id, Id>& replacements) {
+        if (branches.size() < 2)
+            return;
+        std::map<Id, size_t> arm;
+        for (size_t i = 0; i < branches.size(); ++i)
+            for (auto& [_, aliases] : branches[i].state.localBorrows)
+                for (Id alias : aliases)
+                    if (!arm.try_emplace(alias, i).second)
+                        arm[alias] = branches.size();
+        // Two closures can reserve the same cell exclusively if they
+        // could never coexist. A loan entering the selection is shared by
+        // all arms and still conflicts with every overlapping access.
+        auto join = ++nextJoin;
+        state.localBorrows.clear();
+        for (auto [alias, branch] : arm) {
+            auto owner = holder(alias);
+            auto& borrowed = resources[alias];
+            if (branch != branches.size()) {
+                borrowed.arms.emplace(join, branch);
+                if (state.moved.contains(owner) && !branches[branch].state.moved.contains(owner)) {
+                    // If the same arm also hands its owner out at another
+                    // position, future uses must follow that new holder.
+                    if (auto it = replacements.find(owner); it != replacements.end())
+                        borrowed.borrowedFrom = owner = it->second;
+                    else
+                        borrowed.movedElsewhere = owner;
+                }
+            }
+            state.localBorrows[owner].insert(alias);
+        }
+    }
+
     Value join(const std::vector<Branch>& branches, State& state, const Node& site) {
         if (branches.empty()) {
             state.reachable = false;
@@ -686,8 +742,13 @@ class Ownership {
                     auto [it, fresh] = replacements.try_emplace(previous);
                     if (fresh) {
                         auto same = std::ranges::find_if(refs, [&](const Ref& other) {
-                            return !state.moved.contains(other.id) &&
-                                   resources[other.id].identity == resources[previous].identity;
+                            auto& value = resources[other.id];
+                            auto& old = resources[previous];
+                            return !state.moved.contains(other.id) && other.path == ref.path &&
+                                   value.identity == old.identity &&
+                                   value.permission == old.permission &&
+                                   value.invocation == old.invocation &&
+                                   value.borrowedFrom == old.borrowedFrom;
                         });
                         if (same != refs.end()) it->second = same->id;
                         else {
@@ -709,6 +770,7 @@ class Ownership {
             for (auto& [name, refs] : state.vars)
                 if (!refs.empty()) reconcile(refs, &name);
         }
+        joinBorrows(branches, state, replacements);
         for (auto& branch : branches) {
             // Multiple mutually exclusive projections still describe only
             // one path through this branch.
@@ -858,10 +920,11 @@ class Ownership {
     }
 
     void conflict(Id id, Permission mode, const Node& at, const State& state) const {
-        auto it = state.reserved.find(holder(id));
-        if (it != state.reserved.end() && (mode != read || it->second.first != read))
-            reject(at, id,
-                   "E_BORROW_CONFLICT: overlapping access, reserved at " + it->second.second.str());
+        for (auto& [alias, prior] : state.reserved)
+            if ((mode != read || prior.first != read) && holder(alias) == holder(id) &&
+                !separate(id, alias))
+                reject(at, id,
+                       "E_BORROW_CONFLICT: overlapping access, reserved at " + prior.second.str());
     }
 
     Value closure(const Node& e, State& state) {
@@ -931,7 +994,7 @@ class Ownership {
             if (storage == own) {
                 state.moved[id] = e->loc;
             } else {
-                localBorrows[holder(id)].push_back(next);
+                state.localBorrows[holder(id)].insert(next);
                 capture.borrowedFrom = id;
             }
             capture.loc = e->loc;
@@ -1006,7 +1069,7 @@ class Ownership {
         auto reservation = transfer ? r.permission : access;
         live(ref, state, arg);
         conflict(ref.id, reservation, arg, state);
-        state.reserved.try_emplace(holder(ref.id), reservation, arg->loc);
+        state.reserved.try_emplace(ref.id, reservation, arg->loc);
         event(transfer          ? Action::Move
               : access == write ? Action::Write
                                 : Action::Read,
@@ -1024,7 +1087,7 @@ class Ownership {
                 r.loc = e->loc;
                 resources.push_back(r);
                 if (r.borrowedFrom)
-                    localBorrows[holder(fresh)].push_back(fresh);
+                    state.localBorrows[holder(fresh)].insert(fresh);
                 event(Action::Acquire, fresh, e, "returned closure");
             }
             action.result.push_back({fresh, path});
@@ -1034,7 +1097,7 @@ class Ownership {
     // Reify the capture obligations of a freshly produced callable on each
     // application. A second factory call may return a different owner. The
     // original closure's captures, if any, are checked by receive().
-    void createdClosures(const Node& e, Value& result) {
+    void createdClosures(const Node& e, Value& result, State& state) {
         if (!contract.callbacks || !contains(e->type, K::Fun))
             return;
         const auto& created = instantiation && instantiation->contains(e->valueId)
@@ -1051,7 +1114,8 @@ class Ownership {
                 auto id = static_cast<Id>(resources.size());
                 capture.loc = e->loc;
                 if (capture.borrowedFrom) {
-                    localBorrows[holder(capture.borrowedFrom)].push_back(id);
+                    capture.arms = resources[capture.borrowedFrom].arms;
+                    state.localBorrows[holder(capture.borrowedFrom)].insert(id);
                 } else {
                     capture.identity = id;
                 }
@@ -1250,6 +1314,8 @@ class Ownership {
                              returnsLocal ? &inputs : nullptr);
         for (auto& output : result) {
             auto& resource = resources[output.id];
+            if (resource.borrowedFrom)
+                state.localBorrows[holder(output.id)].insert(output.id);
             if (trace && resource.permission == own && !resource.region) {
                 if (transfer.target)
                     transfer.results.push_back({resource.identity, output.path});
@@ -1266,7 +1332,7 @@ class Ownership {
         if (!transfer.results.empty()) flow.calls.push_back(std::move(transfer));
         merge(result, action.result);
         if (!returnsClosure)
-            createdClosures(e, result);
+            createdClosures(e, result, state);
         if (returnsClosure) {
             for (auto& output : receiver->contract->closureResults) {
                 auto acquire = [&](Resource capture) {
@@ -1407,7 +1473,42 @@ class Ownership {
         if (tuple->op != Op::Tuple || tuple->args.size() != field.arity ||
             tuple->args[field.slot]->binding != row.patterns.front()->binding)
             reject(version, old->id, "E_RESOURCE_VERSION: field must use the delivered payload");
-        deliveredFields.emplace(version.get(), *old);
+        deliveredFields.emplace(version.get(), std::move(path));
+    }
+
+    // A join can contribute several possible holders to one field. A
+    // checked call may return one new holder for all of them, or preserve
+    // the alternatives. Check each source and destination independently.
+    void checkReplacement(const Node& e, const Path& path, const Value& previous,
+                          const Value& result, const State& state,
+                          std::optional<size_t> firstNew = {}) const {
+        for (auto& old : previous) {
+            if (old.path == path) {
+                if (!state.moved.contains(old.id))
+                    reject(e, old.id,
+                           "E_RESOURCE_VERSION: field step did not transfer the old owner");
+            } else {
+                live(old, state, e);
+                if (!std::ranges::contains(result, old))
+                    reject(e, old.id, "E_RESOURCE_VERSION: must preserve the other fields");
+            }
+        }
+        bool replaced = false;
+        for (auto& next : result) {
+            if (next.path != path) {
+                if (!std::ranges::contains(previous, next))
+                    reject(e, next.id, "E_RESOURCE_VERSION: unexpected sibling owner");
+                continue;
+            }
+            replaced = true;
+            live(next, state, e);
+            const auto& r = resources[next.id];
+            if (has(previous, next.id) ||
+                (firstNew && (next.id < *firstNew || r.permission != own || r.region)))
+                reject(e, next.id, "E_RESOURCE_VERSION: invalid replacement owner");
+        }
+        if (!replaced)
+            reject(e, previous.front().id, "E_RESOURCE_VERSION: missing delivered field");
     }
 
     Value recordVersion(const Node& e, const Value& previous, State& state) {
@@ -1460,8 +1561,8 @@ class Ownership {
                 continue;
             }
             auto old = std::ranges::find(previous, path, &Ref::path);
-            if (old == previous.end() || std::ranges::count(previous, path, &Ref::path) != 1)
-                issue(field, "must identify one previous resource at the updated path");
+            if (old == previous.end())
+                issue(field, "must identify a previous resource at the updated path");
             bool alias = false;
             if (!receives(step, source, field, state, old->id, alias))
                 issue(field, alias ? "must be passed explicitly instead of an alias"
@@ -1469,17 +1570,7 @@ class Ownership {
 
             auto start = resources.size();
             auto result = eval(e->args[1], state);
-            auto next = std::ranges::find(result, path, &Ref::path);
-            if (!state.moved.contains(old->id) || result.size() != previous.size() ||
-                next == result.end() || next->id < start || resources[next->id].permission != own ||
-                resources[next->id].region)
-                issue(field, "must replace the consumed field with an independent owner");
-            for (const auto& ref : previous) {
-                if (ref.path == path) continue;
-                live(ref, state, e);
-                if (!std::ranges::contains(result, ref))
-                    issue(field, "must preserve every other owner at its original path");
-            }
+            checkReplacement(e, path, previous, result, state, start);
             return result;
         }
     }
@@ -1504,18 +1595,8 @@ class Ownership {
                 refs = eval(rhs, state);
                 if (!e->versionOf.empty() && !refs.empty()) fail(e->loc, error);
             } else if (auto it = deliveredFields.find(e.get()); it != deliveredFields.end()) {
-                auto& old = it->second;
-                if (!state.moved.contains(old.id))
-                    reject(e, old.id,
-                           "E_RESOURCE_VERSION: field step did not transfer the old owner");
                 refs = eval(rhs, state);
-                auto current = std::ranges::find(refs, old.path, &Ref::path);
-                if (current == refs.end() || current->id == old.id ||
-                    refs.size() != previous.size())
-                    reject(e, old.id, "E_RESOURCE_VERSION: missing delivered field");
-                for (auto& sibling : previous)
-                    if (sibling != old && !std::ranges::contains(refs, sibling))
-                        reject(e, sibling.id, "E_RESOURCE_VERSION: must preserve the other fields");
+                checkReplacement(e, it->second, previous, refs, state);
             } else if (rhs->op == Op::Block && rhs->recordField) {
                 refs = recordVersion(e, previous, state);
             } else {

@@ -389,7 +389,7 @@ A private, statically selected callback may carry a lexical environment during L
 
 The local representation permits independent scalar and structural values and statically known functions. Keep callable values and their captures out of the public ABI. Reject unresolved targets, borrowed storage, ownership transfers or a suspension that would require an unsupported saved closure. Check recursive expansion and tail cleanup before lowering.
 
-A local variant may contain a function on just one alternative. At a control-flow join, all paths carrying the function must agree on its target or on the source of the anonymous function. Merge the independent captures on the corresponding edges. An absent callback on an inactive alternative supplies neither an invocation nor evidence of a different target. In `ap`, evaluate both operands before choosing a branch and preserve the first failure for the standard Result instance.
+A local variant may contain a function on just one alternative. A control-flow join can select one statically known target or one of a finite set of checked local lambdas. Preserve the selected environment on its incoming edge, including any borrowed or transferred resources. Evaluate the operand and arguments once, invoke only the selected body, then join the results and remaining cleanup obligations. A binding used outside the branch can keep its own resources even when the branch result is discarded. An absent callback on an inactive alternative supplies neither an invocation nor evidence of a different target. In `ap`, evaluate both operands before choosing a branch and preserve the first failure for the standard Result instance.
 
 ### Fixed-arity tuple expansions
 

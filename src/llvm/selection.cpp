@@ -1,8 +1,29 @@
+#include "ebi/contracts.hpp"
 #include "emitter.hpp"
+#include "resource_specialization.hpp"
+#include "runtime_visit.hpp"
 
 #include <algorithm>
 
 namespace ebi::aot {
+
+bool supportsPublishedOwners(const RuntimeFunction& fn) {
+    const auto& plans = fn.contract->boundCleanups;
+    if (plans.empty())
+        return true;
+    std::set<unsigned> supported;
+    visitTerms(fn.clauses, [&](const RuntimeNode& node) {
+        auto found = plans.find(node->valueId);
+        if (found == plans.end() || (node->op != Op::Case && node->op != Op::If))
+            return;
+        for (auto& plan : found->second)
+            if (plan.binding.empty() || plan.immediate ||
+                !std::ranges::contains(node->merges, plan.binding, &BindingMerge::name))
+                return;
+        supported.insert(found->first);
+    });
+    return supported.size() == plans.size();
+}
 
 Normal Emitter::selection(const RuntimeNode& node, Env& env) {
     if (inGuard || node->clauses.empty())
@@ -18,10 +39,10 @@ Normal Emitter::selection(const RuntimeNode& node, Env& env) {
         inputs.push_back(std::move(*subject));
         bind = recognizeBind(node, outer);
     }
-    auto result = bind ? lowerBind(*bind, inputs, outer, false)
-                       : selectClauses(node->clauses, inputs, outer, node->merges, node->type,
-                                       node->loc, node->op == Op::If ? IfClause : CaseClause,
-                                       before);
+    auto result =
+        bind ? lowerBind(*bind, inputs, outer, false)
+             : selectClauses(node->clauses, inputs, outer, node->merges, node->type, node->loc,
+                             node->op == Op::If ? IfClause : CaseClause, before, node->valueId);
     if (node->text != "maybe")
         env = std::move(outer);
     return result;
@@ -128,7 +149,8 @@ void Emitter::joinOwners(const std::vector<Owner>& incoming,
 // case, conditional match and specialized callbacks share this continuation.
 Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& inputs, Env& env,
                               const std::vector<BindingMerge>& merges, const Ty& type,
-                              const Loc& loc, Status miss, std::optional<size_t> before) {
+                              const Loc& loc, Status miss, std::optional<size_t> before,
+                              unsigned control) {
     if (choices.empty())
         reject(loc, "empty function selection");
     std::vector<Block*> exits;
@@ -138,6 +160,22 @@ Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& input
     auto incoming = owners;
     std::vector<std::vector<Owner>> paths;
     auto firstLocal = before.value_or(acquisitions.size());
+    auto binding = [&](const BindingMerge& joined, size_t arm, const Env& local) -> const Value& {
+        auto input = joined.inputs.find(arm);
+        auto id = input == joined.inputs.end() ? joined.binding : input->second;
+        auto found = local.names.find(id);
+        if (found == local.names.end())
+            reject(loc, "missing binding on a selection path");
+        return found->second;
+    };
+    std::vector<const BindingMerge*> published;
+    if (control && activeContract()) {
+        const auto& plans = activeContract()->boundCleanups;
+        if (auto it = plans.find(control); it != plans.end())
+            for (const auto& joined : merges)
+                if (std::ranges::contains(it->second, joined.name, &Cleanup::binding))
+                    published.push_back(&joined);
+    }
     dispatchClauses(choices, inputs, env, miss, [&](size_t arm, Env& local) {
         const auto& clause = choices[arm];
         auto result = blockValue(clause.body, local);
@@ -147,7 +185,17 @@ Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& input
         // New owners belong to this arm until it hands them to its result.
         // The checked matcher has already excluded owners of other tags.
         // A producer's success flag still guards its destructor on failure.
-        releaseLocals(firstLocal, *result);
+        if (published.empty())
+            releaseLocals(firstLocal, *result);
+        else {
+            // A binding can leave the arm independently of its final
+            // expression. Preserve only the names with scope obligations.
+            Value outgoing{Value::Aggregate};
+            outgoing.fields.push_back(*result);
+            for (auto* joined : published)
+                outgoing.fields.push_back(binding(*joined, arm, local));
+            releaseLocals(firstLocal, outgoing);
+        }
         paths.push_back(owners);
         exits.push_back(b.GetInsertBlock());
         results.push_back(std::move(*result));
@@ -167,18 +215,21 @@ Normal Emitter::selectClauses(const RuntimeClauses& choices, const Values& input
                          bindings.front().second.names.end());
     for (const auto& joined : merges) {
         Values column;
-        for (const auto& [arm, local] : bindings) {
-            auto input = joined.inputs.find(arm);
-            auto id = input == joined.inputs.end() ? joined.binding : input->second;
-            auto found = local.names.find(id);
-            if (found == local.names.end())
-                reject(loc, "missing binding on a selection path");
-            column.push_back(found->second);
-        }
+        for (const auto& [arm, local] : bindings)
+            column.push_back(binding(joined, arm, local));
         env.names.insert_or_assign(joined.binding, mergeValues(column, exits, {}, loc, true));
     }
     auto result = mergeValues(results, exits, type, loc, true);
-    joinOwners(incoming, paths, exits, result, loc);
+    if (merges.empty())
+        joinOwners(incoming, paths, exits, result, loc);
+    else {
+        // Even an old holder can acquire a new name via a merged binding.
+        Value outgoing{Value::Aggregate};
+        outgoing.fields.push_back(result);
+        for (const auto& joined : merges)
+            outgoing.fields.push_back(env.names.at(joined.binding));
+        joinOwners(incoming, paths, exits, outgoing, loc);
+    }
     return result;
 }
 } // namespace ebi::aot

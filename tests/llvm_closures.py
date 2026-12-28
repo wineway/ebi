@@ -102,11 +102,12 @@ def run(work):
     result = host.run(work / "probe", *atoms, "nested-alloc")
     check(result == "450 observations\n", result)
     # A closed selection stores an SSA discriminator and the selected
-    # captures. Only that lambda can run, even through derived ap.
+    # captures. Only that lambda can run, even through derived ap. Inline
+    # the allocation from mark/1 to exercise an arm with local owners.
     main.write_text(source.replace("4 -> bind_option:pure(above(0));",
                                    "4 -> bind_option:pure(below(0));") + """
 -spec below(i32()) -> fun((i32()) -> boolean()).
-below(T) -> mark(1), fun(V) -> mark(3), V < T end.
+below(T) -> mark(1), fun(V) -> {ok,B} = heap:zalloc(3), ebi_mem:free(B), V < T end.
 """)
     build("-O3", "--no-inline")
     atoms = inspect(out, ("-O3", "--no-inline"))
@@ -124,15 +125,13 @@ below(T) -> mark(1), fun(V) -> mark(3), V < T end.
          "bind_option:pure(fun twice/2), option_input(Flag, I)", "type mismatch"),
         ("wrap_result(Flag, T), result_input(Flag, I)",
          "bind_result:pure(fun above/1), result_input(Flag, I)", "type mismatch"),
-        ("4 -> bind_option:pure(above(0));", "4 -> bind_option:pure(below(0));",
-         "cannot merge different local callback targets"),
+        ("4 -> bind_option:pure(above(0));", "4 -> bind_option:pure(fun below/1);",
+         "cannot merge different local callback targets with named references"),
     ]
     for old, new, reason in invalid:
         check(source.count(old) == 1, old)
         main.write_text(source.replace(old, new) +
-                        "\n-spec below(i32()) -> fun((i32()) -> boolean()).\n"
-                        "below(T) -> fun(V) -> {ok,B} = heap:zalloc(1), "
-                        "ebi_mem:free(B), V < T end.\n")
+                        "\n-spec below(i32()) -> boolean().\nbelow(V) -> V < 0.\n")
         build("-O3", reject=reason)
         check(inventory(out) == saved, ("lost previous batch", reason))
     print("PASS callback type, storage, target and publication boundaries")

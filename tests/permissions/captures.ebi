@@ -2,7 +2,9 @@
 -export([reader/1, writer/1, mixed/2, keep_take/1, borrowed/1, unused/1,
          conditional/2, ignored/1, deferred/1, unwind/1, nested/1, temporary/1,
          before_entry/1, make_late/1, chain/1, delayed_run/1, fields/1,
-         factories/1, factory_read/1, factory_take/1, factory_borrow/1]).
+         factories/1, factory_read/1, factory_take/1, factory_borrow/1,
+         selected/2, skipped/2, read_or_write/2, delivery/2, selected_owner/2,
+         joined/2, alternative/2, published/2]).
 -type cell() :: ebi_heap:cell(u32()).
 -type cb() :: fun(() -> u32()).
 
@@ -211,3 +213,91 @@ factory_borrow(N) ->
     G = F(),
     N = G(),
     ebi_heap:take(A).
+
+-spec other() -> u32().
+other() -> 17.
+
+-spec selected(boolean(), u32()) -> u32().
+selected(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    F = case B of
+        true -> fun() -> ebi_heap:take(C) end;
+        false -> fun() -> ebi_heap:take(D) end
+    end,
+    relay(F).
+
+-spec skipped(boolean(), u32()) -> u32().
+skipped(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    F = case B of
+        true -> fun() -> ebi_heap:take(C) end;
+        false -> fun() -> ebi_heap:take(D) end
+    end,
+    optional(false,F),
+    N.
+
+-spec read_or_write(boolean(), u32()) -> u32().
+read_or_write(B,N) ->
+    {ok,C} = heap:new(N),
+    F = case B of
+        true -> fun() -> ebi_heap:load(C) end;
+        false -> fun() -> ok = ebi_heap:store(C,17), ebi_heap:load(C) end
+    end,
+    G = fun() -> F() end,
+    G(),
+    relay(G),
+    ebi_heap:take(C).
+
+-spec delivery(boolean(), u32()) -> u32().
+delivery(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    F = case B of
+        true -> fun() -> C end;
+        false -> fun() -> D end
+    end,
+    X = F(),
+    ebi_heap:take(X).
+
+-spec selected_owner(boolean(), u32()) -> u32().
+selected_owner(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    F = case B of
+        true -> fun() -> ebi_heap:take(C) end;
+        false -> make_reader(D)
+    end,
+    G = fun() -> F() end,
+    G().
+
+-spec joined(boolean(),u32()) -> u32().
+joined(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    {F,X} = case B of
+        true -> {fun() -> ebi_heap:take(C) end,D};
+        false -> {fun() -> ebi_heap:load(C) end,C}
+    end,
+    F(),
+    ebi_heap:take(X).
+
+-spec alternative(boolean(),u32()) -> u32().
+alternative(B,N) ->
+    {ok,C} = heap:new(N),
+    F = case B of
+        true -> fun() -> ebi_heap:take(C) end;
+        false -> fun() -> ebi_heap:load(C) end
+    end,
+    relay(F).
+
+-spec published(boolean(),u32()) -> u32().
+published(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    case B of
+        true -> F = fun() -> ebi_heap:take(C) end, ok;
+        false -> F = fun() -> ebi_heap:take(D) end, ok
+    end,
+    F().

@@ -150,6 +150,48 @@ def uses():
         check(HELPERS + "    " + prefix + body + ".", error)
 
 
+def alternatives():
+    # Each loan is created on its own arm. A write before the last use
+    # still conflicts through any alias or independently selected loan.
+    base = """-spec use(boolean(),boolean(),unique(cell()),u32()) -> u32().
+use(B,Other,C,Default) ->
+    F = case B of
+        true -> fun() -> ebi_heap:load(C) end;
+        false -> fun() -> ebi_heap:store(C,17), ebi_heap:load(C) end
+    end,
+    BODY.
+"""
+    check(base.replace("BODY", "F(), F(), ebi_heap:take(C)"))
+    check(base.replace("BODY", "G = fun() -> F() end, G(), G(), ebi_heap:take(C)"))
+    check(base.replace("BODY", "G = F, ebi_heap:load(C), G()"), CONFLICT)
+    check(base.replace("BODY", "F(), ebi_heap:store(C,8), F()"), CONFLICT)
+    check(base.replace("BODY", "ebi_heap:take(C), F()"), MOVED)
+    other = "G = case Other of true -> fun() -> ebi_heap:load(C) end; _ -> fun() -> Default end end"
+    check(base.replace("BODY", f"{other}, F(), G()"), CONFLICT)
+    before = base.replace("F = case", "G = fun() -> ebi_heap:load(C) end, F = case")
+    check(before.replace("BODY", "F(), G()"), CONFLICT)
+    mixed = base.replace("ebi_heap:load(C) end;", "ebi_heap:take(C) end;")
+    check(mixed.replace("BODY", "F()"))
+    check(mixed.replace("BODY", "F(), F()"), MOVED)
+    check(mixed.replace("BODY", "F(), ebi_heap:take(C)"), MOVED)
+    check(mixed.replace("BODY", "ebi_heap:take(C), F()"), MOVED)
+
+    # The captured C and the returned C have different obligations.
+    # Only on the borrowing edge can X be the owner behind F.
+    pair = """-spec use(boolean(),unique(cell()),unique(cell())) -> u32().
+use(B,C,D) ->
+    {F,X} = case B of
+        true -> {fun() -> ebi_heap:take(C) end,D};
+        false -> {fun() -> ebi_heap:load(C) end,C}
+    end,
+    TAIL.
+"""
+    check(pair.replace("TAIL", "F(), ebi_heap:take(X)"))
+    check(pair.replace("TAIL", "ebi_heap:take(X), F()"), MOVED)
+    check(pair.replace("TAIL", "ebi_heap:store(X,2), F()"), CONFLICT)
+    check(pair.replace("TAIL", "F(), ebi_heap:take(C)"), MOVED)
+
+
 def factories():
     common = """-spec get(unique(cell())) -> cb().
 get(X) -> fun() -> ebi_heap:take(X) end.
@@ -222,4 +264,5 @@ with TemporaryDirectory(prefix="ebi-closure-") as tmp:
     permissions()
     returned_fields()
     uses()
+    alternatives()
     factories()

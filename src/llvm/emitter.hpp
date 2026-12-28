@@ -60,6 +60,8 @@ struct Value {
     // A finite choice of local targets has an SSA index in data and
     // static environments in fields. No code pointer is materialized.
     bool callbackChoice() const { return kind == Callback && data; }
+    bool resourceCallback() const;
+    bool consumingCallback() const;
     const TargetFunction* callback{};
     Ty logical;
     // Only an unchanged, unpacked private variant may reuse its original bits.
@@ -392,7 +394,8 @@ class Emitter {
     Value tupleArgument(Value value, const Ty& type, const Loc& loc);
     Normal selectClauses(const RuntimeClauses& clauses, const Values& inputs, Env& env,
                          const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc,
-                         Status miss = FunctionClause, std::optional<size_t> before = {});
+                         Status miss = FunctionClause, std::optional<size_t> before = {},
+                         unsigned control = 0);
     void joinOwners(const std::vector<Owner>& incoming, const std::vector<std::vector<Owner>>& paths,
                     const std::vector<Block*>& exits, const Value& result, const Loc& loc);
     bool emitStatement(const RuntimeNode& node, Env& env);

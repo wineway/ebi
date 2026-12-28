@@ -231,6 +231,21 @@ run() ->
 """)
 
 
+def selected_owners():
+    prefix = """{ok,D} = heap:new(N),
+    case N of
+        0 -> R = #r{t = C, other = 7}, ok;
+        _ -> R = #r{t = D, other = 7}, ok
+    end"""
+    for function in (PASS, UPDATE_CELL):
+        text = source(f"Old = R, {UPDATE}, 7 = Old#r.other, {TAKE}", function=function)
+        text = text.replace("R = #r{t = C, other = 7}", prefix)
+        check(text)
+        for stale in ("C", "D", "Old#r.t"):
+            check(text.replace(TAKE, f"ebi_heap:take({stale})"), "E_USE_AFTER_MOVE")
+        check(text.replace(UPDATE, "R := R#r{t = f(C)}"), "E_RESOURCE_VERSION")
+
+
 def conditional_match():
     for template in ("maybe {}, 1 end", "{}, 1"):
         for expression in ("V", "f(R#r.t)", "unknown(Unknown)"):
@@ -268,4 +283,5 @@ with TemporaryDirectory(prefix="ebi-field-move-") as tmp:
     permissions()
     buffers()
     plain_record()
+    selected_owners()
     conditional_match()

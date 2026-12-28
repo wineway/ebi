@@ -38,8 +38,8 @@ bool independentArgument(const Value& value) {
     case Value::Bytes:
         return value.literalBytes;
     case Value::Callback:
-        return value.callback || value.callbackChoice() ||
-               (value.closure && !value.closure->resources);
+        return value.callback ||
+               ((value.callbackChoice() || value.closure) && !value.resourceCallback());
     case Value::Aggregate:
     case Value::Result:
     case Value::Variant:
@@ -52,7 +52,7 @@ bool independentArgument(const Value& value) {
 
 bool localCapture(const Value& value) {
     if (independentArgument(value) || value.kind == Value::Cell || value.kind == Value::Buffer ||
-        value.closure)
+        value.closure || value.callbackChoice())
         return true;
     return (value.kind == Value::Aggregate || value.kind == Value::Result ||
             value.kind == Value::Variant) &&
@@ -415,7 +415,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     const auto& fn = *body->second;
     const auto& contract = fn.contract;
     bool resources = contract && (hasResourceBoundary(fn) || !contract->events.empty());
-    if (!contract || fn.requirements.contains("stack") || !contract->boundCleanups.empty() ||
+    if (!contract || fn.requirements.contains("stack") || !supportsPublishedOwners(fn) ||
         !contract->pendingCleanups.empty() ||
         (!resources && (!contract->cleanups.empty() || !contract->argumentCleanups.empty())))
         reject(loc, "cannot specialize a callback with local resource obligations");
@@ -467,7 +467,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
         // A callback may only be known at this call. Taking a consuming
         // receiver transfers its environment even on a skipped branch.
         auto receive = [&](this auto&& self, const Value& input, CallbackSlot slot) -> void {
-            if (input.closure && input.closure->resources) {
+            if (input.resourceCallback()) {
                 resources = true;
                 const auto* callbacks = contract->callbacks.get();
                 auto* caller = activeContract();
@@ -475,7 +475,7 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
                     reject(loc, "missing callback receiver contract");
                 auto use = caller->callbacks->use(callSite->valueId, slot, callbacks);
                 if (use.access.contains(CallbackAccess::Transfer) || !use.retained.empty() ||
-                    (use.calls && input.closure->consuming))
+                    (use.calls && input.consumingCallback()))
                     specializeHandoff(input, callSite->args[i], name, i + 1);
                 return;
             }

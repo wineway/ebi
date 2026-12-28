@@ -792,7 +792,7 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
             auto& joinedScope=publish ? outer : local;
             control->merges.clear();
             for (auto& [name, binding] : joinedScope.bindings) {
-                BindingMerge joined{binding.id};
+                BindingMerge joined{binding.id, {}, name};
                 for (size_t i = 0; i < exits.size(); ++i) {
                     auto found = exits[i].bindings.find(name);
                     if (found != exits[i].bindings.end() && found->second.id != binding.id)

@@ -4,6 +4,7 @@
 #include "ebi/layout.hpp"
 #include "ebi/updates.hpp"
 #include "continuation.hpp"
+#include "resource_specialization.hpp"
 #include "wait_callbacks.hpp"
 
 #include <llvm/ADT/StringExtras.h>
@@ -511,14 +512,17 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
                 return !plan.existing.empty() || !plan.forwarded.empty() || !plan.binding.empty();
             });
         });
-        if (unsupportedOperand || !c.boundCleanups.empty() ||
+        if (unsupportedOperand || !supportsPublishedOwners(function) ||
             (!c.pendingCleanups.empty() &&
              (callerSlot || (!buffer(payload) && !heapCell(payload)) ||
               !supportsPendingHandle(c, tagged))))
             reject(loc, "nested resource scopes need pending-cleanup support");
+        // Named selections retain their acquisitions in the scope's
+        // conditional owner list. An immediate discard would also drop
+        // the existing alternative unless it can exclude that edge.
         for (const auto& [_, plans] : c.cleanups)
             for (const auto& plan : plans)
-                if (!plan.existing.empty())
+                if (plan.immediate && !plan.existing.empty())
                     reject(loc, "conditional ownership requires an alias-aware cleanup");
         if (function.exported &&
             (resourceType(function.output) || std::ranges::any_of(function.inputs, resourceType)))
