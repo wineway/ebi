@@ -124,7 +124,7 @@ parse(S,Cap) ->
     case ebi_slice:length(S)<2 of
         true -> {error,header};
         false ->
-            {ok,H}=ebi_slice:at(S,0), {ok,L}=ebi_slice:at(S,1), N=H*256+L,
+            {ok,H}=ebi_slice:at(S,0), {ok,L}=ebi_slice:at(S,1), {ok,N}=ebi_num:checked(usize,H*256+L),
             case N>Cap of
                 true -> {error,limit};
                 false ->

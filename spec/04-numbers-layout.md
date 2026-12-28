@@ -36,7 +36,13 @@ product(P, Q) -> P * Q.
 
 For machine floating-point operands of the same format, each `+`, `-`, and `*` operation rounds to the nearest value at the specified precision, breaking ties toward the even significand. Preserve signed zero. A conversion between precisions or from an integer to a machine floating-point type must explicitly specify the destination precision. Converting the integer `16777217` to `f32` and `f64` yields floating-point values representing `16777216` and `16777217`, respectively. Reject nonfinite inputs at the boundary. A nonfinite arithmetic result raises `badarith`.
 
-Constant folding and both scalar and vector implementations must preserve rounding at each step. For example, `X * X + Y * Y` must retain separate rounding points for both multiplications and the addition. Contracting operations into a fused instruction or reordering a reduction must never change the result. A proof that depends on these rounding steps cannot treat floating-point numbers as real numbers. For numeric comparison, see [Equality rules](02-types.md).
+Constant folding and both scalar and vector implementations must preserve rounding at each step. For example, `X * X + Y * Y` must retain separate rounding points for both multiplications and the addition. Contracting operations into a fused instruction or reordering a reduction must never change the result. A proof that depends on these rounding steps cannot treat floating-point numbers as real numbers.
+
+### Numeric comparisons
+
+The two numeric arguments of `==`, `/=`, `<`, `=<`, `>` and `>=` require one comparison type. Check the declared numeric format independently of range inclusion. For example, `i32()` and `i64()` differ, as do `u64()` and `usize()` even on a 64-bit target. To compare an `i32()` with a `u64()`, explicitly convert both to `i128()`. To compare an `f32()` with an `f64()`, explicitly convert the former to `f64()`. Handle conversion failures before comparing.
+
+A direct literal can be typed by either operand position. For `X : u8()`, `X < 255` is valid and `256 > X` fails with `E_NUMERIC_RANGE` at the literal. For `F : f32()`, `F == 1.1` uses the binary32 rounding of the decimal spelling. `F == 1` is a type error. These rules do not change the widening of ordinary integer arithmetic or Ebi's exact comparisons. See [Observable equality](02-types.md#observable-equality).
 
 ## Native aggregates and representations
 

@@ -708,8 +708,12 @@ class Parser {
             return node(Op::Atom, tok.loc, tok.text);
         }
         switch (tok.kind) {
-        case TokenKind::Integer: take(); return node(Op::Int,tok.loc,tok.text);
-        case TokenKind::Float: take(); return node(Op::Float,tok.loc,tok.text);
+        case TokenKind::Integer: case TokenKind::Float: {
+            take();
+            auto literal=node(tok.kind==TokenKind::Integer ? Op::Int : Op::Float,tok.loc,tok.text);
+            literal->numericLiteral=true;
+            return literal;
+        }
         case TokenKind::Var: take(); return node(Op::Var,tok.loc,tok.text);
         case TokenKind::String:
             take();

@@ -12,7 +12,7 @@ The standard tests cover the frontend, LLVM, and native execution. They include 
 
 ## Core numeric semantics
 
-[`llvm_numeric_comparisons`](llvm_numeric_comparisons.py) compares native entries at O0–O3 to exact rational values. Its cases include both operand orders, integer limits, adjacent floats, signed zero, nested tuples, guard failure and operand evaluation order. Invalid nonfinite inputs must leave the result slot untouched.
+[`numeric_comparisons`](numeric_comparisons.py) checks type errors, contextual literals, guard refinements, checked interfaces and preservation of existing outputs after rejection. [`llvm_numeric_comparisons`](llvm_numeric_comparisons.py) exercises same-type comparisons, contextual literals, exact equality across types and explicit conversion at O0–O3. Cases include both operand orders, integer limits, adjacent floats, signed zero, nested tuples, guard failure and operand evaluation order. Invalid nonfinite inputs must leave the result slot untouched.
 
 ## Standalone execution
 

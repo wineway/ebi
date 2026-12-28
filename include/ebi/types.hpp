@@ -33,11 +33,16 @@ struct Type {
     // A union of heads records incompatible origins at a control-flow join.
     // Structural subtyping still compares their actual value domains.
     Ty application;
+    // Narrowing may produce an anonymous interval or a singleton. The
+    // original machine format still determines how this value compares.
+    Ty numericFormat;
 };
 Ty ty(K kind, std::string name = {}, Types args = {}, std::string module = {}, Loc loc = {});
 Ty withArgs(const Ty& type, Types args);
 Ty withLayout(const Ty& type, std::shared_ptr<const LayoutSpec> layout);
 Ty withApplication(const Ty& type, const Ty& application);
+Ty numericFormat(const Ty& type);
+Ty preserveNumericFormat(const Ty& source, const Ty& refined);
 Ty atom(const std::string& value);
 Ty integer(const mpz_class& value);
 Ty range(std::optional<mpz_class> lo, std::optional<mpz_class> hi);

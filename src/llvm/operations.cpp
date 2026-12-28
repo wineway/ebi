@@ -78,53 +78,6 @@ namespace {
 V* doubleValue(llvm::IRBuilder<>& b, V* x) {
     return x->getType()->isFloatTy() ? b.CreateFPExt(x, b.getDoubleTy()) : x;
 }
-
-struct Ordering {
-    V* less;
-    V* greater;
-};
-
-// Compare a wide integer with a finite binary64 value. Splitting the float
-// into its integral magnitude and a fractional flag avoids rounding the
-// integer and keeps every shift in range, even for subnormals and DBL_MAX.
-Ordering compareWide(llvm::IRBuilder<>& b, const Value& integer, V* floating) {
-    const unsigned width = std::max(64u, integer.width());
-    auto* type = b.getIntNTy(width);
-    auto* x = b.CreateIntCast(integer.data, type, integer.negative);
-    auto* negative = integer.negative ? b.CreateIsNeg(x) : b.getFalse();
-    auto* magnitude = b.CreateSelect(negative, b.CreateNeg(x), x);
-
-    constexpr uint64_t hidden = uint64_t{1} << 52;
-    constexpr unsigned bias = 1023;
-    auto* bits = b.CreateBitCast(floating, b.getInt64Ty());
-    auto* absolute = b.CreateAnd(bits, INT64_MAX);
-    auto* nonzero = b.CreateIsNotNull(absolute);
-    auto* belowZero = b.CreateAnd(nonzero, b.CreateIsNeg(bits));
-    auto* exponent = b.CreateLShr(absolute, 52);
-    auto* significand = b.CreateOr(b.CreateAnd(absolute, hidden - 1), hidden);
-    auto* unit = b.getInt64(bias + 52);
-    auto* large = b.CreateICmpUGE(exponent, unit);
-    auto* overflow = b.CreateICmpUGE(exponent, b.getInt64(bias + width));
-
-    // Below one, discard all 53 bits. This also handles subnormal values,
-    // whose missing leading bit cannot affect their integer part.
-    auto* right = b.CreateSelect(b.CreateICmpULT(exponent, b.getInt64(bias)), b.getInt64(53),
-                                 b.CreateSelect(large, b.getInt64(0), b.CreateSub(unit, exponent)));
-    auto* left = b.CreateSelect(b.CreateAnd(large, b.CreateNot(overflow)),
-                                b.CreateSub(exponent, unit), b.getInt64(0));
-    auto* truncated = b.CreateLShr(significand, right);
-    auto* fraction =
-        b.CreateAnd(nonzero, b.CreateICmpNE(b.CreateShl(truncated, right), significand));
-    auto* whole =
-        b.CreateShl(b.CreateZExtOrTrunc(truncated, type), b.CreateZExtOrTrunc(left, type));
-    auto* less =
-        b.CreateOr(overflow, b.CreateOr(b.CreateICmpULT(magnitude, whole),
-                                        b.CreateAnd(b.CreateICmpEQ(magnitude, whole), fraction)));
-    auto* greater = b.CreateAnd(b.CreateNot(overflow), b.CreateICmpUGT(magnitude, whole));
-    auto* differentSigns = b.CreateXor(negative, belowZero);
-    return {b.CreateSelect(differentSigns, negative, b.CreateSelect(negative, greater, less)),
-            b.CreateSelect(differentSigns, belowZero, b.CreateSelect(negative, less, greater))};
-}
 } // namespace
 
 V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, const Loc& loc) {
@@ -187,35 +140,14 @@ V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, c
         }
     }
     if (lhs.kind != rhs.kind) {
-        auto numeric = [](const Value& x) {
-            return x.kind == Value::Int || x.kind == Value::Float;
-        };
-        if (op == "=:=" || op == "=/=" || ((eq || ne) && !(numeric(lhs) && numeric(rhs))))
+        if (op == "=:=" || op == "=/=")
             return b.getInt1(ne);
-        if (!numeric(lhs) || !numeric(rhs))
-            reject(loc, "unsupported mixed comparison");
-        bool reverse = lhs.kind == Value::Float;
-        const auto& integer = reverse ? rhs : lhs;
-        auto* floating = doubleValue(b, reverse ? lhs.data : rhs.data);
-        // Every integer of this width is represented exactly by binary64.
-        if (integer.width() <= 53u + integer.negative) {
-            Value x{Value::Float, integer.negative ? b.CreateSIToFP(integer.data, b.getDoubleTy())
-                                                   : b.CreateUIToFP(integer.data, b.getDoubleTy())};
-            Value y{Value::Float, floating};
-            return reverse ? compare(op, y, x, loc) : compare(op, x, y, loc);
-        }
-        auto [less, greater] = compareWide(b, integer, floating);
-        if (reverse)
-            std::swap(less, greater);
-        if (eq || ne) {
-            auto* different = b.CreateOr(less, greater);
-            return ne ? different : b.CreateNot(different);
-        }
-        if (op == "<" || op == ">=")
-            return op == "<" ? less : b.CreateNot(less);
-        if (op == ">" || op == "=<")
-            return op == ">" ? greater : b.CreateNot(greater);
-        reject(loc, "unsupported comparison " + op);
+        if ((lhs.kind == Value::Int && rhs.kind == Value::Float) ||
+            (lhs.kind == Value::Float && rhs.kind == Value::Int))
+            reject(loc, "implicit integer/float comparison reached LLVM");
+        if (eq || ne)
+            return b.getInt1(ne);
+        reject(loc, "unsupported mixed comparison");
     }
     if (lhs.kind == Value::Bool || lhs.kind == Value::Atom || lhs.kind == Value::Process) {
         if (eq)
@@ -241,9 +173,12 @@ V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, c
         if (op == ">=")
             return sign ? b.CreateICmpSGE(x, y) : b.CreateICmpUGE(x, y);
     } else if (lhs.kind == Value::Float) {
-        if (lhs.data->getType() != rhs.data->getType())
+        if (lhs.data->getType() != rhs.data->getType()) {
+            if (op != "=:=" && op != "=/=")
+                reject(loc, "implicit float widening reached LLVM");
             return compare(op, {Value::Float, doubleValue(b, lhs.data)},
                            {Value::Float, doubleValue(b, rhs.data)}, loc);
+        }
         // Strict term equality distinguishes signed zeros. All inputs and
         // arithmetic results are finite, so bit equality is exact here.
         if (op == "=:=" || op == "=/=") {

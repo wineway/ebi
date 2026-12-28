@@ -68,6 +68,9 @@ struct Expr {
     std::optional<Loc> stack, gc;
     // Preserve the placement spelling for target diagnostics only.
     bool explicitAllocation{};
+    // Computed constants (e.g. a layout query) also use Op::Int. Only a
+    // literal written in source can take a type from a comparison.
+    bool numericLiteral{};
     // Keep the expected domain when a record field or generated callback
     // moves out of the expression that originally supplied the context.
     Ty sourceConstraint, layoutQuery;

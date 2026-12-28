@@ -260,9 +260,10 @@ def correlated_paths():
     run_check(alloc + "R=catch begin ok=ebi_mem:write(B,2,<<0>>),ok end, "
               "case R of ok->" + read + "; _->ok end")
     run_check(alloc + "R=catch erlang:throw(safe), case R of safe->ok; _->" + read + " end")
-    for condition in ("<<1>> =:= <<1>>", "1 == 1.0", "<<1>> =/= <<2>>"):
+    for condition in ("<<1>> =:= <<1>>", "1.0 == 1.0", "<<1>> =/= <<2>>",
+                      "0.0 == -0.0", "-0.0 =/= 0.0", "1 =/= 1.0"):
         run_check(alloc + f"case {condition} of true->ok; false->{read} end")
-    for condition in ("<<1>> =:= <<2>>", "1 =:= 1.0"):
+    for condition in ("<<1>> =:= <<2>>", "1 =:= 1.0", "0.0 =:= -0.0", "0.0 /= -0.0"):
         run_check(alloc + f"case {condition} of true->ok; false->{read} end", bad=gap)
 
     whole = "{ok,_}=ebi_mem:read(B,0,2),ok"

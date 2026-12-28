@@ -2,6 +2,8 @@
 
 #include "initialization_ranges.hpp"
 
+#include <cstdint>
+
 namespace ebi::initialization {
 // The ownership pass assigns resource IDs within a function. Distinguish
 // invocations too, so independent results from one factory never alias.
@@ -11,7 +13,8 @@ struct Value {
     enum Kind { Unknown, Integer, Float, Bytes, Atom, Tuple, Handle, Callback } kind{Unknown};
     Extent size;
     std::string name;
-    double number{};
+    // Exact equality and state joins must distinguish the two signed zeros.
+    uint64_t floatBits{};
     std::optional<std::string> bytes;
     std::vector<Value> fields;
     Owner owner{};

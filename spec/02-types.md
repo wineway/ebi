@@ -53,19 +53,33 @@ In a `maybe` block, the success branch of `P ?= E` narrows values as an ordinary
 
 ## Observable equality
 
-Comparisons use Ebi’s observable values, numeric categories, tags, and **every level of tuple nesting**. Differences in internal representation must preserve the comparison result. The operator `==` follows Erlang’s loose numeric comparison, and `=:=` tests exact equality. Values of different static types can compare equal.
+Comparisons use Ebi’s observable values, numeric categories, tags, and **every level of tuple nesting**. Differences in internal representation must preserve the comparison result. Values of different static types can compare equal.
+
+For `==`, `/=`, `<`, `=<`, `>` and `>=`, **both numeric operands must have the same comparison type**. Reject incompatible operands with `E_NUMERIC_COMPARISON` at the operator, before constant folding or code generation. This rule applies in expressions and guards. Apply it recursively to corresponding tuple fields, list elements and values at matching map keys. Only tuples of equal arity have corresponding fields. Map keys retain exact identity. Where a computed key may coincide with another key, check the possible values at that key without assuming the key is present.
+
+- Each machine integer format and each machine floating-point format is a distinct comparison type. Equal bit widths, equal ranges and lossless widening do not permit implicit conversion. Type aliases for the same format are interchangeable. A guard that narrows a machine integer's range preserves its format.
+- Ordinary integer ranges and dependent integer bounds refine `integer()`. They do not select a machine format. Ordinary `float()` is distinct from the machine formats. Narrow a union such as `number()` before comparing if its alternatives would require different comparison types. An open type that may contain numbers must supply enough evidence to determine one numeric comparison type.
+- A numeric literal, optionally signed, can take the other operand's type within its own numeric category. An integer literal must fit the target format. A decimal literal rounds directly to the selected precision. An integer literal and a decimal literal never supply each other's type. A literal bound to a variable is already typed. It cannot be reinterpreted by a later comparison. A previously typed value requires an explicit conversion to change format. See [Numeric comparisons](04-numbers-layout.md#numeric-comparisons).
+
+Numeric equality identifies the two floating-point zeros. Ebi's separate exact equality (`=:=`) compares observable values across types. It distinguishes the two signed zeros as well as integers from floats. Different storage formats alone do not distinguish equal values. Exact inequality (`=/=`) gives the opposite result. Even when the result is statically known, evaluate both operands from left to right and preserve failures, effects and cleanup.
 
 | Expression or input | Result or requirement |
 |---|---|
-| `1 == 1.0`, `1 =:= 1.0` | `true` and `false`, respectively |
-| `9007199254740993 > 9007199254740992.0` | `true`. Rounding the integer to binary64 first would lose the difference |
+| `1 == 1.0`, `1.0 /= 1` | Reject with `E_NUMERIC_COMPARISON` |
+| `9007199254740993 > 9007199254740992.0` | Reject. An explicit binary64 conversion could round away the difference |
+| `1 =:= 1.0`, `1 =/= 1.0` | `false` and `true`, respectively |
+| `X < Y` with `X : i32()` and `Y : u64()` | Reject with `E_NUMERIC_COMPARISON` |
+| `X == Y` with `X : f32()` and `Y : f64()` | Reject with `E_NUMERIC_COMPARISON` |
+| `X == Y` with `X : byte()` and `Y : u8()` | Reject. Only `u8()` fixes a machine format |
+| `X >= 0` with `X : i32()`, `1.5 == Y` with `Y : f32()` | Accepted. Each literal has a unique compatible type |
+| `1.5` in `f32()` compared with `1.5` in `f64()` using `=:=` | `true` |
+| `0.0 == -0.0`, `0.0 =:= -0.0` | `true` and `false`, respectively |
 | Exact comparison of the integer 1 in `byte()` and `u8()` | `true`. The ABI format adds no observable runtime tag |
 | `{1} =:= 1` | `false`. A one-field tuple retains its tuple boundary |
 | `{1,2,3} =:= {1,{2,3}}` | `false`. The outer tuples have different field counts |
 | `{1,{2,3}} =:= {1,{2,3}}` | `true`. Compare fields of matching shapes at each level |
+| `{ok,{1}} == {ok,{1.0}}` | Reject with `E_NUMERIC_COMPARISON` |
 | `left() =:= right()` with provably disjoint shapes | The result is known to be false. Evaluate in order, preserving any earlier exception, effects, and cleanup |
-
-For `==`, `/=`, `<`, `=<`, `>` and `>=`, compare the mathematical integer to the exact value of the finite floating-point operand. Neither operand undergoes a lossy conversion for comparison. Compare floating-point values in different formats at a precision that preserves both operands. Exact equality distinguishes integers from floats and distinguishes the two floating-point zeros. The widths of two floating-point operands alone do not distinguish them. The same rules apply in guards and when comparing matching fields of tuples.
 
 Construction, matching, projection, and comparison must all use the same shape. The proof model must also distinguish empty, one-field, flat, and nested tuples. If it cannot represent a comparison faithfully, the compiler must reject proofs that depend on it. See [Proofs and erasure](09-proof-erasure.md).
 

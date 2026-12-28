@@ -16,7 +16,7 @@ Ty withArgs(const Ty& t, Types args) {
     if (args == t->args)
         return t;
     return std::make_shared<const Type>(t->kind,t->name,std::move(args),t->module,t->loc,
-                                        t->layout,t->application);
+                                        t->layout,t->application,t->numericFormat);
 }
 
 Ty withLayout(const Ty& t, std::shared_ptr<const LayoutSpec> layout) {
@@ -33,13 +33,49 @@ Ty withLayout(const Ty& t, std::shared_ptr<const LayoutSpec> layout) {
         layout=std::move(applied);
     }
     return std::make_shared<const Type>(t->kind,t->name,t->args,t->module,t->loc,
-                                        std::move(layout),t->application);
+                                        std::move(layout),t->application,t->numericFormat);
 }
 
 Ty withApplication(const Ty& t,const Ty& application) {
     if (application==t->application) return t;
     return std::make_shared<const Type>(t->kind,t->name,t->args,t->module,t->loc,
-                                        t->layout,application);
+                                        t->layout,application,t->numericFormat);
+}
+
+Ty numericFormat(const Ty& t) {
+    if (t->numericFormat) return t->numericFormat;
+    if ((t->kind==K::Range || t->kind==K::Float) && t->module=="ebi") return t;
+    return {};
+}
+
+Ty preserveNumericFormat(const Ty& source,const Ty& refined) {
+    if (source==refined || (!simpleInt(source) && source->kind!=K::Float &&
+                            source->kind!=K::Union)) return refined;
+    if (refined->kind==K::Union) {
+        Types arms;
+        for (auto& arm : refined->args)
+            arms.push_back(preserveNumericFormat(source,arm));
+        return unionOf(std::move(arms));
+    }
+    if (!simpleInt(refined) && refined->kind!=K::Float) return refined;
+    if (source->kind==K::Union) {
+        // Exact tests can establish a value shared by several machine
+        // formats. They cannot choose a representation for that value.
+        Types arms;
+        for (auto& arm : source->args)
+            arms.push_back(preserveNumericFormat(arm,meet(arm,refined)));
+        return unionOf(std::move(arms));
+    }
+    // Matching an already bound ordinary value against a machine value
+    // restricts its domain, but cannot give it the other binding's format.
+    if (source->kind==K::Float && refined->kind==K::Float) return source;
+    if (!simpleInt(source) || !simpleInt(refined)) return refined;
+    auto format=numericFormat(source);
+    if (format==numericFormat(refined)) return refined;
+    if (!format) return range(lower(refined),upper(refined));
+    auto copy=std::make_shared<Type>(*refined);
+    copy->numericFormat=format;
+    return copy;
 }
 
 Ty atom(const std::string& name) { return ty(K::Literal, name); }
@@ -467,9 +503,31 @@ bool preservesRecords(const Ty& actual, const Ty& required) {
 }
 
 namespace {
+// A range inclusion is not a conversion. Preserve alternatives whose
+// numeric formats would still have to be checked after a join or projection.
+bool sameNumericFormats(const Ty& a,const Ty& b) {
+    if (a==b) return true;
+    if ((simpleInt(a) && simpleInt(b)) || (a->kind==K::Float && b->kind==K::Float))
+        return equal(numericFormat(a),numericFormat(b));
+    if (a->kind==K::Cons && b->kind==K::List)
+        return sameNumericFormats(a->args[0],b->args[0]) && sameNumericFormats(a->args[1],b);
+    if (a->kind==K::Map && b->kind==K::Map) {
+        for (auto& x : a->args)
+            for (auto& y : b->args)
+                if (equal(x->args[0],y->args[0]) &&
+                    !sameNumericFormats(x->args[1],y->args[1])) return false;
+        return true;
+    }
+    if (a->kind!=b->kind || a->args.size()!=b->args.size()) return true;
+    for (size_t i=0;i<a->args.size();++i)
+        if (!sameNumericFormats(a->args[i],b->args[i])) return false;
+    return true;
+}
+
 // Domain containment alone cannot remove a shorter lifetime on one arm.
 // Keep differing local paths until a projection or a checked use sees them.
 bool coveredBy(const Ty& a,const Ty& b) {
+    if (!sameNumericFormats(a,b)) return false;
     // base(fin(N)) and base(fin(M)) both denote non-negative integers.
     // This is a representation fact. Removing a branch would change the
     // domain that a declaration assumes and a caller must prove. Recurse

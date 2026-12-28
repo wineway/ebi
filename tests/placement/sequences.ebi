@@ -28,7 +28,7 @@ single(Data) ->
 empty(Data) ->
     ebi_vector:sum(ebi_array:filter(fun above_nine/1, ebi_array:map(fun square/1, Data))).
 
--spec captures(array(4,u8()), u8(), u16()) -> u32().
+-spec captures(array(4,u8()), u8(), 0..65535) -> u32().
 captures(Data, Delta, Cut) ->
     Raised = ebi_array:map(fun(X) -> X + Delta end, Data),
     Kept = ebi_array:filter(fun(X) -> X > Cut end, Raised),

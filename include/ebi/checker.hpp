@@ -135,6 +135,7 @@ class Checker {
     Ty builtin(const Node& e, Env& env, Ty hint);
     Ty heapBuiltin(const Node& e, Env& env, const Ty& hint);
     Ty arrayBuiltin(const Node& e, Env& env, const Ty& hint);
+    void checkComparison(const Node& e, const Ty& lhs, const Ty& rhs, const Env& env);
     Ty operation(const Node& e, Env& env, const Ty& hint);
     Ty infer(const Node& e, Env& env, Ty hint = {});
     Ty inferNode(const Node& e, Env& env, Ty hint);

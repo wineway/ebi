@@ -40,11 +40,26 @@ Integer-to-floating-point conversion determines rounding directly from the origi
 - Guards use short-circuit evaluation in source order. An arithmetic error fails only the current guard sequence, so other sequences or clauses can still be tried. Exceptions in function bodies and branches propagate normally. If a target cannot preserve evaluation order, rounding at each step, or exception semantics, it must reject the build.
 - Checked conversions can appear in runtime expressions in both ordinary and pure functions. Ebi's current Rocq translation lacks a model of floating-point arithmetic and rejects proofs that depend on those results.
 
-## Comparing integers and floats
+## Comparing numbers
 
-A comparison preserves the original values. For example, `9007199254740993 > 9007199254740992.0` is true. Converting the integer to binary64 first would round it down and change the answer. The native backend handles both operand orders, including fractions, subnormal values, and 128-bit integers.
+Numeric operands of `==`, `/=`, `<`, `=<`, `>` and `>=` must have the same comparison type. `1 == 1.0`, `i32()` against `u64()`, and `f32()` against `f64()` all fail with `E_NUMERIC_COMPARISON`. Ordinary integer ranges such as `byte()` refine `integer()`. A machine format such as `u8()` is a distinct type even when the ranges agree.
 
-`1 == 1.0` is true and `1 =:= 1.0` is false. Two floats with the same value compare exactly equal across formats, except that `=:=` distinguishes positive and negative zero. The same [rules](../spec/02-types.md#observable-equality) apply in guards and to corresponding tuple fields. Both operands are evaluated from left to right even when their static types settle exact equality.
+A direct literal can take a type from the other operand. If `X` is `u8()`, `X < 255` type-checks and `X < 256` fails. If `F` is `f32()`, `1.1 == F` rounds the literal directly to binary32. Binding `N = 1.1` first gives `N` its own type, so `N == F` requires an explicit conversion. Narrow `number()` with `is_integer/1` or `is_float/1` before comparing it with a literal.
+
+Use `ebi_num:checked/2` to choose a common type and handle conversion failure. For example, `i128()` can represent every `i32()` and `u64()` value. Converting an integer to a floating-point format can round it, as in this example.
+
+```erlang
+-spec rounded_equal(i64(), f64()) -> boolean().
+rounded_equal(X, Y) ->
+    case ebi_num:checked(f64, X) of
+        {ok, F} -> F == Y;
+        {error, overflow} -> false
+    end.
+```
+
+`rounded_equal(9007199254740993, 9007199254740992.0)` returns `true` because the conversion rounds the integer down. Writing `9007199254740993 > 9007199254740992.0` directly would fail type checking.
+
+Use `=:=` and `=/=` to include the numeric category in the comparison. `1 =:= 1.0` is `false` and `1 =/= 1.0` is `true`. Exact equality distinguishes the two floating-point zeros, while `==` treats them as equal. Two equal nonzero floats compare exactly equal across formats. The same [rules](../spec/02-types.md#observable-equality) apply in guards and to corresponding tuple fields. Both operands are evaluated from left to right even when their static types settle exact equality.
 
 <a id="native-numbers"></a>
 
@@ -78,4 +93,4 @@ Each directory contains `numeric.o`, `numeric.abi.json`, and two IR files. Inspe
 
 The host allocates the result slot according to the ABI report from the same build and calls the symbol using the parameter formats listed in `entries`. Expect `byte_value(255)` to return `status.ok` with the single byte `ff`. For `byte_value(256)`, expect `atoms.overflow` and leave the result slot unread. For `multiply_add/3`, nonfinite input gives `status.nonfinite`. Arithmetic overflow with finite inputs gives `status.badarith`.
 
-After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|llvm_numeric_comparisons|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [mixed comparisons](../tests/llvm_numeric_comparisons.py), and [native arithmetic and IR checks](../tests/llvm_aot.py).
+After building with the `clang` preset, run `ctest --preset clang -R '^(numbers|number_ranges|numeric_comparisons|llvm_numeric_comparisons|llvm_aot)$'` to repeat the [numeric tests](../tests/numbers.py), [integer range checks](../tests/number_ranges.cpp), [type errors and literal inference](../tests/numeric_comparisons.py), [native comparisons](../tests/llvm_numeric_comparisons.py), and [native arithmetic and IR checks](../tests/llvm_aot.py).

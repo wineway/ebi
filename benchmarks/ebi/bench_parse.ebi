@@ -10,7 +10,7 @@ parse(Input, Cap) ->
         false ->
             {ok, High} = ebi_slice:at(Input, 0),
             {ok, Low} = ebi_slice:at(Input, 1),
-            Count = High * 256 + Low,
+            {ok, Count} = ebi_num:checked(usize, High * 256 + Low),
             case Count > Cap of
                 true -> {error, limit};
                 false ->

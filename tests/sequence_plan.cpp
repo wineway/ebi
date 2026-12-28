@@ -91,7 +91,7 @@ multi_map(A) ->
 multi_filter(A) ->
     M=ebi_array:map(fun amplify/1,A), V=ebi_array:filter(fun keep/1,M),
     S=ebi_vector:sum(V), {S,ebi_vector:length(V)}.
--spec closed(array(4,u8()),u8()) -> u32().
+-spec closed(array(4,u8()),byte()) -> u32().
 closed(A,K) -> ebi_vector:sum(ebi_array:filter(fun(X) -> X > K end,ebi_array:map(fun amplify/1,A))).
 -spec captured(array(4,u8()),u8()) -> u32().
 captured(A,K) -> ebi_vector:sum(ebi_array:filter(fun keep/1,ebi_array:map(fun(X) -> X+K end,A))).

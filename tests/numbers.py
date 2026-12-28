@@ -155,7 +155,7 @@ wide_intermediate(X) -> (X * 2) div 2.
 unsigned(X) -> ebi_num:checked(u8, X).
 -spec main() -> tuple().
 main() -> {add(4294967295,4294967295), product(18446744073709551615,4294967295),
-           -128 div -1, -13 rem 10, 0 - 1, 1 == 1.0, 1 =:= 1.0,
+           -128 div -1, -13 rem 10, 0 - 1, 1.0 == 1.0, 1 =:= 1.0,
            (1 bsl 256) + 1, mask(-1) =:= guard(255)}.
 """
 

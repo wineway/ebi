@@ -38,7 +38,7 @@ retained(Data, _, I) ->
 -spec squared(array(N,u8()), ebi:val(N,0..4096), integer()) -> {ok,u16()} | {error,bounds}.
 squared(Data, _, I) -> ebi_array:at(ebi_array:map(fun square/1, Data), I).
 
--spec captured(array(N,u8()), ebi:val(N,0..4096), u16()) -> u32().
+-spec captured(array(N,u8()), ebi:val(N,0..4096), 0..65535) -> u32().
 captured(Data, _, Cut) ->
     Mapped = ebi_array:map(fun square/1, Data),
     Kept = ebi_array:filter(fun(X) -> X > Cut end, Mapped),

@@ -2,6 +2,7 @@
 
 #include "ebi/numbers.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 
@@ -10,9 +11,11 @@ Value Value::literal(const Node& node) {
     if (node->op == Op::Float) {
         Value value;
         // floatLiteral has already rounded f32 spellings in the checker.
-        value.number = std::strtod(node->text.c_str(), nullptr);
-        if (std::isfinite(value.number))
+        const auto number = std::strtod(node->text.c_str(), nullptr);
+        if (std::isfinite(number)) {
             value.kind = Float;
+            value.floatBits = std::bit_cast<uint64_t>(number);
+        }
         return value;
     }
     Value value = scalar(Extent::known(literalBytes(node)), Bytes);
@@ -155,17 +158,20 @@ Match compare(const Value& a, const Value& b, bool strict) {
         return Match::Yes;
     if (a.kind == Value::Unknown || b.kind == Value::Unknown)
         return Match::Maybe;
-    if (!strict && a.kind == Value::Float && b.kind == Value::Integer)
-        return compare(b, a, false);
-    if (!strict && a.kind == Value::Integer && b.kind == Value::Float) {
-        if (auto n = a.size.exact())
-            return mpz_cmp_d(n->get_mpz_t(), b.number) == 0 ? Match::Yes : Match::No;
-        return Match::Maybe;
-    }
-    if (a.kind != b.kind)
+    if (a.kind != b.kind) {
+        // An opaque value may only reveal its category during analysis.
+        // Never use an implicit numeric conversion to discard a path.
+        if (!strict && ((a.kind == Value::Float && b.kind == Value::Integer) ||
+                        (a.kind == Value::Integer && b.kind == Value::Float)))
+            return Match::Maybe;
         return Match::No;
-    if (a.kind == Value::Float)
-        return a.number == b.number ? Match::Yes : Match::No;
+    }
+    if (a.kind == Value::Float) {
+        bool same = strict
+                        ? a.floatBits == b.floatBits
+                        : std::bit_cast<double>(a.floatBits) == std::bit_cast<double>(b.floatBits);
+        return same ? Match::Yes : Match::No;
+    }
     if (a.kind == Value::Bytes && a.bytes && b.bytes)
         return *a.bytes == *b.bytes ? Match::Yes : Match::No;
     if (a.kind == Value::Atom)
@@ -285,6 +291,12 @@ Value scalarOp(const Node& x, const Values& args) {
     auto& op = x->text;
     if (args.size() == 1 && op == "not" && args[0].kind == Value::Atom)
         return Value::atom(args[0].name == "true" ? "false" : "true");
+    if (args.size() == 1 && args[0].kind == Value::Float && (op == "-" || op == "+")) {
+        auto result = args[0];
+        if (op == "-")
+            result.floatBits = std::bit_cast<uint64_t>(-std::bit_cast<double>(result.floatBits));
+        return result;
+    }
     if (args.size() == 1 && args[0].kind == Value::Integer && args[0].size.exact() &&
         (op == "-" || op == "+" || op == "bnot"))
         return Value::fromType(integerResult(op, integer(*args[0].size.lo)));

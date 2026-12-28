@@ -31,12 +31,16 @@ Ty patternField(const Ty& input,size_t i) {
 
 namespace {
 // Pattern intersection can rebuild a product from its narrowed fields.
-// Keep the subject's record declaration only when all matching arms agree.
-Ty patternRecords(const Ty& subject,const Ty& matched) {
-    if (subject==matched || !hasNativeRecord(subject)) return matched;
+// Keep the subject's format and preserve records when all matching arms agree.
+Ty patternTypes(const Ty& subject,const Ty& matched) {
+    if (subject==matched) return matched;
+    if (simpleInt(subject) || simpleInt(matched) || subject->kind==K::Float ||
+        matched->kind==K::Float) return preserveNumericFormat(subject,matched);
+    if (!hasNativeRecord(subject) && !contains(subject,K::Range) && !contains(subject,K::Float))
+        return matched;
     if (matched->kind==K::Union) {
         Types arms;
-        for (auto& arm : matched->args) arms.push_back(patternRecords(subject,arm));
+        for (auto& arm : matched->args) arms.push_back(patternTypes(subject,arm));
         return withArgs(matched,std::move(arms));
     }
     if (matched->kind==K::Map) {
@@ -45,7 +49,7 @@ Ty patternRecords(const Ty& subject,const Ty& matched) {
             auto key=field->args[0];
             if (field->name!=":=" || (key->kind!=K::Literal && key->kind!=K::Integer)) continue;
             if (auto input=requiredMapField(subject,key))
-                field=withArgs(field,{key,patternRecords(input,field->args[1])});
+                field=withArgs(field,{key,patternTypes(input,field->args[1])});
         }
         return withArgs(matched,std::move(fields));
     }
@@ -54,17 +58,20 @@ Ty patternRecords(const Ty& subject,const Ty& matched) {
         Ty common;
         for (auto& arm : source->args) {
             if (meet(arm,matched)->kind==K::Bottom) continue;
-            auto candidate=patternRecords(arm,matched);
+            auto candidate=patternTypes(arm,matched);
             if (common && !equal(common,candidate)) return matched;
             common=candidate;
         }
         return common ? common : matched;
     }
-    if ((source->kind!=K::Product && source->kind!=K::Cons) ||
+    if (source->kind==K::List && matched->kind==K::Cons)
+        return withArgs(matched,{patternTypes(source->args[0],matched->args[0]),
+                                 patternTypes(source,matched->args[1])});
+    if ((source->kind!=K::Product && source->kind!=K::Cons && source->kind!=K::List) ||
         source->kind!=matched->kind || source->args.size()!=matched->args.size()) return matched;
     auto fields=matched->args;
     for (size_t i=0;i<fields.size();++i)
-        fields[i]=patternRecords(source->args[i],fields[i]);
+        fields[i]=patternTypes(source->args[i],fields[i]);
     bool record=source->layout && source->layout->key.second==-1 && source->layout->mode=="native";
     return withArgs(record ? source : matched,std::move(fields));
 }
@@ -249,7 +256,7 @@ void Checker::bind(const Node& pat,Ty t,Env& env,bool& linear,bool erased,Origin
                 pat->type=prev.type;
                 return;
             }
-            prev.type=meet(prev.type,t);
+            prev.type=patternTypes(prev.type,meet(prev.type,t));
             if (prev.type->kind==K::Bottom)
                 fail(pat->loc,"incompatible repeated pattern variable "+pat->text);
             pat->binding=prev.id;
@@ -479,7 +486,7 @@ bool Checker::narrow(const Node& e,Env& env,bool truth) {
             solutions[orig->name]=ty(K::Any);
             orig=ty(K::Any);
         }
-        b.type=positive ? meet(orig,t) : subtract(orig,t);
+        b.type=preserveNumericFormat(orig,positive ? meet(orig,t) : subtract(orig,t));
         if (b.type->kind==K::Bottom) env.reachable=false;
         if (b.type->kind==K::Integer && b.value && b.value->kind!=K::Integer &&
             subtype(b.type,natural())) {
@@ -612,7 +619,7 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
             bool widened=scopedMatch(control) && cs.size()==2 &&
                          inputs[i]!=control->args.front()->type;
             if (widened && &c==&cs.back()) t=control->args.front()->type;
-            if (!widened) t=patternRecords(inputs[i],t);
+            if (!widened) t=patternTypes(inputs[i],t);
             bind(p,t,start,linear,false,origin,scopedMatch(control));
             // Only the generated alias shares the ?= site. User aliases
             // in a continuing block keep the narrower successful pattern.
@@ -625,7 +632,7 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
                 rememberAggregate(c.patterns[i],control->args.front(),start);
         }
         for (size_t i=0;i<guardVars.size();++i)
-            start.bindings.at(guardVars[i]).type=patternField(matched,i);
+            start.bindings.at(guardVars[i]).type=patternTypes(space[i],patternField(matched,i));
         std::vector<Env> choices;
         auto cover=[&](const Env& branch) {
             if (!linear || !branch.reachable) return;

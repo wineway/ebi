@@ -1028,9 +1028,11 @@ Ty Checker::operation(const Node& e,Env& env,const Ty& hint) {
         require(y,rhs,boolean(),right);
         return boolean();
     }
-    if (op=="==" || op=="=:=" || op=="/=" || op=="=/=" || op=="<" || op==">" ||
-        op=="=<" || op==">=")
+    if (op=="=:=" || op=="=/=") return boolean();
+    if (op=="==" || op=="/=" || op=="<" || op==">" || op=="=<" || op==">=") {
+        checkComparison(e,zonk(lhs),zonk(rhs),right);
         return boolean();
+    }
     if (op=="++" || op=="--") {
         auto anyList=list(ty(K::Any));
         require(x,lhs,anyList,env);
@@ -1358,8 +1360,13 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
             fields.push_back(infer(xs[i],env,expected));
         }
         if (e->sourceConstraint && hint && hint->kind==K::Product &&
-            hint->name.starts_with('#') && e->text==hint->name)
+            hint->name.starts_with('#') && e->text==hint->name) {
+            // Field projection retains the declared format even if the
+            // constructor established a singleton or a narrower interval.
+            for (size_t i=1;i<fields.size();++i)
+                fields[i]=preserveNumericFormat(hint->args[i],fields[i]);
             return withArgs(hint,std::move(fields));
+        }
         return ty(K::Product,{},fields);
     }
     case Op::Map: {

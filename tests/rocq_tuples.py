@@ -140,7 +140,7 @@ def reject(root):
         ("{take(0, ebi:auto())} =:= {{1, 2}}", "ebi:lt(0,N)", "ebi:auto()", "E_PROOF"),
         ("{{1, 2}} =:= {take(0, ebi:refl())}", "ebi:eq(1,N)", "ebi:refl()", "E_REFL"),
         ("1 =:= {case 1 rem 0 of _ -> 1 end}", "ebi:lt(0,N)", "rem", "E_DIV_ZERO"),
-        ("{1.0} == {1}", "ebi:lt(0,N)", "{1.0}", "E_ROCQ_UNSUPPORTED"),
+        ("{1.0} =:= {1}", "ebi:lt(0,N)", "{1.0}", "E_ROCQ_UNSUPPORTED"),
     ):
         body = f"entry() -> {expr}."
         (root / "rejected.ebi").write_text(f"""-module(rejected).
