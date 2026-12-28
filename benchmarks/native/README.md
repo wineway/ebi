@@ -84,7 +84,7 @@ python3 -B benchmarks/native/dispatch.py --ebi build/native/ebi \
 
 Each paired round uses fresh processes, randomized profile order and identical input hashes and call counts across profiles. Inspect `dispatch.json` and the linked assembly to distinguish generated variants from the selected tier. The short calls always use the baseline path. `--smoke` checks the workload with two rounds. The standard run uses 16 rounds. Keep the input size, object size and first-call cost with the steady-state measurements.
 
-[The PGO driver](pgo/README.md) compares a separate two-module workload with and without training across ordinary, ThinLTO and full LTO builds. Use its disjoint training and evaluation data. CPU dispatch and profile training currently run as separate experiments.
+[The PGO driver](pgo/README.md) compares ordinary, ThinLTO and full LTO builds with and without training. Its default workload uses two scalar entries. Add [`--dispatch`](pgo/README.md#cpu-dispatch) to measure a dispatched slice reduction followed by a cross-module call. Both workloads reserve separate inputs for training and evaluation.
 
 ## Direct and converted order calls
 

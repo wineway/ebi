@@ -11,14 +11,31 @@ import re
 import shutil
 from statistics import median
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
-SOURCES = (HERE / "shipment.ebi", HERE / "freight.ebi")
-HOST = HERE / "measure.cpp"
-QUOTE = "ebi_8_shipment_quote_2"
-FEE = "ebi_7_freight_fee_2"
+sys.path.insert(0, str(HERE.parent))
+import dispatch
+
+
+class Program(NamedTuple):
+    sources: tuple[Path, Path]
+    host: Path
+    entry: str
+    peer: str
+    extra_exports: tuple[str, ...] = ()
+
+
+SCALAR = Program((HERE / "shipment.ebi", HERE / "freight.ebi"), HERE / "measure.cpp",
+                 "ebi_8_shipment_quote_2", "ebi_7_freight_fee_2")
+FIXTURES = HERE.parents[2] / "tests/llvm_lto_dispatch"
+CHARGE = Program((FIXTURES / "wide.ebi", FIXTURES / "peer.ebi"), dispatch.HOST,
+                 "ebi_4_wide_charge_1", "ebi_4_peer_cost_1", ("ebi_4_peer_round_step_3",))
+FOLD = "ebi_4_wide_fold_3"
+QUERY = "ebi_cpu_v1_4_wide"
 MODES = ("ordinary", "thin", "full")
 TRAIN_SEED, EVALUATE_SEED, ORDER_SEED = 70781, 311021, 9791
 
@@ -56,77 +73,101 @@ def machine(args):
             "governor": governor.read_text().strip() if governor.is_file() else None}
 
 
-def objects(work, mode, stage, indexed):
-    abis = [json.loads((work / f"{p.stem}.abi.json").read_bytes()) for p in SOURCES]
+def objects(work, mode, stage, indexed, program):
+    sources = program.sources
+    abis = [json.loads((work / f"{p.stem}.abi.json").read_bytes()) for p in sources]
     lto, profile = abis[0].get("lto"), abis[0].get("profile")
-    for source, abi, symbol in zip(SOURCES, abis, (QUOTE, FEE)):
+    public = ({program.entry}, {program.peer, *program.extra_exports})
+    for source, abi, symbols in zip(sources, abis, public):
         opt = json.loads((work / f"{source.stem}.opt.json").read_bytes())
-        exports = [e["symbol"] for e in abi["entries"] if e["visibility"] == "external"]
-        if (exports != [symbol] or abi["optimization"] != 3 or abi["cpu"] != "x86-64" or
+        exports = {e["symbol"] for e in abi["entries"] if e["visibility"] == "external"}
+        if (exports != symbols or abi["optimization"] != 3 or abi["cpu"] != "x86-64" or
                 abi["target"] != "x86_64-unknown-linux-gnu" or abi.get("lto") != lto or
-                abi.get("profile") != profile or opt.get("profile") != profile):
+                abi.get("profile") != profile or opt.get("profile") != profile or
+                abi.get("cpu_dispatch") != opt.get("cpu_dispatch")):
             raise ValueError(f"inconsistent reports in {work}")
+    routing = abis[0].get("cpu_dispatch")
+    if program is CHARGE:
+        variants = {tier: f"{FOLD}.{tier}" for tier in dispatch.TIERS}
+        proofs = [r["length_limit"] for r in abis[0]["loop_versions"]
+                  if r["applied"] and r["symbol"] == FOLD]
+        if (not routing or routing["selector"] != QUERY or routing["limit"] != "avx512" or
+                routing["minimum_length"] != 64 or proofs != [4294967297] or
+                routing["kernels"] != [{"symbol": FOLD, **variants}] or
+                abis[1].get("cpu_dispatch") or (lto and lto["selectors"] != [QUERY])):
+            raise ValueError(f"unexpected reduction dispatch in {work}")
     if (stage != "plain") != bool(profile):
         raise ValueError(f"unexpected profile stage in {work}")
     if profile:
         digest = artifact(indexed)["sha256"] if stage == "use" else None
         if (profile["mode"] != stage or profile["pipeline"] != mode or not profile["functions"] or
-                not re.fullmatch("[a-f0-9]{64}", profile["identity"]) or profile["sha256"] != digest):
+                not re.fullmatch("[a-f0-9]{64}", profile["identity"]) or
+                profile["sha256"] != digest):
             raise ValueError(f"profile mismatch in {work}")
         if stage == "use":
             # Ordinary builds can execute a private copy of fee inside shipment.
             observed = {f["symbol"] for f in profile["functions"] if f["observed"]}
-            if not {QUOTE, FEE} <= observed:
+            if not {program.entry, program.peer} <= observed:
                 raise ValueError(f"missing profile observations in {work}")
 
     if mode == "ordinary":
         if lto:
             raise ValueError(f"unexpected LTO in {work}")
-        paths = sorted(work / f"{p.stem}.o" for p in SOURCES)
+        paths = sorted(work / f"{p.stem}.o" for p in sources)
     else:
-        modules = SOURCES[:1] if mode == "full" else SOURCES
+        modules = sources[:1] if mode == "full" else sources
         expected = sorted(p.stem + ".lto.obj" for p in modules)
-        edge = {"module": "shipment", "from": "freight", "symbol": FEE}
+        edge = {"module": sources[0].stem, "from": sources[1].stem, "symbol": program.peer}
         if (not lto or lto["mode"] != mode or sorted(lto["objects"]) != expected or
                 lto["imports"] != [edge]):
             raise ValueError(f"unexpected LTO group in {work}")
         paths = [work / name for name in lto["objects"]]
-    return paths, profile
+    for obj in paths:
+        if (b"__llvm_prf_cnts" in obj.read_bytes()) != (stage == "generate"):
+            raise ValueError(f"unexpected instrumentation state for {obj}")
+    return paths, profile, routing
 
 
-def inspect(asm):
+def inspect(asm, program):
     def body(symbol):
         marker = f"<{symbol}>:\n"
         if asm.count(marker) != 1:
             raise ValueError(f"expected one definition of {symbol}")
         return asm.split(marker)[1].split("\n\n")[0]
 
-    body(FEE)
+    body(program.peer)
+    if program is CHARGE:
+        body(QUERY)
+        for tier in dispatch.TIERS:
+            body(f"{FOLD}.{tier}")
     batch = body("run_batch")
     calls = re.findall(r"^\s*([\da-f]+):\s+callq?\s+0x[\da-f]+ <([^>]+)>", batch, re.M)
-    if (len(calls) != 3 or calls[1][1] != QUOTE or calls[0][1] != calls[2][1] or
+    if (len(calls) != 3 or calls[1][1] != program.entry or calls[0][1] != calls[2][1] or
             "steady_clock" not in calls[0][1]):
         raise ValueError(f"unexpected calls in timed batch {calls}")
     start, quote, stop = (int(address, 16) for address, _ in calls)
     jumps = re.findall(r"^\s*([\da-f]+):\s+j\w+\s+0x([\da-f]+)", batch, re.M)
     if not any(start < int(dst, 16) <= quote < int(src, 16) < stop for src, dst in jumps):
-        raise ValueError("the timed loop does not enclose the quote call")
-    return f"<{FEE}>" in body(QUOTE)
+        raise ValueError("the timed loop does not enclose the public entry call")
+    return f"<{program.peer}>" in body(program.entry)
 
 
 def build(args, mode, stage):
+    program = args.program
     work = args.output / mode / stage
     indexed = work.parent / "train.profdata"
     options = [] if mode == "ordinary" else ["--lto", mode]
+    if program is CHARGE:
+        options.extend(["--cpu", "dispatch"])
     link = []
     if stage == "generate":
         options.append("--profile-generate")
         link = ["-Wl,-u,__llvm_profile_runtime", args.runtime]
     elif stage == "use":
         options.extend(["--profile-use", indexed])
-    compile_ebi, _ = run(args.ebi, "build", *SOURCES, "-O3", "--emit-llvm", "--opt-report",
+    compile_ebi, _ = run(args.ebi, "build", *program.sources, "-O3", "--emit-llvm", "--opt-report",
                          *options, "-o", work)
-    paths, profile = objects(work, mode, stage, indexed)
+    paths, profile, routing = objects(work, mode, stage, indexed, program)
     exe = work / "measure"
     link_host, _ = run(args.cxx, "-fno-lto", "-Wl,-z,now", args.output / "host.o",
                        *paths, *link, "-o", exe)
@@ -135,12 +176,23 @@ def build(args, mode, stage):
     return {"build": compile_ebi, "link": link_host, "objdump": disassemble,
             "objects": [p.name for p in paths],
             "object_bytes": sum(p.stat().st_size for p in paths),
-            "executable_bytes": exe.stat().st_size, "direct_fee_reference": inspect(asm),
-            "profile": profile, "samples": []}
+            "executable_bytes": exe.stat().st_size, "direct_fee_reference": inspect(asm, program),
+            "profile": profile, "cpu_dispatch": routing, "samples": []}
 
 
-def sample(work, seed, count, train=False):
+def sample(work, seed, count, program, train=False):
     env = {"LLVM_PROFILE_FILE": str(work.parent / "train.profraw")} if train else {}
+    if program is CHARGE:
+        command, output = run(work / "measure", seed, count, **env)
+        rows = dispatch.observations(output, "avx512", count)
+        first = {r["length"]: r.pop("first_ns") for r in rows}
+        steady = {r["length"]: r.pop("batch_ns") for r in rows}
+        for i, row in enumerate(rows):
+            row.update(seed=seed + i, initial_calls=1, warmup_calls=min(row["calls"], 8),
+                       charge=row["sum"] // 3 + 11)
+        selected, = {r["selected"] for r in rows if r["length"] >= 64}
+        return {"command": command, "workload": {"lengths": rows, "selected": selected},
+                "first_ns": {n: t for n, t in first.items() if t}, "batch_ns": steady}
     command, output = run(work / "measure", "train" if train else "evaluate", seed, count, **env)
     rows, large, inputs, outputs, elapsed = map(int, output.split())
     if rows != count or not 0 < large < rows or elapsed <= 0:
@@ -150,10 +202,40 @@ def sample(work, seed, count, train=False):
     return {"command": command, "workload": workload, "batch_ns": elapsed}
 
 
+def check_dispatch_counts(text, profile, workload):
+    # Compare training counters with the actual host calls. A query alone
+    # cannot establish that the selected kernel executed.
+    printed = dict(re.findall(r"^  (\S+):\n(?:    .*\n)*?    Block counts: \[([\d, ]+)\]",
+                              text, re.M))
+    counters = {}
+    for row in profile["functions"]:
+        values = [int(n) for n in printed[row["record"]].split(",")]
+        if len(values) != row["counters"] or any(values) != row["observed"]:
+            raise ValueError(f"incorrect profile coverage for {row['record']}")
+        if row["module"] == "wide":
+            counters[row["symbol"]] = values
+    work = {tier: 0 for tier in dispatch.TIERS}
+    calls = eligible = queries = 0
+    for row in workload["lengths"]:
+        count = row["initial_calls"] + row["warmup_calls"] + row["calls"]
+        work[row["selected"]] += row["length"] * count
+        calls += count
+        if row["length"] >= 64:
+            eligible += count
+            queries += 1
+    if (calls not in counters[CHARGE.entry] or counters[QUERY] != [queries] or
+            sorted(counters[FOLD]) != sorted([calls - eligible, eligible]) or
+            max(counters[FOLD + ".dispatch"]) != eligible):
+        raise ValueError("incorrect entry, dispatch or query counts")
+    for tier, elements in work.items():
+        if max(counters[f"{FOLD}.{tier}"]) != elements:
+            raise ValueError(f"incorrect number of elements processed by {tier}")
+
+
 def train(args, mode, count):
     root = args.output / mode
     data = build(args, mode, "generate")
-    data["samples"].append(sample(root / "generate", TRAIN_SEED, count, train=True))
+    data["samples"].append(sample(root / "generate", TRAIN_SEED, count, args.program, train=True))
     raw, indexed = root / "train.profraw", root / "train.profdata"
     data["merge"], _ = run(args.profdata, "merge", raw, "-o", indexed)
     data["show"], text = run(args.profdata, "show", "--all-functions", "--counts", indexed)
@@ -161,16 +243,41 @@ def train(args, mode, count):
     return data
 
 
+def summarize_dispatch(runs):
+    print("mode selected first_31 first_64", *dispatch.LENGTHS, "(median ns/call)")
+    for name, data in runs.items():
+        samples = data["samples"]
+        plain = runs[name.partition("-")[0]]["samples"]
+        selected, = {r["workload"]["selected"] for r in samples}
+        first = {n: median(s["first_ns"][n] for s in samples) for n in (31, 64)}
+        steady = {}
+        for i, n in enumerate(dispatch.LENGTHS):
+            times = [s["batch_ns"][n] / s["workload"]["lengths"][i]["calls"] for s in samples]
+            ratios = [s["batch_ns"][n] / b["batch_ns"][n] for s, b in zip(samples, plain)]
+            center = median(times)
+            steady[n] = {"median_ns_per_call": center,
+                         "mad_ns_per_call": median(abs(t - center) for t in times),
+                         "median_paired_time_ratio": median(ratios)}
+        data.update(selected=selected, median_first_ns=first, steady=steady)
+        print(name, selected, *first.values(), *(f"{t['median_ns_per_call']:.2f}"
+                                                for t in steady.values()))
+
+
 def measure(args, report):
     runs = report["runs"]
+    unit = "elements" if args.program is CHARGE else "calls"
+    stride = len(dispatch.LENGTHS) if args.program is CHARGE else 1
     reference = None
     for mode in MODES:
         runs[mode] = build(args, mode, "plain")
-        training = report["training"][mode] = train(args, mode, report["training_calls"])
+        training = report["training"][mode] = train(args, mode, report["training_" + unit])
         use = runs[mode + "-pgo"] = build(args, mode, "use")
         if training["profile"]["identity"] != use["profile"]["identity"]:
             raise ValueError(f"profile identity changed for {mode}")
         workload = training["samples"][0]["workload"]
+        if args.program is CHARGE:
+            text = (args.output / mode / "profile.txt").read_text()
+            check_dispatch_counts(text, use["profile"], workload)
         if reference is not None and workload != reference:
             raise ValueError(f"unequal training workload for {mode}")
         reference = workload
@@ -184,12 +291,15 @@ def measure(args, report):
         for name in order:
             mode, _, pgo = name.partition("-")
             work = args.output / mode / ("use" if pgo else "plain")
-            row = sample(work, EVALUATE_SEED + i, report["evaluation_calls"])
+            row = sample(work, EVALUATE_SEED + i * stride, report["evaluation_" + unit],
+                         args.program)
             if reference is not None and row["workload"] != reference:
                 raise ValueError(f"unequal workloads in round {i} for {name}")
             reference = row["workload"]
             runs[name]["samples"].append(row)
 
+    if args.program is CHARGE:
+        return summarize_dispatch(runs)
     print("mode build_ms link_ms object_bytes executable_bytes",
           "median_ns_per_call paired_time_ratio")
     for name, data in runs.items():
@@ -204,13 +314,22 @@ def measure(args, report):
 
 
 def execute(args):
+    program = args.program
+    sources = [*program.sources, program.host, Path(__file__).resolve()]
+    flags = []
     report = {"machine": machine(args), "smoke": args.smoke, "rounds": 2 if args.smoke else 16,
-              "training_calls": 32768 if args.smoke else 1048576,
-              "evaluation_calls": 65536 if args.smoke else 4194304,
-              "order_seed": ORDER_SEED, "order": [], "runs": {}, "training": {},
-              "sources": {str(p): artifact(p) for p in (*SOURCES, HOST, Path(__file__).resolve())}}
+              "order_seed": ORDER_SEED, "order": [], "runs": {}, "training": {}}
+    if program is CHARGE:
+        sources.append(Path(dispatch.__file__).resolve())
+        flags.append("-DEBI_DISPATCH_CHARGE")
+        report.update(training_elements=32768 if args.smoke else 1048576,
+                      evaluation_elements=65536 if args.smoke else 8388608)
+    else:
+        report.update(training_calls=32768 if args.smoke else 1048576,
+                      evaluation_calls=65536 if args.smoke else 4194304)
+    report["sources"] = {str(p): artifact(p) for p in sources}
     report["host"], _ = run(args.cxx, "-std=c++20", "-O3", "-march=x86-64", "-fno-lto",
-                            "-c", HOST, "-o", args.output / "host.o")
+                            *flags, "-c", program.host, "-o", args.output / "host.o")
     measure(args, report)
     report["artifacts"] = {str(p.relative_to(args.output)): artifact(p)
                            for p in sorted(args.output.rglob("*")) if p.is_file()}
@@ -225,6 +344,8 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--pin", type=int, default=min(os.sched_getaffinity(0)))
+    parser.add_argument("--dispatch", action="store_const", dest="program", const=CHARGE,
+                        default=SCALAR, help="measure the CPU-dispatched wide:charge/1 reduction")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     for name in tools:

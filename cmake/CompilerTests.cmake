@@ -48,12 +48,16 @@ add_test(NAME llvm_dispatch_profile COMMAND "${Python3_EXECUTABLE}" -B
 set_tests_properties(llvm_pgo llvm_dispatch_profile PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 if(EBI_PROFILE_RUNTIME)
     set(cpu_profile_tools "${EBI_PROFDATA}" "${EBI_PROFILE_RUNTIME}")
-    add_test(NAME pgo_measurement COMMAND "${Python3_EXECUTABLE}" -B
+    set(pgo_measure_command "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/benchmarks/native/pgo/measure.py" --smoke
         --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"
-        --profdata "${EBI_PROFDATA}" --runtime "${EBI_PROFILE_RUNTIME}"
+        --profdata "${EBI_PROFDATA}" --runtime "${EBI_PROFILE_RUNTIME}")
+    add_test(NAME pgo_measurement COMMAND ${pgo_measure_command}
         --output "${PROJECT_BINARY_DIR}/pgo-measurement")
-    set_tests_properties(pgo_measurement PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
+    add_test(NAME pgo_dispatch_measurement COMMAND ${pgo_measure_command} --dispatch
+        --output "${PROJECT_BINARY_DIR}/pgo-dispatch-measurement")
+    set_tests_properties(pgo_measurement pgo_dispatch_measurement PROPERTIES
+        TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 endif()
 ebi_test(llvm_cpu_dispatch llvm_cpu_dispatch.py "${CMAKE_CXX_COMPILER}" "${EBI_OBJDUMP}"
     "${PROJECT_BINARY_DIR}/aot-cpu-dispatch")

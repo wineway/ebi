@@ -67,6 +67,10 @@ def build(args, profile):
 
 def sample(args, profile, seed, elements):
     rows = run(args.output / profile / "measure", str(seed), str(elements))
+    return observations(rows, profile, elements)
+
+
+def observations(rows, profile, elements):
     observations = []
     for line in rows.splitlines():
         n, calls, initial, total, tier, expected, inputs = map(int, line.split())
