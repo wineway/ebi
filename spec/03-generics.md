@@ -178,11 +178,11 @@ An implementation may request [proofs of the collecting operation](09-proof-eras
 
 ## Expansion does not transfer unique fields
 
-An input with no explicit permission in this chapter only borrows the restricted resources it contains. The function `id/1` cannot return ownership of a borrowed resource, and `all/1` cannot move a borrowed field. Define a separate checked version when ownership must transfer.
+An unannotated generic input follows [permission inference](07-functions-effects.md#permission-polymorphism-in-v2). For example, `id(X) -> X` requires ownership when the result owns a resource. Its caller must hold that resource and loses the old binding on entry. A fixed `borrow(A)` cannot supply an owner. Tuple expansion has a separate aggregate contract. Use an explicit transfer for an owning expansion.
 
 ```erlang
 -spec all_owned(unique(ebi:tuple_map(result, Ts))) -> result(Ts).
 all_owned(Xs) -> ebi:tuple_all(Xs).
 ```
 
-On success, transfer each field once. On error or exception, clean up acquired resources that have yet to be delivered, including successful fields already received after the first error in field order. Leave fields that the operation has yet to acquire in place and do not destroy them. A resource-aware `sequence/1` must also declare explicitly that it takes ownership of the aggregate. The behavior, implementation, wrapper, and intermediate callbacks must each declare ownership wherever they take it, as in `fun((unique(A)) -> M(B))`. Check skipped, repeated, and retained callbacks against their actual contracts. Creating a wrapper can incur a separate cost. [The transfer itself requires no additional allocation](05-ownership.md).
+On success, transfer each field once. On error or exception, clean up acquired resources that have yet to be delivered, including successful fields already received after the first error in field order. Leave fields that the operation has yet to acquire in place and do not destroy them. A resource-aware `sequence/1` must also declare explicitly that it takes ownership of the aggregate. Check the behaviour, implementation, wrapper and intermediate callbacks for ownership at each handoff. An explicit declaration such as `fun((unique(A)) -> M(B))` fixes the payload permission. Check skipped, repeated, and retained callbacks against their actual contracts. Creating a wrapper can incur a separate cost. [The transfer itself requires no additional allocation](05-ownership.md).

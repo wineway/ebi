@@ -7,6 +7,7 @@
 #include "ebi/driver.hpp"
 #include "ebi/effects.hpp"
 #include "ebi/generic_resources.hpp"
+#include "permissions.hpp"
 #include "ebi/rocq_memory.hpp"
 #include "ebi/specialize.hpp"
 #include "contract_types.hpp"
@@ -195,6 +196,8 @@ void summary(std::ostringstream& out, const Function& f) {
         for (auto& [at, count] : callbacks.maximumCalls)
             out << "  calls " << at+1 << " maximum=" << (count > 1 ? "many" : count ? "one" : "zero") << '\n';
     }
+    for (auto& relation : permissionRelations(f))
+        out << "  permission " << std::quoted(relation) << '\n';
     for (auto& [parameter, capability] : usageRequirements(f))
         out << "  usage " << parameter << " requires " << capability << '\n';
     std::set<std::string> proofs;

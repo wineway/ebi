@@ -1,6 +1,7 @@
 #include "ebi/generics.hpp"
 #include "ebi/checker.hpp"
 #include "ebi/generic_resources.hpp"
+#include "permissions.hpp"
 #include "ebi/specialize.hpp"
 
 #include <algorithm>
@@ -1004,6 +1005,15 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
         return;
     auto actual = instanceArguments(types);
     auto identity = keyFor(heads, actual);
+    auto inputs = sig.inputs;
+    for (auto& t : inputs)
+        t = substitute(t, actual);
+    auto modes = callbackModes(e, sig, inputs);
+    if (!modes.empty()) {
+        identity += "modes" + keyFor({}, modes);
+        for (auto& [index, type] : modes)
+            inputs.at(std::stoul(index)) = type;
+    }
     auto& functions = program.modules.at(source->module).functions;
     auto select = [&](Function& f) {
         e->target = &f;
@@ -1064,8 +1074,7 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
     f.callbacks.reset();
     f.contract.reset();
     f.sig = sig;
-    for (auto& t : f.sig->inputs)
-        t = substitute(t, actual);
+    f.sig->inputs = std::move(inputs);
     f.sig->output = substitute(f.sig->output, actual);
     for (auto it = f.sig->constraints.begin(); it != f.sig->constraints.end();) {
         if (actual.contains(it->first))
@@ -1094,6 +1103,7 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
     inGuard = inProof = 0;
     instanceStack.push_back(source);
     check(f);
+    inferPayloadModes(f.clauses, f.sig->inputs, f.sig->output, &sig.inputs);
     captureLimit = callerLimit;
     maybe = callerMaybe;
     instanceStack.pop_back();

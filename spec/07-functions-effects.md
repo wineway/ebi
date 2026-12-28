@@ -108,7 +108,11 @@ For unresolved dynamic targets, control-flow joins, and recursive groups, use on
 
 ### Permission polymorphism in V2
 
-A forwarding definition may explicitly quantify a permission variable shared by an enclosing parameter and a callback parameter. The only possible instances are read-only access, exclusive mutable access, and ownership transfer. Check the definition under every permitted mode. Each call must have a unique instance determined by verified contracts. Reject conflicting constraints and require an explicit choice if the instance remains unresolved. Include variables, constraints, and instances in public contracts, import information, and specialization identities. Interfaces without quantification retain V1 rules. The main design leaves the quantification syntax unspecified.
+Infer the minimum permissions at unannotated generic inputs and callback payloads from checked operations. Each position has its own variable. Matching value types alone place no equality constraint on these permissions. Keep explicit modes fixed and the default on a concrete resource parameter read-only. Follow aliases, fields, branch alternatives, calls and owned results. Recheck each selected combination against the actual caller's permissions, the order of operations and cleanup. Reject an unresolved or conflicting requirement.
+
+For example, a generic `bind(Input,K)` may require shared access, exclusive access or ownership according to how `K(X)` uses the successful payload. If the failure arm also returns a resource from `Input`, the enclosing function needs ownership even when `K` only reads `X`. On success it cleans up the retained payload. On failure it delivers the other owner and skips `K`. Passing an owned argument never by itself requires a transfer.
+
+Include the source and destination of generic requirements in checked interfaces. Specialize by data type and callback permission convention and recheck the body of the selected instance. The same rules apply to an ordinary higher-order definition, a selected behaviour operation and a derived definition.
 
 ## Evidence for actual callbacks
 

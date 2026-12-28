@@ -3,6 +3,7 @@
 #include "ebi/numbers.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/generic_resources.hpp"
+#include "permissions.hpp"
 #include "ebi/specialize.hpp"
 #include "ebi/generics.hpp"
 #include "ebi/tuple_expansion.hpp"
@@ -666,6 +667,10 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
             it->second=unionOf({it->second,a});
         return;
     }
+    // The outer access mode belongs to this argument, not to type
+    // variables nested inside an aggregate or constructor application.
+    if (modeType(a) && a->name!="local" && a->name!="once")
+        return unify(formal,a->args[0],e,subst,env);
     if (formal->kind==K::Hkt && a->kind==K::Hkt) {
         if (formal->name!=a->name || formal->module!=a->module)
             fail(e->loc,"E_HKT_MISMATCH: expected "+show(formal)+", got "+show(a));
@@ -964,6 +969,7 @@ Ty Checker::lambda(const Node& e,Env& env,Ty hint) {
     captureLimit=savedLimit;
     const bool declared = hint && hint->kind == K::Fun && !hint->args.empty();
     for (auto& input : inputs) input = declared ? zonk(input) : inferredInput(zonk(input));
+    inferPayloadModes(e->clauses,inputs,zonk(output));
     return function(inputs,zonk(output));
 }
 
@@ -1562,7 +1568,8 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
                 else require(e,sub.at(name),substitute(bound,sub),env);
             }
             if (requiresResourceInstance(e,sig,sub)) bindInstance(e,sig,sub,{});
-            t=substitute(t,instanceArguments(sub));
+            t=e->target->instanceOf ? function(e->target->sig->inputs,e->target->sig->output)
+                                    : substitute(t,instanceArguments(sub));
         }
         return t;
     }
@@ -1733,6 +1740,10 @@ void Checker::check(Function& f) {
         walk(f.clauses,[&](const Node& x){
             if (x->type) x->type=generalize(zonk(x->type),vars);
         });
+    }
+    if (!f.instanceOf) {
+        auto declared=f.sig->inputs;
+        inferPayloadModes(f.clauses,f.sig->inputs,f.sig->output,&declared);
     }
     recordResult(f,output);
 }

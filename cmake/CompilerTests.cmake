@@ -20,7 +20,7 @@ foreach(suite backend drops heap_updates maybe_names update_contracts initializa
         numeric_division llvm_numeric_division llvm_integer_division llvm_guards pattern_coverage llvm_patterns
         arrays slice_loans slice_intervals mutable_slices
         mutable_slice_interfaces generics
-        generic_resources tuple_expansion specialize derive)
+        generic_resources payload_permissions tuple_expansion specialize derive)
     ebi_test(${suite} "${suite}.py")
 endforeach()
 ebi_test(llvm_exception_values llvm_exception_values.py "${EBI_OBJDUMP}")

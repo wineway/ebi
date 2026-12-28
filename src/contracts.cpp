@@ -6,6 +6,7 @@
 #include "ebi/generic_resources.hpp"
 #include "contract_types.hpp"
 #include "owner_origins.hpp"
+#include "permissions.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -212,10 +213,14 @@ std::string dumpContract(const Function& f) {
     auto& contract = *f.contract;
     std::ostringstream out;
     out << "  " << normalizedContract(f) << '\n';
+    for (auto& relation : permissionRelations(f))
+        out << "  permission " << relation << '\n';
     for (size_t i = 0; i < contract.inputs.size(); ++i) {
         auto& param = contract.inputs[i];
         if (param.permission == Permission::Value && !param.local && !param.once) continue;
-        out << "  parameter " << i + 1 << (param.explicitMode ? " explicit " : " default ")
+        out << "  parameter " << i + 1 << (!param.explicitMode ? " default " :
+                f.instanceOf && i < f.instanceOf->sig->inputs.size() &&
+                !modeType(f.instanceOf->sig->inputs[i]) ? " inferred " : " explicit ")
             << permissionName(param.permission) << (param.local ? " local" : "") << (param.once ? " once" : "") << '\n';
     }
     if (contract.output.permission != Permission::Value || !contract.resultSources.empty() || contract.output.local) {

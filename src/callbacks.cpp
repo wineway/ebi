@@ -654,8 +654,14 @@ class Analysis {
         auto& args = pattern->args;
         switch (pattern->op) {
         case Op::Var:
-            if (pattern->text != "_")
-                joinInto(env[pattern->text], value);
+            if (pattern->text != "_") {
+                // A disjoint arm at the same tuple offset may carry a
+                // function, e.g. {ok,F} beside {error,Reason}. Retain only
+                // callback sources that can reach this binding.
+                auto& slot = env[pattern->text];
+                if (!pattern->type || carriesFunctions(pattern->type))
+                    joinInto(slot, value);
+            }
             break;
         case Op::Tuple:
             for (size_t i = 0; i < args.size(); ++i)

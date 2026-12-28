@@ -76,7 +76,10 @@ pass(X) -> X.
     expect(invoke(requested, "--dump-core", "--no-partial-specialization"),
            "specialization full A=ebi_mem:buffer() requests=1",
            "result inferred unique from argument 1")
-    rejected = "-specialize(id/1,[{A,buffer()}]).\n" + ID
+    identity = "-specialize(id/1,[{A,buffer()}]).\n" + ID
+    expect(invoke(identity, "--dump-core"), "parameter 1 inferred unique",
+           "result inferred unique from argument 1")
+    rejected = identity.replace("-spec id(A)", "-spec id(borrow(A))")
     expect(invoke(rejected, code="E_SPECIALIZE"), "special:id/1", ": declaration here",
            "E_PERMISSION", "cannot return a borrowed resource")
     print("PASS explicit resource specialization is rechecked")

@@ -1,0 +1,97 @@
+"""PM28. Independent parameter, receiver and payload conventions."""
+
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from frontend_cases import executable
+from monad_fixtures import MONAD
+
+EBI = executable(sys.argv[1])
+TESTS = Path(__file__).parent
+RESULT = (TESTS / "variants/bind_result.ebi").read_text()
+CLIENT = (TESTS / "permissions/permissions.ebi").read_text()
+FORWARD = """-module(forward).
+-export_ebi([via/2, choose/3]).
+-spec via(A, fun((A) -> B)) -> B.
+via(X,K) -> Y = X, {V} = {Y}, K(V).
+-spec choose(A, A, fun((A) -> B)) -> B.
+choose(X, Y, K) -> K(X).
+"""
+CALL = """-module(use).
+-type cell() :: ebi_heap:cell(u32()).
+-spec consume(unique(cell())) -> u32().
+consume(C) -> ebi_heap:take(C).
+-spec use(unique(cell())) -> u32().
+use(C) -> BODY.
+"""
+
+
+def check(module, text, *opts, error=None):
+    path = root / f"{module}.ebi"
+    path.write_text(text)
+    cmd = [EBI, "check", path, "--dump-core", *opts]
+    result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=20)
+    assert result.returncode == (error is not None), (cmd, text, result.stderr)
+    if error:
+        assert error in result.stderr, (cmd, text, result.stderr)
+    return result.stdout
+
+
+def modes():
+    (root / "monad.ebi").write_text(MONAD)
+    impl = root / "bind_result.ebi"
+    impl.write_text(RESULT)
+    for flags in ((), ("--no-partial-specialization",)):
+        dump = check("permissions", CLIENT, *flags)
+        assert dump.count("instance bind_result:bind/2") == 3, dump
+        assert "permission arg1.field(2) -> arg2.call.arg1 dependent" in dump, dump
+        assert "permission arg1 -> result.field(2) unique" in dump, dump
+        assert "parameter 1 inferred borrow_mut" in dump, dump
+        assert "parameter 1 inferred unique" in dump, dump
+        check("permissions", CLIENT.replace("unique(input())", "input()"), *flags,
+              error="E_PERMISSION")
+        check("permissions", CLIENT.replace("unique(input())", "borrow_mut(input())"), *flags,
+              error="E_PERMISSION")
+        check("permissions", CLIENT.replace("fun get/1", "fun take/1"), *flags,
+              error="E_USE_AFTER_MOVE")
+        check("permissions", CLIENT.replace("fun set/1", "fun take/1"), *flags,
+              error="E_USE_AFTER_MOVE")
+    # Calling a reusable function twice still needs two valid owners.
+    impl.write_text(RESULT.replace("-> F(X).", "-> F(X), F(X)."))
+    check("permissions", CLIENT, error="E_USE_AFTER_MOVE")
+    impl.write_text(RESULT)
+    check("bind_result", RESULT, "--emit-interface", "-o", "result_pkg")
+    impl.unlink()
+    check("permissions", CLIENT, "result_pkg/bind_result.ebii")
+
+
+def forwarding():
+    check("forward", FORWARD, "--emit-interface", "-o", "lib")
+    archive = root / "lib/forward.ebii"
+    assert b'permission "arg1 -> arg2.call.arg1 dependent"' in archive.read_bytes()
+    changed = FORWARD.replace("-> K(X).", "-> K(Y).")
+    check("forward", changed, "--require-interface", archive, error="E_INTERFACE_CONTRACT")
+    (root / "forward.ebi").unlink()
+    for body, error in (
+        ("forward:via(C, fun consume/1)", None),
+        ("forward:via(C, fun consume/1), consume(C)", "E_USE_AFTER_MOVE"),
+        ("forward:via(C, fun(X) -> ebi_heap:load(X) end), consume(C)", None),
+        ("forward:via(C, fun(X) -> ebi_heap:store(X,8) end), consume(C)", None),
+        ("forward:via(C, fun(X) -> ebi_heap:take(X) end), consume(C)", "E_USE_AFTER_MOVE"),
+    ):
+        check("use", CALL.replace("BODY", body), archive, error=error)
+    fixed = FORWARD.replace("via(A,", "via(borrow(A),")
+    check("forward", fixed)
+    check("use", CALL.replace("BODY", "forward:via(C, fun consume/1)"), error="E_PERMISSION")
+    fixed = FORWARD.replace("via(A, fun((A)", "via(A, fun((borrow(A))")
+    check("forward", fixed)
+    check("use", CALL.replace("BODY", "forward:via(C, fun consume/1)"),
+          error="E_CALLBACK_PERMISSION")
+
+
+with TemporaryDirectory(prefix="ebi-payload-") as folder:
+    root = Path(folder)
+    modes()
+    forwarding()
