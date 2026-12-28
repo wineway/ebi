@@ -33,7 +33,8 @@ void event(Context* ctx, Handle h, char op, unsigned point = 0) {
 extern "C" {
 Entry ebi_11_retry_field_direct_2, ebi_11_retry_field_explicit_2, ebi_11_retry_field_statement_2,
     ebi_11_retry_field_field_2, ebi_11_retry_field_chain_2, ebi_11_retry_field_guarded_2,
-    ebi_11_retry_field_same_2, ebi_11_retry_field_both_2;
+    ebi_11_retry_field_same_2, ebi_11_retry_field_both_2, ebi_11_retry_field_early_2,
+    ebi_11_retry_field_late_2, ebi_11_retry_field_early_direct_2, ebi_11_retry_field_late_direct_2;
 Status __real_ebi_rt_v1_cell_load(Word*, Context*, Handle, const Type*);
 Status __real_ebi_rt_v1_cell_store(Context*, Handle, const Type*, const Word*);
 Status __real_ebi_rt_v1_cell_take(Word*, Context*, Handle, const Type*);
@@ -101,7 +102,9 @@ int main(int argc, char** argv) {
     saveFailed = std::atoi(argv[5]);
     for (auto fn :
          {ebi_11_retry_field_direct_2, ebi_11_retry_field_explicit_2,
-          ebi_11_retry_field_statement_2, ebi_11_retry_field_field_2, ebi_11_retry_field_chain_2}) {
+          ebi_11_retry_field_statement_2, ebi_11_retry_field_field_2, ebi_11_retry_field_chain_2,
+          ebi_11_retry_field_early_2, ebi_11_retry_field_early_direct_2, ebi_11_retry_field_late_2,
+          ebi_11_retry_field_late_direct_2}) {
         test(fn, 42, 7, 0, "L1T2T1");
         test(fn, 0, 7, 0, "L1W1L1T2T1");
         test(fn, 0, UINT32_MAX, 0, "L1W1L1T2T1");

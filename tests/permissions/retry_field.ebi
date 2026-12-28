@@ -1,5 +1,6 @@
 -module(retry_field).
--export([direct/2, explicit/2, statement/2, field/2, chain/2, same/2, both/2, guarded/2]).
+-export([direct/2, explicit/2, statement/2, field/2, chain/2, same/2, both/2, guarded/2,
+         early/2, early_direct/2, late/2, late_direct/2]).
 -type cell() :: ebi_heap:cell(u32()).
 -type answer() :: bind_result:result(u32()).
 -record(r, {t :: cell(), other :: cell()}).
@@ -113,4 +114,50 @@ guarded(N, Saved) ->
     after
         {ok,B} = heap:new(N),
         _ = ebi_heap:take(B)
+    end.
+
+-spec handback(unique(cell())) -> cell().
+handback(T) -> T.
+
+-spec early(u32(), u32()) -> answer().
+early(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    maybe
+        R := R#r{t <- handback(R#r.t)},
+        R := R#r{t <- attempt(R#r.t,true)},
+        save(R)
+    end.
+
+-spec late(u32(), u32()) -> answer().
+late(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    R = #r{t=C,other=D},
+    maybe
+        R := R#r{t <- attempt(R#r.t,true)},
+        R := R#r{t <- handback(R#r.t)},
+        save(R)
+    end.
+
+-spec early_direct(u32(), u32()) -> answer().
+early_direct(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    T = handback(C),
+    case attempt(T,true) of
+        {ok,X} -> save(#r{t=X,other=D});
+        {error,E} -> {error,E}
+    end.
+
+-spec late_direct(u32(), u32()) -> answer().
+late_direct(N, Saved) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(Saved),
+    case attempt(C,true) of
+        {ok,X} ->
+            T = handback(X),
+            save(#r{t=T,other=D});
+        {error,E} -> {error,E}
     end.

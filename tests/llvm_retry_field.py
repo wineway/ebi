@@ -12,6 +12,7 @@ from monad_costs import compare
 
 TESTS = Path(__file__).parent
 PAIRS = dict.fromkeys(("explicit", "statement", "field", "chain"), "direct")
+PLAIN = {"early": "early_direct", "late": "late_direct"}
 WRAP = ("cell_load", "cell_store", "cell_take", "drop")
 
 
@@ -49,8 +50,16 @@ def run():
         atoms = [abi["atoms"][name] for name in ("exhausted", "save_failed")]
         host.run(root / "run", *map(str, status + atoms))
         tools = SimpleNamespace(objdump=sys.argv[5])
-        costs = compare(tools, out, "retry_field", PAIRS, level)
+        costs = compare(tools, out, "retry_field", PAIRS | PLAIN, level)
         check(costs["field"]["before"] == costs["statement"]["before"], costs)
+        # A plain handback before or after a true field bind adds no
+        # continuation, even before optimization or with inlining disabled.
+        for name, direct in PLAIN.items():
+            body = dump.rsplit(f"  function retry_field:{name}/2 ", 1)[1].split("\n  function ", 1)[0]
+            check(body.count(" lambda ") == body.count("call handback ") == 1, body)
+            check("call pure " not in body, body)
+            for metric in ("allocations", "calls", "loads", "stores"):
+                check(costs[name]["before"][metric] == costs[direct]["before"][metric], costs)
 
 
 if __name__ == "__main__":
