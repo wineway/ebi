@@ -146,6 +146,22 @@ def fields():
     step(r + "maybe R := R#r{t <- save(I)}, save(I) end", "expected")
 
 
+def pattern_reads():
+    # A key or size is a read, including when the corresponding value
+    # position introduces a fresh variable with the very same spelling.
+    for body in ("#{K := K} <- #{a => I}, Y <- fetch(K), save(Y)",
+                 "Y <- fetch(I), #{K := K} <- #{a => Y}, save(K)"):
+        dump = step(f"K = a, maybe {body} end")
+        assert dump.count("var K :: a") == 2 and dump.count("var K$") == 2, dump
+    step("maybe #{K := K} <- #{a => I}, Y <- fetch(K), save(Y) end", "unbound variable K")
+    step("maybe <<X:K>> <- <<1>>, Y <- fetch(I), save(Y) end", "unbound variable K")
+    result.write_text(CAPABLE)
+    dump = step("K = 8, maybe <<K:K>> <- <<1>>, Y <- fetch(I), save(Y) end")
+    assert dump.count("var K :: 8") == 2 and dump.count("var K$") == 1, dump
+    assert dump.count("atom pattern_mismatch") == 1, dump
+    result.write_text(BASE)
+
+
 def skipped_steps():
     # Selecting a layer is static, including steps on a discarded edge.
     # Checking that edge must not cause the producer or its bind to run.
@@ -161,6 +177,11 @@ def skipped_steps():
         "X <- try V = fetch(I), I of _ -> V after I end, save(X)",
         "{A,B} = {fetch(I),I}, X <- A, save(X)",
         "X <- element(1, {fetch(I),other(I)}), save(X)",
+        "M = #{a => fetch(I),b => other(I)}, #{a := T} = M, X <- T, save(X)",
+        "K = a, #{K := K} <- #{a => fetch(I)}, X <- K, save(X)",
+        "M = #{1 => other(I)}, M := M#{1 := fetch(I)}, X ?= map_get(1,M), save(X)",
+        "X <- case #{a => fetch(I)} of #{a := T} -> T end, save(X)",
+        "R = #r{t=I,other=2}, M = #{a => fetch(I)}, R := R#r{t <- map_get(a,M)}, save(R#r.t)",
         "X <- hd([fetch(I)]), save(X)",
         "X <- wrap(I), save(X)",
         "F = fun fetch/1, X <- F(I), save(X)",
@@ -201,6 +222,10 @@ def skipped_steps():
          "X <- V, save(X) end", "E_HKT_MISMATCH")
     step("maybe true ?= false, X <- element(2, {fetch(I),other(I)}), save(X) end",
          "E_HKT_MISMATCH")
+    step("maybe true ?= false, X <- map_get(a,#{a => fetch(I),a => other(I)}), save(X) end",
+         "E_HKT_MISMATCH")
+    step("maybe true ?= false, X <- map_get(a,#{a => fetch(I),a => I}), save(X) end",
+         "E_MONAD_CONTEXT", output="false | result:result(boolean())")
     # A name missing from one branch and an inner ordinary maybe with a
     # distinct failure alternative cannot supply a named result type.
     step("maybe true ?= false, case I of 0 -> V = fetch(I); _ -> I end, X <- V, save(X) end",
@@ -299,6 +324,7 @@ with TemporaryDirectory(prefix="ebi-monad-maybe-") as tmp:
     result.write_text(BASE)
     selection()
     fields()
+    pattern_reads()
     skipped_steps()
     failure()
     generic()

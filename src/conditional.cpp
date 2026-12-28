@@ -183,7 +183,9 @@ class DiscardedNames {
     void expression(const Node& e, Names& names) const {
         auto& args = e->args;
         auto kind = e->op;
-        if (kind == Op::Var && !names.contains(e->text))
+        // A key or bit size in a shadowing pattern can already be
+        // resolved to the previous binding, outside the new scope.
+        if (kind == Op::Var && !e->binding && !names.contains(e->text))
             fail(e->loc, "unbound variable " + e->text);
         if (kind == Op::Call && e->moduleVariable && !e->abstractCall && !names.contains(e->module))
             fail(e->loc, "unbound variable " + e->module);

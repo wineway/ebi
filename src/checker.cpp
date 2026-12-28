@@ -1398,9 +1398,9 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
         if (auto t=construct(e,env,hint)) return t;
     switch (e->op) {
     case Op::Var: {
-        auto it=env.bindings.find(e->text);
-        if (it==env.bindings.end()) fail(e->loc,"unbound variable "+e->text);
-        auto& b=it->second;
+        auto binding=env.operand(e);
+        if (!binding) fail(e->loc,"unbound variable "+e->text);
+        auto& b=*binding;
         if (b.erased && !inProof && !current->erased())
             fail(e->loc,"E_PROOF_RUNTIME: erased parameter "+e->text+" affects runtime behavior");
         e->binding=b.id;

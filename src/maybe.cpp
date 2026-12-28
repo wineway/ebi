@@ -1,6 +1,7 @@
 #include "ebi/checker.hpp"
 #include "ebi/generics.hpp"
 #include "ebi/records.hpp"
+#include "map_types.hpp"
 
 #include <algorithm>
 
@@ -27,6 +28,28 @@ Node stepInput(const Node& edge) {
     return body[body.size() - 2]->args[1];
 }
 
+// Map keys and bit sizes are expressions. Save any outer reference
+// before the corresponding value position can shadow the same name.
+// A size read after a new binder instead resolves in the pattern.
+void shadowPattern(const Node& pattern, Env& env) {
+    auto& args = pattern->args;
+    if (pattern->op == Op::Var) {
+        if (auto old = env.bindings.extract(pattern->text))
+            env.priorVersions.emplace(old.mapped().id, std::move(old.mapped()));
+    } else if (pattern->op == Op::Field || pattern->op == Op::Segment) {
+        auto value = pattern->op == Op::Field ? 1 : 0;
+        if (args.size() == 2)
+            walk(args[1 - value], [&](const Node& read) {
+                if (read->op == Op::Var)
+                    if (auto it = env.bindings.find(read->text); it != env.bindings.end())
+                        read->binding = it->second.id;
+            });
+        shadowPattern(args[value], env);
+    } else
+        for (auto& part : args)
+            shadowPattern(part, env);
+}
+
 } // namespace
 
 // This pass collects named type evidence, not values. In particular a
@@ -41,21 +64,36 @@ struct Checker::StepDeclarations {
     // A nested ordinary maybe can contribute its final result if no
     // earlier match can instead return a different, complete subject.
     bool remember(const Node& pattern, const Ty& type, bool shadow = false) {
-        if (shadow)
-            walk(pattern, [&](const Node& p) {
-                if (p->op == Op::Var)
-                    env.bindings.erase(p->text);
-            });
-        if (pattern->op == Op::Var)
+        std::set<std::string> seen;
+        return remember(pattern, type, shadow ? &seen : nullptr);
+    }
+
+    bool remember(const Node& pattern, const Ty& type, std::set<std::string>* seen) {
+        if (pattern->op == Op::Var) {
+            if (seen && seen->insert(pattern->text).second)
+                env.bindings.erase(pattern->text);
             return pattern->text == "_" ||
                    env.bindings.try_emplace(pattern->text, Binding{type ? type : ty(K::Any), 0})
                        .second;
+        }
         bool total = pattern->op == Op::Match;
         if (total) {
             for (auto& p : pattern->args)
-                total &= remember(p, type);
-        } else if (type && (pattern->op == Op::Tuple || pattern->op == Op::Cons)) {
-            auto shape = base(type);
+                total &= remember(p, type, seen);
+        } else if (pattern->op == Op::Map) {
+            total = type && subtype(type, ty(K::Map));
+            for (auto& item : pattern->args) {
+                if (item->op != Op::Field)
+                    return false;
+                auto key = expression(item->args[0]);
+                auto value = type && key ? requiredMapField(type, key) : Ty{};
+                total &= !!value;
+                if (type && key && !value)
+                    value = mapValueType(type, key);
+                total &= remember(item->args[1], value, seen);
+            }
+        } else if (pattern->op == Op::Tuple || pattern->op == Op::Cons) {
+            auto shape = type ? base(type) : ty(K::Any);
             total = shape->kind == (pattern->op == Op::Tuple ? K::Product : K::Cons) &&
                     shape->args.size() == pattern->args.size();
             // A tagged pattern can project its payload only from
@@ -63,7 +101,10 @@ struct Checker::StepDeclarations {
             if (shape->kind == K::Union)
                 shape = meet(shape, checker.shape(pattern, env, false));
             for (size_t i = 0; i < pattern->args.size(); ++i)
-                total &= remember(pattern->args[i], patternField(shape, i));
+                total &= remember(pattern->args[i], patternField(shape, i), seen);
+        } else if (pattern->op == Op::Binary) {
+            for (auto& part : pattern->args)
+                remember(part->args.front(), {}, seen);
         }
         return total;
     }
@@ -186,6 +227,11 @@ struct Checker::StepDeclarations {
         if ((arity == 1 && (x->text == "error" || x->text == "throw" || x->text == "exit")) ||
             (arity == 2 && x->text == "error"))
             return ty(K::Bottom);
+        if (x->text == "map_get" && arity == 2) {
+            auto key = expression(x->args[0]);
+            auto map = expression(x->args[1]);
+            return key && map ? mapValueType(map, key) : Ty{};
+        }
         if (x->text == "element" && arity == 2) {
             auto i = expression(x->args[0]);
             if (!i || i->kind != K::Integer || *lower(i) <= 0 || !lower(i)->fits_ulong_p())
@@ -274,6 +320,23 @@ struct Checker::StepDeclarations {
             if (t && base(t)->kind == K::Fun && !base(t)->args.empty())
                 return base(t)->args.back();
             return {};
+        }
+        case Op::Map: {
+            Ty source;
+            Types writes;
+            for (auto& part : x->args) {
+                if (part->op != Op::Field) {
+                    source = expression(part);
+                    if (!source)
+                        source = ty(K::Map);
+                    continue;
+                }
+                auto key = expression(part->args[0]);
+                auto value = expression(part->args[1]);
+                writes.push_back(
+                    ty(K::Product, ":=", {key ? key : ty(K::Any), value ? value : ty(K::Any)}));
+            }
+            return mapWithFields(source, writes);
         }
         case Op::Cons:
         case Op::Tuple: {
@@ -556,11 +619,7 @@ Ty Checker::maybeStatement(const Node& e, Env& env, const Ty& hint) {
         if (e->maybeStep == MaybeStep::Shadow) {
             // The RHS used the old bindings. Repeated names within the
             // pattern are comparisons against its own first occurrence.
-            walk(e->clauses.front().patterns.front(), [&](const Node& p) {
-                if (p->op == Op::Var)
-                    if (auto old = env.bindings.extract(p->text))
-                        env.priorVersions.emplace(old.mapped().id, std::move(old.mapped()));
-            });
+            shadowPattern(e->clauses.front().patterns.front(), env);
         }
         return conditionalMatch(e, env, hint);
     }

@@ -172,8 +172,8 @@ Ty Checker::shape(const Node& pat,const Env& env,bool refined) {
     auto& xs=pat->args;
     switch (pat->op) {
     case Op::Var:
-        if (refined && pat->text!="_" && env.bindings.contains(pat->text))
-            return env.bindings.at(pat->text).type;
+        if (refined && pat->text!="_")
+            if (auto binding=env.operand(pat)) return binding->type;
         return ty(K::Any);
     case Op::Tuple: case Op::Cons: {
         Types fields;
