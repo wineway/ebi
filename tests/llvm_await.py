@@ -77,13 +77,13 @@ run(X) -> {caller}.
 
     for helper, caller, reason in [
         ("F(X)", "F = case X of 0 -> fun left/1; _ -> fun right/1 end, invoke(F, X)",
-         "known, capture-free callback target"),
+         "cannot preserve a selected callback across suspension"),
         ("F(X)", "invoke(fun(_) -> left(X) end, X)", "cannot preserve a local callback across suspension"),
         ("1 + F(X)", call, "requires a complete statement"),
         ("A = F(X), G = F, A", call, "requires a complete statement"),
         ("F(X)", call + " + 1", "requires a complete statement"),
         ("{ok, B} = heap:zalloc(1), A = F(X), ebi_mem:free(B), A", call,
-         "no controlled ABI for fun("),
+         "cannot preserve a specialized resource callback across suspension"),
     ]:
         write(helper, caller)
         unsupported(reason)

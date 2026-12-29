@@ -16,7 +16,7 @@ struct VariantAlternative {
 struct VariantShape {
     std::vector<VariantAlternative> alternatives;
     // The resolved constructor identity is independent of the value domain.
-    Ty application;
+    ConstructorOrigins origins;
 };
 
 // Read the logical head of a checked constructor, including native records.

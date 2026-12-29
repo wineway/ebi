@@ -144,9 +144,34 @@ main() ->
 
 `discard(B)` takes a read-only borrow, so `B` remains valid after the call. `pass_owned(B)` takes ownership of the buffer and returns that same buffer. The report shows `result inferred unique from argument 1`. If you replace `discard(B)` with `discard_owned(B)`, the call consumes the original binding and the next line triggers `E_USE_AFTER_MOVE`.
 
-The constraints `when A :: ebi:copy()`, `ebi:drop()`, and `ebi:send()` require the instance to support copying, cleanup, and sending, respectively. A parameter that takes ownership must declare `unique` explicitly. The compiler checks callback signatures separately from the enclosing function's parameters. For example, `fun((buffer()) -> ok)` allows only a read-only callback. The checker rejects hiding a buffer behind `term()` or substituting a writable callback for a read-only one.
+The constraints `when A :: ebi:copy()`, `ebi:drop()`, and `ebi:send()` require the instance to support copying, cleanup, and sending, respectively. Use `unique` for a fixed resource parameter that takes ownership. A generic `pass(X) -> X` with signature `pass(A) -> A` infers an owning input when the result owns a resource. Explicit modes remain binding. The compiler checks callback signatures separately from the enclosing function's parameters. For example, `fun((buffer()) -> ok)` allows only a read-only callback. The checker rejects hiding a buffer behind `term()` or substituting a writable callback for a read-only one.
 
 [Storage placement](heap-updates.md#placement) determines the initial contents and lifetime. If a buffer has uninitialized gaps when passed to `pass_owned/1`, fill those gaps after the call before freezing the buffer. A buffer from `heap:zalloc(N)` is immediately readable. A buffer from `heap:alloc(N)` starts with an empty set of initialized bytes.
+
+## Reading callback permissions
+
+The [record retry example](heap-updates.md#run-the-record-examples) uses an ordinary generic `bind/2` signature. To see why one operation can serve different calling conventions, run the checker on the [implementation](../examples/heap/step_result.ebi) together with its caller.
+
+```sh
+build/native/ebi check examples/heap/record_retry.ebi examples/heap/step_result.ebi \
+    examples/laws/monad.ebi --dump-core
+```
+
+- `permission arg1.2/2[ok] -> arg2.call.arg1 dependent` connects the successful payload to the callback argument. For the Result implementation, a callback that reads the cell can borrow the input. A callback that writes it needs an exclusive borrow. A callback that takes it needs ownership. A declaration such as `{error,unique(cell())} | {ok,A}` transfers ownership on error. A known success can borrow its payload for a read. A fixed error payload with no annotation stays read-only. Follow tags, arities and field positions through aliases and forwarding calls. Compare callback permissions on each matching path even if the alternatives appear in different orders.
+- The retry example reports `capture for unique`. A [returned reader](../tests/permissions/captures.ebi) reports `storage=unique` when the closure took ownership at creation. `invoke=borrow` allows repeated reads of that storage. `invoke=unique` limits invocation to once across aliases. A closure that borrows a cell locally lets the enclosing function take the cell after its final use.
+- `maximum calls` bounds calls made by one receiver. A function can retain a closure without calling it. Transferring an owning closure into a returned field invalidates the original holder. Repeatedly calling a factory is valid if each call hands out a distinct owner.
+
+The [router](../tests/permissions/router.ebi) receives two different callbacks at the second field of a pair. In `repeat/1`, the contract reports `receives arg1.2/2[one] invoke=one` and `receives arg1.2/2[two] invoke=many`. The tag identifies which bound applies. Reordering either the declared alternatives or the branches of the [caller](../tests/permissions/routes.ebi) preserves these bounds.
+
+In `limited/2`, the head of `{K,F}` can be either `peek` or `watch`. The path `arg1.2/2[peek|watch]` in the contract of `inspect/1` covers both tags. Both borrow the reader, so the caller can invoke it again. Adding `give` to the possible inputs would make that second call invalid. The path lists the tags in lexical order. The full checked type retains declaration order, including the order used to assign native ordinals.
+
+In `captured/2`, the same reader reaches `dispatch/1` with either tag. The `use` path keeps its cell in the caller until after the second cell is released. The `give` path transfers the reader and releases its cell first. Passing the reader through more forwarders preserves the two cleanup orders. The generated code uses the existing tag to select the obligation.
+
+A function type can describe a plain function, a borrowed closure or a closure owning a cell. When reading a callback through an old record alias requires a plain field, `permission arg2 no_resource_capture` records this requirement for the second argument supplying that callback. Forwarders propagate the requirement. A caller can save a resource callback before moving the sibling field, while the whole record is live.
+
+Compare `inside/2` and `paired/2` in the [capture examples](../tests/permissions/captures.ebi). In `inside/2`, the local reader takes its branch's cell with it. The outer cell `E` stays live, so the reader borrows it. In `paired/2`, each branch yields `{F,X}`. Call `F()` before `ebi_heap:take(X)` to keep its loan valid. The example `recovered/1` releases the failed attempt's cell before entering `catch`. If `after` raises, the pending reader releases its own cell without running.
+
+See the [capture examples](../tests/permissions/captures.ebi), [permission tests](../tests/permissions/permissions.ebi) and [interface replay rules](interfaces.md#comparing-a-contract-across-modules).
 
 ## Checking region origins
 
@@ -176,5 +201,5 @@ Here `byte()` denotes the integer range `0..255`. The current Linux x86-64 targe
 After building with the `clang` preset, run the following command from the project root.
 
 ```sh
-ctest --preset clang -R '^(callbacks|effects|effect_resources|effect_purity|effect_interfaces|generic_resources|specialize|contracts|interfaces)$'
+ctest --preset clang -R '^(callbacks|effects|effect_resources|effect_purity|effect_interfaces|generic_resources|specialize|contracts|interfaces|callback_forwarding|closure_permissions|payload_permissions)$'
 ```

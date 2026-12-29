@@ -183,7 +183,9 @@ class DiscardedNames {
     void expression(const Node& e, Names& names) const {
         auto& args = e->args;
         auto kind = e->op;
-        if (kind == Op::Var && !names.contains(e->text))
+        // A key or bit size in a shadowing pattern can already be
+        // resolved to the previous binding, outside the new scope.
+        if (kind == Op::Var && !e->binding && !names.contains(e->text))
             fail(e->loc, "unbound variable " + e->text);
         if (kind == Op::Call && e->moduleVariable && !e->abstractCall && !names.contains(e->module))
             fail(e->loc, "unbound variable " + e->module);
@@ -223,7 +225,8 @@ class DiscardedNames {
                     local = false;
             if (!args.empty())
                 expression(args[0], inner);
-            clauses(e->clauses, inner, kind == Op::Lambda, false);
+            clauses(e->clauses, inner, kind == Op::Lambda || e->maybeStep == MaybeStep::Bind,
+                    false);
             for (size_t i = 1; i < args.size(); ++i) {
                 auto scope = names;
                 expression(args[i], scope);
@@ -270,11 +273,9 @@ public:
 };
 } // namespace
 
-Ty Checker::conditionalMatch(const Node& e, Env& outer, const Ty& hint) {
-    auto before = fresh;
-    auto env = outer;
+Ty Checker::conditionalMatch(const Node& e, Env& env, const Ty& hint) {
     auto& subject = e->args.front();
-    auto input = infer(subject, env);
+    auto input = subject->type;
     auto t = input;
     if (input->kind == K::Bottom) {
         // There is no matching edge after an unconditional exception.
@@ -306,9 +307,18 @@ Ty Checker::conditionalMatch(const Node& e, Env& outer, const Ty& hint) {
             auto overlap = meet(domain, wanted);
             Repetitions tests{env, {}};
             if (overlap->kind == K::Bottom || (local && !tests.possible(pat, overlap))) {
+                if (maybe && maybe->head) {
+                    if (overlap->kind == K::Bottom &&
+                        (pat->op == Op::Tuple || pat->op == Op::Cons || pat->op == Op::Map))
+                        fail(pat->loc, "incompatible pattern for Monad value " + show(input));
+                    maybeFailure(e, "uncovered input " + show(input));
+                }
                 DiscardedNames(e->clauses.front(), env, captureLimit);
                 e->clauses.erase(e->clauses.begin());
-            } else if (tests.repeated && tests.exact && subtype(space, wanted)) {
+            } else if ((tests.repeated && tests.exact && subtype(space, wanted)) ||
+                       (local && pat->op == Op::Var && subject->op == Op::Var &&
+                        pat->text == subject->text && env.bindings.contains(pat->text) &&
+                        env.bindings.at(pat->text).id == subject->binding)) {
                 // Keep the original non-linear pattern, including all its
                 // bindings. Only the compiler-generated miss arm is impossible.
                 e->clauses.pop_back();
@@ -318,17 +328,6 @@ Ty Checker::conditionalMatch(const Node& e, Env& outer, const Ty& hint) {
             }
         }
         t = clauses(e->clauses, {input}, env, hint, !always, false, false, subject->origin, e);
-    }
-    if (e->text == "maybe") {
-        // Keep the inner scope out of the surrounding Erlang variable
-        // namespace too, including names on a single successful path.
-        walk(e, [&](const Node& x) {
-            if (x->binding > before)
-                privateBindings.insert(x->binding);
-            for (auto& merge : x->merges)
-                if (merge.binding > before)
-                    privateBindings.insert(merge.binding);
-        });
     }
     return t;
 }
@@ -359,6 +358,8 @@ void Checker::nameVersions() {
         walk(f->clauses, [&](const Node& x) {
             if (x->op == Op::Var && x->binding)
                 x->text = name(x->text, x->binding);
+            for (auto& merge : x->merges)
+                merge.name = name(merge.name, merge.binding);
         });
 }
 

@@ -1,0 +1,78 @@
+-module(exits).
+-export([last/1, bound/1, reference/1, change/1, failed/1, exceptional/1,
+         mixed/1, buffered/1]).
+-type cell() :: ebi_heap:cell(u32()).
+
+-spec read(cell()) -> u32().
+read(C) -> ebi_heap:load(C).
+
+-spec last(u32()) -> u32().
+last(N) ->
+    {ok, C} = heap:new(N),
+    read(C).
+
+-spec bound(u32()) -> u32().
+bound(N) ->
+    {ok, C} = heap:new(N),
+    V = read(C),
+    V.
+
+-spec reference(u32()) -> u32().
+reference(N) ->
+    {ok, C} = heap:new(N),
+    F = fun read/1,
+    F(C).
+
+-spec write(borrow_mut(cell())) -> u32().
+write(C) ->
+    ok = ebi_heap:store(C, 17),
+    read(C).
+
+-spec change(u32()) -> u32().
+change(N) ->
+    {ok, C} = heap:new(N),
+    write(C).
+
+-spec status(cell()) -> {ok, u32()} | {error, missing}.
+status(C) ->
+    case read(C) of
+        0 -> {error, missing};
+        N -> {ok, N}
+    end.
+
+-spec failed(u32()) -> {ok, u32()} | {error, missing}.
+failed(N) ->
+    {ok, C} = heap:new(N),
+    status(C).
+
+-spec raise(cell()) -> u32().
+raise(C) ->
+    read(C),
+    erlang:error(badarith).
+
+-spec exceptional(u32()) -> u32().
+exceptional(N) ->
+    {ok, C} = heap:new(N),
+    raise(C).
+
+-spec use(cell(), unique(cell())) -> u32().
+use(C, D) ->
+    N = ebi_heap:take(D),
+    N = read(C),
+    N.
+
+-spec mixed(u32()) -> u32().
+mixed(N) ->
+    {ok, C} = heap:new(N),
+    {ok, D} = heap:new(N),
+    use(C, D).
+
+-spec peek(buffer()) -> u32().
+peek(B) ->
+    {ok, _} = ebi_mem:read(B, 0, 1),
+    42.
+
+-spec buffered(u32()) -> u32().
+buffered(N) ->
+    {ok, B} = heap:zalloc(N),
+    peek(B).

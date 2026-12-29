@@ -145,7 +145,7 @@ void selectRequested(Program& program, const Function& f, Subst& types) {
                 break;
             const auto& actual = types.at(binding.name);
             const auto& wanted = binding.type;
-            if (actual->layout || wanted->layout || actual->application || wanted->application)
+            if (actual->layout || wanted->layout || actual->origins || wanted->origins)
                 break;
             if (equal(actual, wanted)) {
                 // Structural equality omits nested constructor identities

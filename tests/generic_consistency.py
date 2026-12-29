@@ -309,11 +309,17 @@ run(X) -> """
             check(folder, signature + direct.replace("V", "X") + ".", expected)
             check(folder, signature + "if X =:= ok -> need(X); true -> ok end.", expected)
             check(folder, signature + "via(X,fun(V) -> case V of ok -> need(ok); _ -> ok end end).")
-    for op in ("ebi_mem:free(V)", "ebi_mem:write(V,0,<<>>)"):
-        check(root, f"""-spec via(A,fun((A)->ok)) -> ok.
+    for op, consumes in (("ebi_mem:free(V)", True), ("ebi_mem:write(V,0,<<>>)", False)):
+        for mode, accepted in (("buffer()", False), ("borrow(buffer())", False),
+                               ("borrow_mut(buffer())", not consumes), ("unique(buffer())", True)):
+            body = f"""-spec via(A,fun((A)->ok)) -> ok.
 via(X,F) -> F(X).
--spec run(unique(buffer())) -> ok.
-run(X) -> via(X,fun(V) -> {op}, ok end).""", PERMISSION)
+-spec run({mode}) -> ok.
+run(X) -> via(X,fun(V) -> {op}, ok end)"""
+            for flags in FLAGS:
+                check(root, body + ".", None if accepted else PERMISSION, flags)
+                if mode == "unique(buffer())":
+                    check(root, body + ", ebi_mem:free(X).", MOVED if consumes else None, flags)
     # The transitive requirement also belongs to the interface when only
     # the private helper changed its bound.
     invoke(root, "check", root / "send/dep/provider.ebi", "--require-interface",
@@ -362,7 +368,11 @@ def callers():
     yield "buffer()", "B", "ok", "@touch(B)", PERMISSION
     yield "borrow_mut(buffer())", "B", "ok", "@take(B), ok", PERMISSION
     yield "borrow_mut(buffer())", "B", "ok", "@touch(B), @view(B)", None
-    for body, error in (("@id(B), ok", PERMISSION),
+    for mode in ("buffer()", "borrow(buffer())", "borrow_mut(buffer())"):
+        yield mode, "B", "ok", "@id(B), ok", PERMISSION
+    for body, error in (("@id(B), ok", None),
+                        ("C=@id(B), ebi_mem:free(C)", None),
+                        ("A=B, C=@id(B), ebi_mem:free(C), @view(A)", MOVED),
                         ("@view(B), @touch(B), C=@take(B), ebi_mem:free(C)", None),
                         ("A=B, C=@take(B), ebi_mem:free(C), @view(A)", MOVED),
                         ("@stage({tag,B}), ok", "E_COPY")):

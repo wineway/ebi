@@ -1,0 +1,19 @@
+-module(transform).
+-export_ebi([refresh/1, finish/1]).
+
+-spec refresh(ebi_heap:cell(A)) -> ebi_heap:cell(A).
+refresh(C) -> update(C).
+
+-spec update(ebi_heap:cell(A)) -> ebi_heap:cell(A).
+update(C) ->
+    Saved = ebi_heap:load(C),
+    ok = ebi_heap:store(C, Saved),
+    C.
+
+-spec finish(ebi_heap:cell(A)) -> A.
+finish(C) ->
+    F = fun consume/1,
+    F(C).
+
+-spec consume(ebi_heap:cell(A)) -> A.
+consume(C) -> ebi_heap:take(C).

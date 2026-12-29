@@ -6,8 +6,10 @@
 #include "ebi/generic_resources.hpp"
 #include "contract_types.hpp"
 #include "owner_origins.hpp"
+#include "permissions.hpp"
 
 #include <algorithm>
+#include <iomanip>
 #include <sstream>
 
 namespace ebi {
@@ -15,24 +17,15 @@ namespace {
 bool named(const Ty& t, std::string_view module, std::string_view name) {
     return t && t->kind == K::Name && t->module == module && t->name == name;
 }
-bool independent(const Ty& t) {
-    return named(t, "ebi_mem", "buffer") || named(t, "ebi", "buffer") || heapCell(t);
-}
 bool restricted(const Ty& t, bool pure = false, bool input = false) {
     if (!t) return false;
-    if (independent(t) || (!input && named(t, "ebi", "slice")) || (!pure && named(t, "ebi", "once")) ||
+    if (resourceHandle(t) || (!input && named(t, "ebi", "slice")) || (!pure && named(t, "ebi", "once")) ||
         named(t, "ebi", "borrow_mut") || named(t, "ebi", "unique") ||
         named(t, "ebi", "local")) return true;
     return std::ranges::any_of(t->args, [&](const Ty& arg) { return restricted(arg, pure, input); });
 }
-Permission permission(const Ty& type, Permission fallback) {
-    if (named(type, "ebi", "unique")) return Permission::Own;
-    if (named(type, "ebi", "borrow_mut")) return Permission::Write;
-    if (named(type, "ebi", "borrow")) return Permission::Read;
-    return fallback;
-}
-
 ParameterContract parameter(const Ty& type, bool output = false) {
+    validatePositionModes(type);
     Permission mode = resourceType(type) ? (output ? Permission::Own : Permission::Read)
                                          : Permission::Value;
     ParameterContract result{type, mode};
@@ -42,7 +35,7 @@ ParameterContract parameter(const Ty& type, bool output = false) {
         else {
             if (result.explicitMode)
                 fail(t->loc, "E_PERMISSION: more than one permission on the same value");
-            result.permission = permission(t, mode);
+            result.permission = permissionQualifier(t);
             result.explicitMode = true;
         }
     }
@@ -54,6 +47,33 @@ ParameterContract parameter(const Ty& type, bool output = false) {
     return result;
 }
 
+
+// The source of a callback can be a parameter of a forwarding function.
+// Record the obligation on that function and recheck actual environments
+// after all the producing functions have their capture contracts.
+using CheckedContracts = std::map<const Function*, std::shared_ptr<FunctionContract>>;
+void checkPlainProjections(const Function& f, const CheckedContracts& checked) {
+    for (const auto& [site, loc] : f.contract->plainProjections) {
+        const auto& projections = f.callbacks->projections;
+        auto proof = projections.find(site);
+        if (proof == projections.end() || proof->second.unknown)
+            fail(loc, "E_RESOURCE_CAPTURE: cannot prove a plain callback field");
+        for (const auto& closure : proof->second.closures) {
+            const auto& contract = closure.owner->contract;
+            if (!contract || contract->captures.contains(closure.lambda))
+                fail(loc, "E_RESOURCE_CAPTURE: record field carries a captured resource");
+        }
+        for (const auto& [owner, inputs] : proof->second.inputs) {
+            auto receiver = checked.find(owner);
+            if (receiver == checked.end())
+                fail(loc, "E_RESOURCE_CAPTURE: missing callback source contract");
+            for (const auto& input : inputs)
+                receiver->second->permissions.insert(
+                    "arg" + std::to_string(input.parameter + 1) + ownerPosition(input.fields) +
+                    " no_resource_capture");
+        }
+    }
+}
 } // namespace
 
 std::string_view permissionName(Permission value) {
@@ -67,7 +87,7 @@ std::string_view permissionName(Permission value) {
 
 namespace {
 Ty canonical(const Ty& type, bool output, bool fixed = false) {
-    if (independent(type) && !fixed)
+    if (resourceHandle(type) && !fixed)
         return ty(K::Name, output ? "unique" : "borrow", {type}, "ebi");
     // A callback introduces its own input and output positions. An outer
     // borrow or return convention never changes its transfer contract.
@@ -81,7 +101,7 @@ Ty canonical(const Ty& type, bool output, bool fixed = false) {
     Types args;
     for (auto& child : type->args)
         args.push_back(canonical(child, output && !named(type, "ebi", "local"),
-                                 fixed || permission(type, Permission::Value) != Permission::Value));
+                                 fixed || permissionQualifier(type) != Permission::Value));
     return withArgs(type, std::move(args));
 }
 
@@ -152,9 +172,17 @@ bool modeType(const Ty& t) {
             t->name == "local" || t->name == "once");
 }
 
+bool resourceBuffer(const Ty& t) {
+    return named(t, "ebi_mem", "buffer") || named(t, "ebi", "buffer");
+}
+
+bool resourceHandle(const Ty& t) {
+    return resourceBuffer(t) || heapCell(t);
+}
+
 bool resourceType(const Ty& t) {
     if (!t || t->kind == K::Fun || t->kind == K::Pi) return false;
-    return independent(t) || std::ranges::any_of(t->args, resourceType);
+    return resourceHandle(t) || std::ranges::any_of(t->args, resourceType);
 }
 
 std::optional<Signature> memorySignature(const Node& x) {
@@ -207,15 +235,56 @@ std::string normalizedContract(const Function& f) {
            ") -> " + contractType(canonical(contract.output.type, true));
 }
 
+// The interface and the diagnostic dump use the same stable paths. A
+// callback returned through a field can still own a non-copyable capture
+// even when the call itself required only shared access, or never ran it.
+std::string closureContract(const Function& f) {
+    const auto& c = *f.contract;
+    std::ostringstream out;
+    auto fields = [&](const Path& path) { out << ownerPosition(path); };
+    if (c.callbacks) {
+        for (const auto& [slot, modes] : c.callbacks->access) {
+            out << "  access arg" << slot.parameter + 1;
+            fields(slot.fields);
+            for (auto mode : modes)
+                out << " " << callbackAccessName(mode);
+            out << '\n';
+        }
+        for (const auto& [slot, n] : c.callbacks->calls) {
+            out << "  receives arg" << slot.parameter + 1;
+            fields(slot.fields);
+            out << " invoke=" << (n > 1 ? "many" : n ? "one" : "zero") << '\n';
+        }
+        for (const auto& route : c.callbacks->results) {
+            out << "  retains arg" << route.source.parameter + 1;
+            fields(route.source.fields);
+            out << " in result";
+            fields(route.fields);
+            out << (route.captured ? ".capture" : "") << '\n';
+        }
+    }
+    for (auto& result : c.closureResults) {
+        out << "  environment result" << ownerPosition(result.path)
+            << " storage=unique invoke=" << permissionName(result.invocation) << " from "
+            << std::quoted(result.source) << ownerPosition(result.sourcePath) << '\n';
+    }
+    return out.str();
+}
+
 std::string dumpContract(const Function& f) {
     if (!f.contract) return {};
     auto& contract = *f.contract;
     std::ostringstream out;
     out << "  " << normalizedContract(f) << '\n';
+    out << closureContract(f);
+    for (auto& relation : contract.permissions)
+        out << "  permission " << relation << '\n';
     for (size_t i = 0; i < contract.inputs.size(); ++i) {
         auto& param = contract.inputs[i];
         if (param.permission == Permission::Value && !param.local && !param.once) continue;
-        out << "  parameter " << i + 1 << (param.explicitMode ? " explicit " : " default ")
+        out << "  parameter " << i + 1 << (!param.explicitMode ? " default " :
+                f.instanceOf && i < f.instanceOf->sig->inputs.size() &&
+                !modeType(f.instanceOf->sig->inputs[i]) ? " inferred " : " explicit ")
             << permissionName(param.permission) << (param.local ? " local" : "") << (param.once ? " once" : "") << '\n';
     }
     if (contract.output.permission != Permission::Value || !contract.resultSources.empty() || contract.output.local) {
@@ -251,11 +320,13 @@ void checkContracts(Program& program) {
             validateExport(f);
     auto localSources = localResultSources(program);
     OwnerFlows flows;
+    CheckedContracts checked;
     for (auto f : program.order) {
         auto c = std::make_shared<FunctionContract>();
         for (auto& t : f->sig->inputs) c->inputs.push_back(parameter(t));
         c->output = parameter(f->sig->output, true);
         c->callbacks = f->callbacks;
+        c->permissions = permissionRelations(*f);
         c->validateResult = f->exported &&
             (std::ranges::any_of(f->clauses, [](const Clause& clause) {
                 return !clause.body.empty() && clause.body.back()->origin;
@@ -274,8 +345,15 @@ void checkContracts(Program& program) {
         }
         if (auto it = localSources.labels.find(f); it != localSources.labels.end())
             c->resultSources.insert(it->second.begin(), it->second.end());
+        checked.emplace(f, c);
         f->contract = std::move(c);
         if (!flow.results.empty()) flows.emplace(f, std::move(flow));
+    }
+    // A factory supplied by the caller can be checked after its generic
+    // receiver. Validate uses once all producer contracts are available.
+    for (auto f : program.order) {
+        checkCallbackResults(*f, localSources);
+        checkPlainProjections(*f, checked);
     }
     inferOwnerOrigins(flows);
     inferUpdates(program);

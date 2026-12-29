@@ -1,0 +1,44 @@
+-module(higher).
+-export([direct/1, raw/1, mapped/1, applied/1, read/1, temporary/1, anonymous/1]).
+-type cell() :: ebi_heap:cell(u32()).
+-type output() :: bind_result:result(u32()).
+
+-spec value(unique(cell())) -> u32().
+value(C) -> ebi_heap:take(C).
+-spec get(cell()) -> output().
+get(C) -> {ok,ebi_heap:load(C)}.
+
+-spec direct(u32()) -> u32().
+direct(N) ->
+    {ok,C} = heap:new(N),
+    value(C).
+-spec raw(u32()) -> u32().
+raw(N) ->
+    {ok,C} = heap:new(N),
+    ebi_heap:take(C).
+-spec mapped(u32()) -> u32().
+mapped(N) ->
+    {ok,C} = heap:new(N),
+    {ok,V} = bind_result:map(fun value/1,bind_result:pure(C)),
+    V.
+-spec applied(u32()) -> u32().
+applied(N) ->
+    {ok,C} = heap:new(N),
+    {ok,V} = bind_result:ap({ok,fun value/1},bind_result:pure(C)),
+    V.
+-spec anonymous(u32()) -> u32().
+anonymous(N) ->
+    {ok,C} = heap:new(N),
+    {ok,V} = bind_result:map(fun(X) -> ebi_heap:take(X) end,bind_result:pure(C)),
+    V.
+-spec read(u32()) -> u32().
+read(N) ->
+    {ok,C} = heap:new(N),
+    {ok,N} = bind_result:bind({ok,C},fun get/1),
+    value(C).
+-spec temporary(u32()) -> u32().
+temporary(N) ->
+    {ok,C} = heap:new(N),
+    {ok,N} = bind_result:bind(bind_result:pure(C),fun get/1),
+    {ok,D} = heap:new(N),
+    value(D).

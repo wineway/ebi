@@ -1,0 +1,24 @@
+-module(record_move).
+-export([main/0, run/1]).
+-record(r, {t :: ebi_heap:cell(u32()), other :: u32()}).
+
+-spec main() -> u32().
+main() -> run(82).
+
+-spec run(u32()) -> u32().
+run(N) ->
+    {ok, C} = heap:new(N),
+    R = #r{t = C, other = 7},
+    Old = R,
+    Before = ebi_heap:load(R#r.t),
+    R := R#r{t = update(R#r.t)},
+    N = Before,
+    7 = Old#r.other,
+    7 = R#r.other,
+    ebi_heap:take(R#r.t).
+
+-spec update(unique(ebi_heap:cell(u32()))) -> ebi_heap:cell(u32()).
+update(C) ->
+    N = ebi_heap:load(C),
+    ok = ebi_heap:store(C, N div 2 + 1),
+    C.

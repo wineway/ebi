@@ -1,7 +1,9 @@
 #include "ebi/checker.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/specialize.hpp"
+#include "parameter_names.hpp"
 #include "pattern_coverage.hpp"
+#include "projections.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -32,6 +34,44 @@ Ty patternField(const Ty& input,size_t i) {
 }
 
 namespace {
+// Intersection for coverage can strip modes. Preserve the declared arms
+// when narrowing a resource-bearing subject to its matched constructors.
+// This does not make the subject a guard premise for exhaustiveness.
+Ty resourceAlternatives(const Ty& input, const Ty& matched) {
+    if (!resourceType(input))
+        return input;
+    if (modeType(input))
+        return withArgs(input, {resourceAlternatives(input->args.front(), matched)});
+    if (input->kind == K::Union) {
+        Types kept;
+        for (auto& arm : input->args)
+            if (meet(arm, matched)->kind != K::Bottom)
+                kept.push_back(resourceAlternatives(arm, matched));
+        if (kept.empty())
+            return input;
+        if (kept.size() == 1 && !input->layout) {
+            auto arm = restrictUsage(kept.front(), input->usageLimit);
+            return input->origins ? withOrigins(arm, input->origins) : arm;
+        }
+        return withArgs(input, std::move(kept));
+    }
+    if (input->kind == K::Product) {
+        auto fields = input->args;
+        // A computed tag may still be represented as a union inside the
+        // first field. Keep the original resource modes on the payload.
+        if (!fields.empty() && !headTags(fields.front()).empty()) {
+            auto head = meet(fields.front(), patternField(matched, 0));
+            if (!headTags(head).empty())
+                fields.front() = preserveUsage(fields.front(), head);
+        }
+        for (size_t i = 0; i < fields.size(); ++i)
+            if (resourceType(fields[i]))
+                fields[i] = resourceAlternatives(fields[i], patternField(matched, i));
+        return withArgs(input, std::move(fields));
+    }
+    return input;
+}
+
 Ty patternTypes(const Ty& subject,const Ty& matched);
 
 // Pattern intersection can rebuild a product from its narrowed fields.
@@ -179,8 +219,9 @@ Ty Checker::shape(const Node& pat,const Env& env,bool refined) {
     auto& xs=pat->args;
     switch (pat->op) {
     case Op::Var:
-        if (refined && pat->text!="_" && env.bindings.contains(pat->text))
-            return env.bindings.at(pat->text).type;
+        if (refined && pat->text != "_")
+            if (auto binding = env.operand(pat))
+                return binding->type;
         return ty(K::Any);
     case Op::Tuple: case Op::Cons: {
         Types fields;
@@ -588,19 +629,26 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
     // proves a fact about that input. A different captured value is independent.
     // Narrowing a value domain must never erase a storage mode, replace a
     // closure's captured local, or discharge an index obligation.
-    Node subject;
+    Node subject, resourceSubject;
     if (control && control->op==Op::Case && !scopedMatch(control) &&
         control->args.front()->op==Op::Var) {
         const auto& input=inputs.front();
         const auto& variable=control->args.front();
-        if (outer.bindings.at(variable->text).id==variable->binding && coverage::trackable(input))
-            subject=variable;
+        if (outer.bindings.at(variable->text).id==variable->binding) {
+            if (coverage::trackable(input))
+                subject=variable;
+            else if (resourceType(input))
+                resourceSubject=variable;
+        }
     }
+    const bool anonymous=control && control->op==Op::Lambda;
+    const Env empty;
+    const auto& patternScope=anonymous ? empty : outer;
     std::set<std::string> guardVars;
     if (conditional) {
         for (const auto& [name,_] : outer.bindings) guardVars.insert(name);
     } else if (!scopedMatch(control) && !lengthInstance && !outer.bindings.empty())
-        guardVars=coverage::captures(cs,outer,subject);
+        guardVars=coverage::captures(cs,outer,subject,anonymous);
     for (const auto& name : guardVars) space.push_back(zonk(outer.bindings.at(name).type));
     for (auto& t : space) t=adtSpace(t);
     auto domain=ty(K::Product,{},space);
@@ -619,22 +667,37 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
             coveredConditional=true;
             break;
         }
+        // The success edge has now checked the remaining statements of
+        // this layer. Even a later bind selects fail/1 for an earlier miss.
+        if (maybe && maybe->head && scopedMatch(control) && outputs.size() == 1)
+            maybeFailure(control, uncertain ? "coverage not proved for " + show(remaining)
+                                            : "uncovered input " + witness(remaining));
         Env start=outer;
+        // Each anonymous clause binds its own parameters. The same
+        // spelling can still denote a capture in a different clause.
+        if (anonymous)
+            for (const auto& name : parameterNames(c.patterns))
+                if (auto old=start.bindings.extract(name); old)
+                    start.priorVersions.emplace(old.mapped().id,std::move(old.mapped()));
         Types raw;
         for (auto& p : c.patterns) raw.push_back(shape(p,start,false));
         if (!conditional && !guardVars.empty()) raw.resize(space.size(),ty(K::Any));
         Ty matched=conditional?remaining:meet(remaining,ty(K::Product,{},raw));
         if (matched->kind==K::Bottom || std::ranges::any_of(unresolved,[&](const Clause* prior) {
-                return coverage::subsumes(prior->patterns,c.patterns,outer);
+                return coverage::subsumes(prior->patterns,c.patterns,patternScope);
             }))
             fail(c.loc,"unreachable clause or incompatible pattern");
         if (subject) {
             auto& variable=start.bindings.at(subject->text);
             variable.type=patternTypes(variable.type,patternField(matched,0));
+        } else if (resourceSubject) {
+            auto& variable=start.bindings.at(resourceSubject->text);
+            variable.type=resourceAlternatives(variable.type,patternField(matched,0));
         }
         size_t column=inputs.size();
         for (const auto& name : guardVars) {
-            start.bindings.at(name).type=patternTypes(space[column],patternField(matched,column));
+            if (auto it=start.bindings.find(name); it!=start.bindings.end())
+                it->second.type=patternTypes(space[column],patternField(matched,column));
             ++column;
         }
         bool linear=true;
@@ -674,8 +737,12 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
                     s=meet(s,branch.bindings.at(subject->text).type);
                 row.push_back(s);
             }
-            for (auto& name : guardVars)
-                row.push_back(branch.bindings.at(name).type);
+            for (auto& name : guardVars) {
+                // A local guard on a shadowing parameter imposes no
+                // restriction on the separate outer capture column.
+                const auto& binding=branch.bindings.at(name);
+                row.push_back(binding.id==outer.bindings.at(name).id ? binding.type : ty(K::Any));
+            }
             auto product=ty(K::Product,{},row);
             // A guard can supply the missing type of an inferred parameter.
             // Compare all three domains under the same solved constraints.
@@ -693,7 +760,7 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
                            c.patterns.front()->binding==subject->binding))
                 return subtractRow(branch);
             if (!scopedMatch(control) && !lengthInstance) {
-                if (auto rows=coverage::equalities(c.patterns,outer,branch,guardVars)) {
+                if (auto rows=coverage::equalities(c.patterns,patternScope,branch,guardVars)) {
                     for (const auto& row : *rows) subtractRow(row);
                     return;
                 }
@@ -717,6 +784,7 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
                 if (!conditional)
                     walk(test,[&](const Node& x) {
                         if (x->op==Op::Var && outer.bindings.contains(x->text) &&
+                            outer.bindings.at(x->text).id==x->binding &&
                             !guardVars.contains(x->text) && !(subject && x->binding==subject->binding))
                             captured=true;
                     });
@@ -784,8 +852,20 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
             fail(loc,message);
         std::cerr << loc.str() << ": warning: W_NON_EXHAUSTIVE: " << message << '\n';
     }
-    if ((publish || control) && !exits.empty()) {
-        if (publish) outer=merge(exits,outer);
+    if ((publish || (control && !anonymous)) && !exits.empty()) {
+        if (publish) {
+            auto scope=merge(exits,outer);
+            // A single normal exit can publish a binding too. Give that
+            // use its own name at the join, so a use inside the arm cannot
+            // be mistaken for a reason to retain the owner after the arm.
+            if (control && exits.size()==1)
+                for (auto& [name,binding] : scope.bindings) {
+                    auto prior=outer.bindings.find(name);
+                    if (prior==outer.bindings.end() || prior->second.id!=binding.id)
+                        binding.id=++fresh;
+                }
+            outer=std::move(scope);
+        }
         if (control) {
             // A maybe expression exports its result, never its names. Keep
             // evidence for the selected value or aggregate without joining
@@ -794,7 +874,7 @@ Ty Checker::clauses(const Clauses& cs,const Types& inputs,Env& outer,Ty expected
             auto& joinedScope=publish ? outer : local;
             control->merges.clear();
             for (auto& [name, binding] : joinedScope.bindings) {
-                BindingMerge joined{binding.id};
+                BindingMerge joined{binding.id, {}, name};
                 for (size_t i = 0; i < exits.size(); ++i) {
                     auto found = exits[i].bindings.find(name);
                     if (found != exits[i].bindings.end() && found->second.id != binding.id)

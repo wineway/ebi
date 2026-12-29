@@ -53,6 +53,10 @@ struct RuntimeExpr {
 // cannot identify an expansion or a particular Applicative implementation.
 enum class TupleExpansion { None, All, Sequence };
 
+// A single direct introduction participates in Monad normalization
+// even when optional inlining is disabled. Other proven introductions
+// are candidates only for the budgeted producer pass.
+enum class MonadBody { Ordinary, Operation, DirectIntroduction, Introduction };
 struct RuntimeFunction {
     Key key;
     Loc loc;
@@ -72,6 +76,12 @@ struct RuntimeFunction {
     // Both the general body and its checked length instances identify the
     // general entry in this module. A private ordinal has no source identity.
     std::optional<Key> indexTemplate;
+    // Checked operation or wrapper with a resolved Monad implementation.
+    // This identity does not depend on the layout of its result.
+    MonadBody monadBody{};
+    bool introducesMonad() const {
+        return monadBody == MonadBody::DirectIntroduction || monadBody == MonadBody::Introduction;
+    }
 };
 
 struct RuntimeModule {

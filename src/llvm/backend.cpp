@@ -46,6 +46,7 @@ struct Plan final : TargetPlan {
     std::optional<HostInteger> host;
     bool ir{}, assembly{}, layout{}, allocation{}, optimization{}, versionLoops{true}, stack{}, cells{};
     bool standalone{};
+    std::optional<Loc> handoff;
     EntryClosures fixedEntries;
     std::string lto;
     std::optional<ProfileInput> profile;
@@ -115,11 +116,11 @@ void optimize(llvm::Module& module, llvm::TargetMachine& machine, unsigned level
     pipeline.run(module, modules);
 }
 
-void writeIr(const llvm::Module& module, const fs::path& path) {
+std::string irText(const llvm::Module& module) {
     std::string text;
     llvm::raw_string_ostream out(text);
     module.print(out, nullptr);
-    writeFile(path, text);
+    return text;
 }
 
 // Only these companions can be retired by a later build of the same
@@ -235,7 +236,9 @@ llvm::json::Array countSites(const llvm::Module& module) {
                     ++indirect;
             }
             stack += llvm::isa<llvm::AllocaInst>(instruction);
-            branches += llvm::isa<llvm::BranchInst>(instruction);
+            // A single switch is one dispatch site, just like a branch.
+            // A change in dispatch representation must not hide its cost.
+            branches += llvm::isa<llvm::BranchInst, llvm::SwitchInst>(instruction);
             loads += llvm::isa<llvm::LoadInst>(instruction);
             stores += llvm::isa<llvm::StoreInst>(instruction);
             fp += instruction.getOpcode() == llvm::Instruction::FMul ||
@@ -643,6 +646,21 @@ public:
             auto report =
                 translate(program, source, *ir, probe, plan->versionLoops && plan->level >= 2,
                           plan->lowering, plan->host ? &*plan->host : nullptr);
+            if (!plan->handoff && !report.getArray("handoffs")->empty()) {
+                plan->handoff = source.loc;
+                for (auto& function : source.functions) {
+                    if (!function.contract)
+                        continue;
+                    const auto& events = function.contract->events;
+                    auto it = std::ranges::find_if(events, [](const ResourceEvent& event) {
+                        return event.action == Action::Move || event.action == Action::Return;
+                    });
+                    if (it == events.end())
+                        continue;
+                    plan->handoff = it->loc;
+                    break;
+                }
+            }
             dispatched |= report.getObject("cpu_dispatch") != nullptr;
             if (!plan->fixedEntries.empty())
                 prepareEntryContracts(source, plan->fixedEntries, *ir);
@@ -651,7 +669,7 @@ public:
                     usedHost |= adapter->isDeclaration() && !adapter->use_empty();
             check(*ir, source.loc);
             if (program.needsMemory)
-                plan->cells |= auditCells(program, *ir, false);
+                plan->cells |= auditCells(program, *ir, false, plan->lowering);
             auditTransfers(program, *ir);
             auditUpdates(program, *ir);
             plan->prepared.emplace(
@@ -754,8 +772,19 @@ public:
                 prepareStackContracts(program, module);
             check(module, source.loc);
             auto before = countSites(module);
-            if (plan.ir)
-                writeIr(module, staging / (source.name + ".before.ll"));
+            // Bind both IR stages even when --emit-llvm was not requested.
+            // Verification regenerates this evidence from the checked input.
+            llvm::json::Object handoffChecks;
+            auto snapshot = [&](bool optimized) {
+                if (!plan.ir && !plan.handoff)
+                    return;
+                auto text = irText(module);
+                if (plan.ir)
+                    writeFile(staging / (source.name + (optimized ? ".ll" : ".before.ll")), text);
+                if (plan.handoff)
+                    handoffChecks[optimized ? "after_sha256" : "before_sha256"] = digest(text);
+            };
+            snapshot(false);
             optimize(module, *machine, plan.level, report, source.loc);
             check(module, source.loc);
             if (!plan.fixedEntries.empty())
@@ -779,12 +808,15 @@ public:
             auditTransfers(program, module);
             auditUpdates(program, module);
             if (plan.cells)
-                auditCells(program, module, true);
+                auditCells(program, module, true, plan.lowering);
             report["transfers"] = transferReport(program);
             report["updates"] = updateReport(program);
             llvm::json::Value after = countSites(module);
-            if (plan.ir)
-                writeIr(module, staging / (source.name + ".ll"));
+            snapshot(true);
+            if (plan.handoff) {
+                handoffChecks["method"] = "SSA identity and receiver, replayed LLVM IR and ELF";
+                report["handoff_validation"] = std::move(handoffChecks);
+            }
             if (plan.assembly) {
                 auto copy = llvm::CloneModule(module);
                 generate(*copy, *machine, staging / (source.name + ".s"),
@@ -827,6 +859,10 @@ public:
                     extra[key] = report[key];
                 if (!report.getArray("cells")->empty()) extra["cells"] = report["cells"];
                 if (!report.getArray("updates")->empty()) extra["updates"] = report["updates"];
+                if (plan.handoff) {
+                    extra["handoffs"] = report["handoffs"];
+                    extra["handoff_validation"] = report["handoff_validation"];
+                }
                 if (report.get("profile"))
                     extra["profile"] = report["profile"];
                 if (report.get("lto"))
@@ -954,8 +990,11 @@ public:
         bool batch = stage == ArtifactStage::Compile;
         const bool verifyHost = plan.host || plan.lowering.dispatch || !plan.fixedEntries.empty() ||
                                 !plan.lto.empty() || plan.profile;
+        // Standalone object probes also exercise independently assembled,
+        // equivalent ELF inputs. Only a complete compilation owns the IR
+        // and the target pipeline used to produce a handoff report.
         if (!verifyHost && !plan.standalone && !plan.cells &&
-            !(batch && !updateReport(program).empty()))
+            !(batch && (plan.handoff || !updateReport(program).empty())))
             return;
         TempDir reference;
         emit(program, targetPlan, reference.path());
@@ -972,8 +1011,12 @@ public:
                 std::string code = !plan.runtime.empty() ? "E_LINK_ARTIFACT: "
                                    : verifyHost          ? "E_LLVM_ARTIFACT: "
                                    : plan.cells          ? "E_CELL_ARTIFACT: "
-                                                         : "E_UPDATE_ARTIFACT: ";
-                throw Error(code + "missing or inconsistent checked artifact " + path.string());
+                                   : !updateReport(program).empty() ? "E_UPDATE_ARTIFACT: "
+                                                                    : "E_TRANSFER_COST: ";
+                auto reason = code + "missing or inconsistent checked artifact " + path.string();
+                if (plan.handoff)
+                    fail(*plan.handoff, reason + " during ownership transfer replay");
+                throw Error(reason);
             }
         }
         // Loading is limited to the private, independently emitted reference.

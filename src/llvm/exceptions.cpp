@@ -2,6 +2,8 @@
 #include "emitter.hpp"
 #include "runtime_visit.hpp"
 
+#include <llvm/Support/SaveAndRestore.h>
+
 #include <algorithm>
 #include <limits>
 
@@ -10,7 +12,7 @@ namespace {
 // Keep the owner of an undelivered value, including a tagged payload.
 // SSA identities are local to the current segment, also after resumption.
 bool carries(const Value& value, const Owner& held) {
-    if (value.data == held.identity)
+    if (held.names(value.data))
         return true;
     for (const auto& field : value.fields)
         if (carries(field, held))
@@ -147,17 +149,28 @@ bool Emitter::literalError(const RuntimeNode& node) {
     return true;
 }
 
-bool supportsPendingBuffer(const FunctionContract& contract, bool tagged) {
-    // The checked buffer ABI delivers one handle, either directly or as
-    // the sole payload of {ok, B}. No alias or field selection is needed.
-    const Path payload = tagged ? Path{{1, 2, "ok"}} : Path{};
-    for (const auto& [_, plans] : contract.pendingCleanups) {
-        if (plans.size() != 1)
+bool supportsPendingOwners(const RuntimeFunction& function, bool handle, bool tagged) {
+    const auto& pending = function.contract->pendingCleanups;
+    if (pending.empty())
+        return true;
+    // The checked ABI delivers a single handle. A local try can instead
+    // hold a static closure across after. Its owned fields are explicit
+    // SSA values, all retained by carries() and cancelled on failure.
+    std::set<unsigned> closures;
+    visitTerms(function.clauses, [&](const RuntimeNode& node) {
+        if (node->op == Op::Try && node->type && base(node->type)->kind == K::Fun)
+            closures.insert(node->valueId);
+    });
+    const Path payload = tagged ? Path{{1, 2, {"ok"}}} : Path{};
+    for (const auto& [site, plans] : pending) {
+        bool closure = closures.contains(site);
+        if (!closure && (!handle || plans.size() != 1))
             return false;
-        const auto& plan = plans.front();
-        if (plan.path != payload || !plan.exceptionOnly || plan.immediate ||
-            !plan.existing.empty() || !plan.forwarded.empty() || !plan.binding.empty())
-            return false;
+        for (const auto& plan : plans)
+            if ((closure ? !plan.path.empty() : plan.path != payload) || !plan.exceptionOnly ||
+                plan.immediate || !plan.existing.empty() || !plan.forwarded.empty() ||
+                !plan.binding.empty())
+                return false;
     }
     return true;
 }
@@ -167,6 +180,7 @@ bool supportsPendingBuffer(const FunctionContract& contract, bool tagged) {
 void Emitter::bindScope(const RuntimeNode& node, const Env& env, OnSuccess next, bool discarded) {
     const auto depth = afterScopes.size();
     AfterScope scope;
+    scope.context = specialization;
     scope.next = next;
     scope.source = node;
     scope.discarded = discarded;
@@ -183,7 +197,12 @@ void Emitter::joinNormal(AfterScope& scope, const Value& result) {
     if (!scope.join)
         scope.join.emplace(block(scope.cleanup ? "after.join" : "try.join"), owners);
     auto& join = *scope.join;
-    if (join.owners != owners)
+    if (!scope.discarded && !join.results.empty() &&
+        (result.kind == Value::Callback) != (join.results.front().kind == Value::Callback))
+        reject(scope.source->loc, "try paths have incompatible callback representations");
+    if (!scope.discarded && result.kind == Value::Callback)
+        join.closurePaths.push_back(owners);
+    else if (join.owners != owners)
         reject(scope.source->loc, "try paths have different outstanding resource cleanups");
     if (!scope.discarded)
         join.results.push_back(result);
@@ -200,6 +219,7 @@ void Emitter::finishBinds(size_t depth) {
         afterScopes.pop_back();
         if (!scope.join)
             continue;
+        llvm::SaveAndRestore activeExpansion(specialization, scope.context);
         auto& join = *scope.join;
         if (join.exits.size() == 1) {
             auto* predecessor = join.exits.front();
@@ -217,6 +237,18 @@ void Emitter::finishBinds(size_t depth) {
                                       scope.source->loc, true);
             if (!value.logical)
                 value.logical = scope.source->type;
+            if (join.closurePaths.size() > 1) {
+                // A handler can supply a different closure with different
+                // owners. Only names present on every exit are available
+                // independently of the returned environment's PHIs.
+                auto common = owners;
+                std::erase_if(common, [&](const Owner& held) {
+                    return std::ranges::any_of(join.closurePaths, [&](const auto& path) {
+                        return !std::ranges::contains(path, held);
+                    });
+                });
+                joinOwners(common, join.closurePaths, join.exits, value, scope.source->loc);
+            }
         }
         if (scope.cleanup)
             runAfter(scope, &value, nullptr);
@@ -279,9 +311,11 @@ void Emitter::protectedSequence(const RuntimeNode& node, Env& env) {
                                                 {"path", "preserve pending result or exception"}});
         afterScopes.push_back({parts[2], env});
         afterScopes.back().source = node;
+        afterScopes.back().context = specialization;
     }
     if (!handlers.empty()) {
         AfterScope scope;
+        scope.context = specialization;
         scope.bindings = env;
         scope.protectedDepth = owners.size();
         llvm::json::Array reasons;
@@ -399,6 +433,7 @@ void Emitter::handleError(AfterScope& scope, V* error) {
 
 void Emitter::runAfter(const AfterScope& scope, const Value* result, V* error) {
     AfterScope pending;
+    pending.context = specialization;
     if (result)
         pending.result = *result;
     pending.error = error;
@@ -411,6 +446,7 @@ void Emitter::runAfter(const AfterScope& scope, const Value* result, V* error) {
 void Emitter::completeScope(const Value* result, V* error, const Loc& loc) {
     auto scope = std::move(afterScopes.back());
     afterScopes.pop_back();
+    llvm::SaveAndRestore activeExpansion(specialization, scope.context);
     auto incoming = owners;
     if (scope.handlers.empty()) {
         // The body relinquishes its locals before entering after. On the

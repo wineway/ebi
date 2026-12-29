@@ -1,5 +1,7 @@
 #include "ebi/variants.hpp"
+#include "ebi/contracts.hpp"
 #include "ebi/core.hpp"
+#include "ebi/heap.hpp"
 
 #include <algorithm>
 #include <iomanip>
@@ -33,6 +35,13 @@ namespace {
 bool closedField(const Ty& type) {
     if (!type || type->layout)
         return false;
+    // Private selections can hold an opaque handle in an SSA column.
+    // The storage ABI still admits only its independently verified scalars.
+    if (type->kind == K::Name) {
+        auto value = base(type);
+        return heapCell(value) ||
+               (value->name == "buffer" && (value->module == "ebi_mem" || value->module == "ebi"));
+    }
     switch (type->kind) {
     case K::Literal:
     case K::Atom: // A Result reason can be an arbitrary atom.
@@ -69,7 +78,7 @@ bool overlap(const VariantAlternative& a, const VariantAlternative& b) {
 std::optional<VariantShape> variantShape(const Ty& type) {
     if (!type || type->layout)
         return {};
-    VariantShape shape{{}, type->application};
+    VariantShape shape{{}, type->origins};
     auto add = [&](const Ty& t) {
         auto alt = variantAlternative(t);
         if (!alt || !std::ranges::all_of(alt->fields, closedField))
@@ -93,6 +102,11 @@ std::optional<VariantShape> variantShape(const Ty& type) {
 
 namespace {
 std::optional<VariantShape> taggedShape(const Ty& type) {
+    // Opaque handles can participate in a private SSA join. They cannot
+    // authorize an ordinary variant projection in the erased program:
+    // the checked resource contract still owns each projection and exit.
+    if (resourceType(type))
+        return {};
     // Leave ordinary atom tests (including boolean guards) alone.
     auto tuple = [](const Ty& t) {
         return t && t->kind == K::Product;
@@ -262,10 +276,11 @@ class Analysis {
         if (fresh || !it->second || it->second == type)
             return;
         auto& prior = it->second;
-        if (prior->application && type->application &&
-            !equal(prior->application, type->application))
+        if (!prior->origins.possible.empty() || !type->origins.possible.empty() ||
+            (prior->origins.selected && type->origins.selected &&
+             !equal(prior->origins.selected, type->origins.selected)))
             prior.reset();
-        else if (subtype(prior, type) && (!prior->application || type->application))
+        else if (subtype(prior, type) && (!prior->origins.selected || type->origins.selected))
             prior = type;
         else if (!subtype(type, prior))
             prior.reset();
@@ -390,8 +405,10 @@ std::string describeVariant(const VariantAnnotation& info) {
             out << "/" << alt.fields.size() + 1 << "(" << display(alt.fields) << ")";
     }
     out << "]";
-    if (info.shape.application)
-        out << " application=" << show(info.shape.application);
+    if (info.shape.origins.selected)
+        out << " application=" << show(info.shape.origins.selected);
+    for (const auto& head : info.shape.origins.possible)
+        out << " possible=" << show(head);
     if (info.alternative)
         out << " alternative=" << *info.alternative;
     if (info.field)

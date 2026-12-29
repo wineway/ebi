@@ -4,6 +4,7 @@
 #include "ebi/numbers.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/generic_resources.hpp"
+#include "permissions.hpp"
 #include "ebi/specialize.hpp"
 #include "ebi/generics.hpp"
 #include "ebi/tuple_expansion.hpp"
@@ -119,7 +120,10 @@ bool discardableArgument(const Node& e) {
     }
 }
 Ty callable(const Ty& t) {
-    return t && t->kind==K::Name && t->module=="ebi" && t->name=="once" ? t->args[0] : t;
+    auto inner = t;
+    while (inner && modeType(inner))
+        inner = inner->args[0];
+    return inner && inner->kind == K::Fun ? inner : t;
 }
 void freeTypes(const Ty& t,std::set<std::string>& vars) {
     if (t->kind==K::Var) vars.insert(t->name);
@@ -194,6 +198,12 @@ bool shapeFits(const Ty& actual,const Ty& formal) {
     return meet(base(actual),base(formal))->kind!=K::Bottom;
 }
 } // namespace
+
+Ty tupleSizeType(const Ty& input) {
+    return projectAlternatives(input,[](const Ty& t) {
+        return t->kind==K::Product ? integer(t->args.size()) : natural();
+    });
+}
 
 Ty Checker::meta() { return ty(K::Meta,"?"+std::to_string(++fresh)); }
 Ty Checker::zonk(const Ty& t) {
@@ -720,6 +730,14 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
         unify(formal->args.front(),base(a)->args.front(),e,subst,env,callbackInputs);
         return;
     }
+    // A variable for the complete argument keeps its mode. Variables
+    // inside its shape infer from the payload after removing access modes.
+    if (formal->kind != K::Var) {
+        while (modeType(a) && a->name != "local" && a->name != "once")
+            a = zonk(a->args[0]);
+        if (a->kind == K::Bottom)
+            return;
+    }
     if (formal->kind==K::Var) {
         auto [it,first]=subst.emplace(formal->name,a);
         // Equal value domains can retain different machine formats after
@@ -857,7 +875,7 @@ Ty Checker::apply(const Node& e,const Signature& sig,const Nodes& args,Env& env,
             known=instanceArguments(known);
             if (arg->op==Op::Lambda && !dependent(formal))
                 context=lambdaHint(formal,known);
-        } else if ((heads || formal->application) && arg->op==Op::Call && !dependent(formal)) {
+        } else if ((heads || formal->origins.selected) && arg->op==Op::Call && !dependent(formal)) {
             // A nested call can use the named container as a hint. Its
             // missing payload (e.g. an error or none) cannot supply a free
             // type variable from this call as evidence for later callbacks.
@@ -1014,6 +1032,8 @@ Ty Checker::sequence(const Nodes& body,Env& env,Ty expected) {
         if (proof)
             for (auto& arg : e->args)
                 arg->preserveEvaluation=!current->pure() && !arg->erased && !discardableArgument(arg);
+        if (last && maybe && maybe->tail == e && maybe->head)
+            checkMaybeResult(e, t);
         if (last) require(e,t,expected,env,!current->pure());
     }
     return t;
@@ -1028,19 +1048,26 @@ Ty Checker::lambda(const Node& e,Env& env,Ty hint) {
     if (hint && hint->kind==K::Fun && !hint->args.empty()) {
         if (hint->args.size()!=arity+1) fail(e->loc,"callback arity mismatch");
         inputs.assign(hint->args.begin(),hint->args.end()-1);
-        if (!contains(hint->args.back(),K::Var)) result=hint->args.back();
+        // A named constructor can retain an open payload even after its
+        // structural context was widened. In particular, a payload-free
+        // fail/1 must not fix the successful result of bind/2 to term().
+        const auto& output = hint->args.back();
+        if (output && !contains(output, K::Var) && !contains(output->origins.selected, K::Var))
+            result = output;
     } else
         for (size_t i=0;i<arity;++i) inputs.push_back(domain(e->clauses,i));
     Env scope=env;
-    for (auto& c : e->clauses)
-        for (auto& p : c.patterns)
-            walk(p,[&](const Node& x){if (x->op==Op::Var) scope.bindings.erase(x->text);});
     auto savedLimit=captureLimit;
-    captureLimit=fresh;
-    auto output=clauses(e->clauses,inputs,scope,result,true);
+    if (e->continuation) {
+        if (maybe && maybe->expected && monadApplication(maybe->expected, e->loc))
+            result = maybe->expected;
+    } else
+        captureLimit = fresh;
+    auto output=clauses(e->clauses,inputs,scope,result,true,false,false,{},e);
     captureLimit=savedLimit;
     const bool declared = hint && hint->kind == K::Fun && !hint->args.empty();
     for (auto& input : inputs) input = declared ? zonk(input) : inferredInput(zonk(input));
+    inferPayloadModes(e->clauses, inputs, zonk(output));
     return function(inputs,zonk(output));
 }
 
@@ -1337,9 +1364,7 @@ Ty Checker::builtin(const Node& e,Env& env,Ty hint) {
     if ((n=="tuple_size" || n=="size") && arity==1) {
         auto tuple=ty(K::Tuple);
         call({n=="size" ? unionOf({tuple,ty(K::Bits)}) : tuple},natural());
-        return projectAlternatives(xs[0]->type,[](const Ty& t) {
-            return t->kind==K::Product ? integer(t->args.size()) : natural();
-        });
+        return tupleSizeType(xs[0]->type);
     }
     if (n=="element" && arity==2) {
         call({range(1,{}),ty(K::Tuple)},any);
@@ -1429,6 +1454,10 @@ Ty Checker::builtin(const Node& e,Env& env,Ty hint) {
 }
 
 Ty Checker::infer(const Node& e,Env& env,Ty hint) {
+    // A maybe input is synthesized once to select the operation. Reuse
+    // that judgment when it becomes the first argument of bind/2.
+    if (maybe && maybe->checked.erase(e))
+        return e->type;
     if (e->gc && (inGuard || inProof || current->pure() || current->erased()))
         fail(*e->gc,"E_GC_SITE: gc:hint/1 requires a runtime expression");
     if (e->stack && (inGuard || current->pure()))
@@ -1462,9 +1491,10 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
         if (auto t=construct(e,env,hint)) return t;
     switch (e->op) {
     case Op::Var: {
-        auto it=env.bindings.find(e->text);
-        if (it==env.bindings.end()) fail(e->loc,"unbound variable "+e->text);
-        auto& b=it->second;
+        auto binding = env.operand(e);
+        if (!binding)
+            fail(e->loc, "unbound variable " + e->text);
+        auto& b = *binding;
         if (b.erased && !inProof && !current->erased())
             fail(e->loc,"E_PROOF_RUNTIME: erased parameter "+e->text+" affects runtime behavior");
         e->binding=b.id;
@@ -1638,7 +1668,8 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
             constrainHeapUse(*current,e,sub);
             genericUsage.add(current,e,sub);
             if (instanceNeed(e,sig,sub)==InstanceNeed::Required) bindInstance(e,sig,sub,{});
-            t=substitute(t,instanceArguments(sub));
+            t = e->target->instanceOf ? function(e->target->sig->inputs, e->target->sig->output)
+                                      : substitute(t, instanceArguments(sub));
         }
         return t;
     }
@@ -1671,7 +1702,8 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
     case Op::Lambda: return lambda(e,env,hint);
     case Op::Block: return sequence(xs,env,hint);
     case Op::Case: {
-        if (scopedMatch(e)) return conditionalMatch(e,env,hint);
+        if (scopedMatch(e))
+            return maybeBlock(e, env, hint);
         auto input=infer(xs[0],env);
         if (xs[0]->arenaIntrinsic) {
             auto& handle=e->clauses.front().patterns.front()->args[1];
@@ -1810,6 +1842,10 @@ void Checker::check(Function& f) {
         walk(f.clauses,[&](const Node& x){
             if (x->type) x->type=generalize(zonk(x->type),vars);
         });
+    }
+    if (!f.instanceOf) {
+        auto declared = f.sig->inputs;
+        inferPayloadModes(f.clauses, f.sig->inputs, f.sig->output, &declared);
     }
     recordResult(f,output);
 }

@@ -342,9 +342,30 @@ void checkHeapInstances(const Program& program) {
     for (auto f : program.order)
         if (f->instanceOf)
             materialized.insert(f->instanceOf);
+    // A checked library can publish a storage template before its first
+    // client exists. Follow statically selected uses, including private
+    // forwarding definitions. This set describes bodies retained as source
+    // only. It supplies no evidence for an invocation or a native export.
+    std::set<const Function*> templates;
+    std::vector<const Function*> pending;
+    auto retain = [&](const Function* f) {
+        if (f && !f->instanceOf && !f->cellConstraints.empty() && templates.insert(f).second)
+            pending.push_back(f);
+    };
+    for (auto f : program.order)
+        if (f->checkedExport)
+            retain(f);
+    while (!pending.empty()) {
+        auto f = pending.back();
+        pending.pop_back();
+        walk(f->clauses, [&](const Node& e) {
+            if (!e->erased && (e->op == Op::Call || e->op == Op::Ref))
+                retain(e->target);
+        });
+    }
     for (auto f : program.order) {
         if (!f->cellConstraints.empty()) {
-            if (f->exported || !materialized.contains(f))
+            if (f->exported || (!materialized.contains(f) && !templates.contains(f)))
                 fail(f->loc,
                      "E_HEAP_STORAGE: a concrete specialization is required for " + f->name());
             continue;
@@ -369,6 +390,19 @@ Ty heapPayload(const Ty& result, const Ty& first, bool allocation) {
     if (allocation)
         return allocationHint(result);
     auto cell = base(first);
+    // Joining the old record with a rebuilt version can retain both
+    // unique(cell(T)) and cell(T). They have one storage layout. Keep
+    // the original alternatives for the permission and ownership checks.
+    if (cell->kind == K::Union) {
+        Ty common;
+        for (const auto& arm : cell->args) {
+            auto payload = heapPayload({}, arm, false);
+            if (!payload || (common && !equal(common, payload)))
+                return {};
+            common = common ? mergeConstructorEvidence(common, payload) : payload;
+        }
+        return common;
+    }
     return heapCell(cell) ? cell->args[0] : Ty{};
 }
 

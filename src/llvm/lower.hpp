@@ -35,9 +35,10 @@ enum Status : unsigned {
 
 std::string symbol(const std::string& module, const Key& key);
 Ty scalarDomain(const Ty& source);
-bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized);
 bool needsStack(const RuntimeProgram& program);
 bool mayParkHere(const RuntimeFunction& function);
+bool record(const Ty& type);
+bool statusUnion(const Ty& type);
 bool needsMailbox(const RuntimeProgram& program);
 bool needsProcesses(const RuntimeProgram& program);
 bool needsContext(const RuntimeProgram& program);
@@ -54,6 +55,8 @@ struct LoweringOptions {
     std::optional<CpuLimit> dispatch;
     bool separateUnits{};
 };
+bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized,
+                const LoweringOptions& options = {});
 llvm::json::Object translate(const RuntimeProgram& program, const RuntimeModule& owner,
                              llvm::Module& output, bool probe, bool versionLoops,
                              LoweringOptions lowering = {}, const HostInteger* host = nullptr);

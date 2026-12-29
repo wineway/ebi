@@ -19,7 +19,7 @@ Ty withArgs(const Ty& t, Types args) {
     if (args == t->args)
         return t;
     return std::make_shared<const Type>(t->kind,t->name,std::move(args),t->module,t->loc,
-                                        t->layout,t->application,t->numericFormat,t->usageLimit);
+                                        t->layout,t->origins,t->numericFormat,t->usageLimit);
 }
 
 Ty withLayout(const Ty& t, std::shared_ptr<const LayoutSpec> layout) {
@@ -36,13 +36,19 @@ Ty withLayout(const Ty& t, std::shared_ptr<const LayoutSpec> layout) {
         layout=std::move(applied);
     }
     return std::make_shared<const Type>(t->kind,t->name,t->args,t->module,t->loc,
-                                        std::move(layout),t->application,t->numericFormat,t->usageLimit);
+                                        std::move(layout),t->origins,t->numericFormat,t->usageLimit);
 }
 
-Ty withApplication(const Ty& t,const Ty& application) {
-    if (application==t->application) return t;
+Ty withOrigins(const Ty& t, ConstructorOrigins origins) {
+    if (origins==t->origins) return t;
     return std::make_shared<const Type>(t->kind,t->name,t->args,t->module,t->loc,
-                                        t->layout,application,t->numericFormat,t->usageLimit);
+                                        t->layout,std::move(origins),t->numericFormat,t->usageLimit);
+}
+
+Ty constructorApplication(const Ty& t) {
+    if (!t) return {};
+    if (t->origins) return t->origins.selected;
+    return t->kind==K::Hkt ? t : Ty{};
 }
 
 Ty restrictUsage(const Ty& t, UsageLimit limit) {
@@ -175,9 +181,9 @@ struct Substitution {
 
     Ty apply(const Ty& t) {
         if (!t) return {};
-        if (!t->application) return rewrite(t);
+        if (!t->origins) return rewrite(t);
         if (auto it=aliases.find(t.get()); it!=aliases.end()) return it->second;
-        auto result=withApplication(rewrite(t),apply(t->application));
+        auto result=withOrigins(rewrite(t),t->origins.map([&](const Ty& app){return apply(app);}));
         aliases.emplace(t.get(),result);
         return result;
     }
@@ -568,59 +574,95 @@ bool coveredBy(const Ty& a,const Ty& b) {
 // remain a valid structural union, but cannot select one Behaviour instance.
 Ty joinedApplications(const Types& items,const Ty& result) {
     Types heads;
-    bool unnamed=false;
+    bool unanimous=true;
     for (auto& item : items) {
         if (item->kind==K::Bottom) continue;
-        auto& head=item->application;
-        if (!head) unnamed=true;
-        else if (head->kind==K::Union)
-            heads.insert(heads.end(),head->args.begin(),head->args.end());
-        else heads.push_back(head);
+        if (auto app=constructorApplication(item)) heads.push_back(app);
+        else {
+            unanimous=false;
+            auto& options=item->origins.possible;
+            heads.insert(heads.end(),options.begin(),options.end());
+        }
     }
     if (heads.empty()) return result;
     auto& first=heads.front();
-    auto different=std::ranges::find_if(heads,[&](const Ty& head) {
-        return head->name!=first->name || head->module!=first->module;
-    });
-    if (different!=heads.end())
-        return withApplication(result,ty(K::Union,{}, {first,*different},{},first->loc));
-    if (unnamed) return result;
+    auto sameHead=[](const Ty& a,const Ty& b) {
+        return a->name==b->name && a->module==b->module;
+    };
+    // A structural path prevents selection, but must not erase a named
+    // path that could conflict with a later input of an enclosing join.
+    if (!unanimous || !std::ranges::all_of(heads,[&](auto& h){return sameHead(h,first);})) {
+        std::ranges::stable_sort(heads,[](const Ty& a,const Ty& b) {
+            return std::tie(a->module,a->name)<std::tie(b->module,b->name);
+        });
+        heads.erase(std::ranges::unique(heads,sameHead).begin(),heads.end());
+        return withOrigins(result,{{},std::move(heads)});
+    }
+    // An abstract application already represents itself.
+    if (result->kind==K::Hkt && !result->origins) return result;
     if (std::ranges::all_of(heads,[&](const Ty& head){ return head==first; }))
-        return withApplication(result,first);
+        return withOrigins(result,{first});
     Types elements;
     for (auto& head : heads) elements.push_back(head->args.at(0));
-    return withApplication(result,withArgs(first,{unionOf(std::move(elements))}));
+    return withOrigins(result,{withArgs(first,{unionOf(std::move(elements))})});
 }
-// A structural subtype may be discarded by union simplification. Its fields
-// still matter if a later pattern selects a constructor from a projection.
-// Follow positional fields only. In particular, two unions do not necessarily
-// list corresponding alternatives in the same order.
-Ty mergeFields(Ty wider,const Ty& narrower,bool metadata=false) {
-    if (wider==narrower) return wider;
-    auto a=wider->application;
-    auto b=narrower->application;
+// A structural subtype may be discarded by union simplification. Its
+// projections can still supply a different named constructor. Never
+// rebuild the logical union here, especially inside an invariant cell.
+Ty mergeFields(Ty wider,const Ty& narrower,bool metadata) {
+    if (wider==narrower || narrower->kind==K::Bottom) return wider;
+    auto a=wider->origins.selected;
+    auto b=narrower->origins.selected;
     if (a && b) {
-        if (a->kind==K::Union || b->kind==K::Union ||
-            a->module!=b->module || a->name!=b->name)
+        if (a->module!=b->module || a->name!=b->name)
             wider=joinedApplications({wider,narrower},wider);
         else if (a!=b) {
             auto arg=mergeFields(a->args.at(0),b->args.at(0),true);
-            wider=withApplication(wider,withArgs(a,{arg}));
+            wider=withOrigins(wider,{withArgs(a,{arg})});
         }
-        // While following a constructor's payload, only the named
-        // application matters. Traversing both of its representations here
-        // would visit the same nested alias tree exponentially many times.
+        // The application and its expansion typically share a subtree.
+        // Follow only named arguments while already on the named spine.
         if (metadata) return wider;
+    } else if (wider->origins || narrower->origins ||
+               (wider->kind==K::Hkt)!=(narrower->kind==K::Hkt)) {
+        wider=joinedApplications({wider,narrower},wider);
     }
-    if (wider->kind!=narrower->kind || wider->args.size()!=narrower->args.size()) return wider;
-    if (wider->kind!=K::Product && wider->kind!=K::Cons &&
-        wider->kind!=K::List && wider->kind!=K::Fun) return wider;
+
     auto fields=wider->args;
-    for (size_t i=0;i<fields.size();++i)
-        fields[i]=mergeFields(fields[i],narrower->args[i],metadata);
+    if (wider->kind==K::Map && narrower->kind==K::Map) {
+        for (auto& field : fields) {
+            const auto& key=field->args[0];
+            auto value=mapValueType(narrower,key);
+            field=withArgs(field,{key,mergeFields(field->args[1],value,metadata)});
+        }
+    } else if (wider->kind==K::Union) {
+        // Branch order and the number of refinements can differ. Only
+        // a covering arm receives evidence from the narrower alternative.
+        auto add=[&](const Ty& arm) {
+            for (auto& target : fields)
+                if (coveredBy(arm,target))
+                    target=mergeFields(target,arm,metadata);
+        };
+        if (narrower->kind==K::Union)
+            std::ranges::for_each(narrower->args,add);
+        else
+            add(narrower);
+    } else if (wider->kind==K::List && narrower->kind==K::Cons) {
+        fields[0]=mergeFields(fields[0],itemType(narrower),metadata);
+    } else {
+        if (wider->kind!=narrower->kind || fields.size()!=narrower->args.size()) return wider;
+        if (wider->kind!=K::Product && wider->kind!=K::Cons && wider->kind!=K::List &&
+            wider->kind!=K::Fun && !sameTypeHead(wider,narrower)) return wider;
+        for (size_t i=0;i<fields.size();++i)
+            fields[i]=mergeFields(fields[i],narrower->args[i],metadata);
+    }
     return withArgs(wider,std::move(fields));
 }
 } // namespace
+
+Ty mergeConstructorEvidence(const Ty& domain,const Ty& source) {
+    return mergeFields(domain,source,false);
+}
 
 Ty unionOf(Types items, Loc loc) {
     Types out;
@@ -634,12 +676,12 @@ Ty unionOf(Types items, Loc loc) {
     for (auto& item : out) {
         auto existing=std::ranges::find_if(kept,[&](const Ty& b){ return coveredBy(item,b); });
         if (existing!=kept.end()) {
-            *existing=mergeFields(*existing,item);
+            *existing=mergeConstructorEvidence(*existing,item);
             continue;
         }
         std::erase_if(kept,[&](const Ty& a){
             if (!coveredBy(a,item)) return false;
-            item=mergeFields(item,a);
+            item=mergeConstructorEvidence(item,a);
             return true;
         });
         kept.push_back(item);
@@ -757,8 +799,10 @@ std::string contractAtom(const std::string& value) {
 namespace {
 struct TypeText {
     bool contract;
+    bool namedArgument{};
     std::string display(const Types& args,std::string_view sep=", ") const;
     std::string show(const Ty& t) const;
+    std::string represented(const Ty& t) const;
     std::string body(const Ty& t) const;
     std::string name(const std::string& value) const {
         return contract ? contractAtom(value) : value;
@@ -771,7 +815,22 @@ std::string TypeText::display(const Types& args,std::string_view sep) const {
     return join(results,sep);
 }
 std::string TypeText::show(const Ty& t) const {
-    if (!contract || !t || !t->layout || t->layout->mode.empty()) return body(t);
+    if (!contract || !t) return body(t);
+    if (!t->origins.possible.empty()) {
+        auto heads=TypeText{true,true}.display(t->origins.possible);
+        auto origins="possible_applications[" + heads + "]";
+        return namedArgument ? origins : origins + "(" + represented(t) + ")";
+    }
+    if (!t->origins.selected) return represented(t);
+    // The expansion alone loses the receiver of a static operation and
+    // can even omit its argument. Follow the named spine in that argument
+    // without expanding the same nested alias tree along both edges.
+    auto head = TypeText{true, true}.show(t->origins.selected);
+    if (namedArgument) return head;
+    return "application[" + head + "](" + represented(t) + ")";
+}
+std::string TypeText::represented(const Ty& t) const {
+    if (!t->layout || t->layout->mode.empty()) return body(t);
     // The same logical product can have several native representations. A
     // field refinement changes the read type but leaves storage unchanged.
     const auto& layout = *t->layout;

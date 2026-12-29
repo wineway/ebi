@@ -28,12 +28,6 @@ bool containsMapping(const Ty& t) {
     return t && (mapped(t) || std::ranges::any_of(t->args, containsMapping));
 }
 
-Ty application(const Ty& t) {
-    if (!t)
-        return {};
-    return t->kind == K::Hkt ? t : t->application;
-}
-
 bool sameHead(const Ty& a, const Ty& b) {
     return a && b && a->module == b->module && a->name == b->name;
 }
@@ -43,7 +37,7 @@ Ty product(Types fields) {
 }
 
 void requireResult(const Ty& t, const Loc& loc) {
-    auto head = application(t);
+    auto head = constructorApplication(t);
     if (head && head->args.size() == 1) {
         auto contract =
             unionOf({product({atom("ok"), head->args[0]}), product({atom("error"), ty(K::Atom)})});
@@ -165,9 +159,9 @@ Node appendLambda(Program& program, const Loc& loc, const Ty& state, const Ty& e
 }
 
 void expandOwnedStep(Program& program, Function& f, const Ty& state) {
-    auto output = application(f.sig->output);
+    auto output = constructorApplication(f.sig->output);
     auto tag = payloadTag(program, output);
-    auto element = application(base(f.sig->inputs.at(1)))->args.front();
+    auto element = constructorApplication(base(f.sig->inputs.at(1)))->args.front();
     for (auto& c : f.clauses) {
         auto& pat = c.patterns.front();
         auto& result = c.body.back();
@@ -258,8 +252,8 @@ class Expansion {
             auto next = product(std::move(fields));
             result = operation("ap", {result, var("Field", i)}, next);
             auto& sig = *result->target->sig;
-            auto input = application(base(sig.inputs[1]));
-            auto output = application(sig.output);
+            auto input = constructorApplication(base(sig.inputs[1]));
+            auto output = constructorApplication(sig.output);
             if (!sameHead(input, head) || !sameHead(output, head) ||
                 input->args.at(0)->kind != K::Var || output->args.at(0)->kind != K::Var)
                 fail(sig.loc, "E_TUPLE_APPLICATIVE: name the constructor in the ap signature");
@@ -299,7 +293,7 @@ class Expansion {
 
 public:
     Expansion(Program& p, Function& f, const Node& use, const Ty& output)
-        : program(p), function(f), loc(use->loc), head(application(output)),
+        : program(p), function(f), loc(use->loc), head(constructorApplication(output)),
           shape(head->args.at(0)), prefix("$ebi$tuple$" + std::to_string(use->valueId) + "$") {}
 
     std::vector<TupleStep> expand() {
@@ -361,8 +355,9 @@ void validateTupleDeclaration(const Function& f) {
         fail(f.loc, "E_TUPLE_SHAPE: use -export_ebi or a concrete wrapper for " + f.name());
     auto& sig = *f.sig;
     auto& app = base(sig.inputs.front())->args.front();
-    if (!sameHead(application(app), application(sig.output)) || !equal(app, sig.output) ||
-        !equal(application(app), application(sig.output)))
+    if (!sameHead(constructorApplication(app), constructorApplication(sig.output)) ||
+        !equal(app, sig.output) ||
+        !equal(constructorApplication(app), constructorApplication(sig.output)))
         fail(sig.loc,
              "E_TUPLE_MAP: tuple_map must return its constructor applied to the same fields");
     if (f.clauses.size() != 1 || f.clauses.front().patterns.size() != 1 ||
@@ -386,7 +381,7 @@ Ty Checker::tupleBuiltin(const Node& e, Env& env, const Ty& hint) {
     if (inGuard || e->args.size() != 1)
         fail(e->loc, "E_TUPLE_SHAPE: expected a unary tuple operation outside a guard");
     if (!isTupleTemplate(*current)) {
-        auto output = application(hint);
+        auto output = constructorApplication(hint);
         if (!output || output->module.empty() || output->args.size() != 1 ||
             output->args[0]->kind != K::Product)
             fail(e->loc, "E_TUPLE_SHAPE: provide a named constructor and a concrete result tuple");
@@ -407,16 +402,17 @@ Ty Checker::tupleBuiltin(const Node& e, Env& env, const Ty& hint) {
 Ty Checker::tupleCall(const Node& e, Env& env, const Ty& hint) {
     auto& source = *e->target;
     auto& formal = source.sig->inputs.front();
-    auto pattern = application(base(formal)->args.front());
+    auto pattern = constructorApplication(base(formal)->args.front());
     auto& argument = e->args.front();
     Ty head, expected;
-    auto choose = [&](const Ty& candidate, const Loc& use) {
-        if (candidate && candidate->kind == K::Union) {
-            auto& a = candidate->args.at(0);
-            auto& b = candidate->args.at(1);
+    auto choose = [&](const Ty& type, const Loc& use) {
+        if (type && type->origins.possible.size() > 1) {
+            auto& a = type->origins.possible[0];
+            auto& b = type->origins.possible[1];
             fail(use, "E_TUPLE_HEAD: field may use " + a->module + ":" + a->name + "/1 or " +
                           b->module + ":" + b->name + "/1");
         }
+        auto candidate = constructorApplication(type);
         if (!candidate || candidate->module.empty())
             return;
         if (head && !sameHead(head, candidate))
@@ -425,8 +421,8 @@ Ty Checker::tupleCall(const Node& e, Env& env, const Ty& hint) {
         head = withArgs(candidate, {});
     };
     choose(pattern, pattern->loc);
-    if (auto output = application(hint); output && output->args.size() == 1) {
-        choose(output, e->loc);
+    choose(hint, e->loc);
+    if (auto output = constructorApplication(hint); output && output->args.size() == 1) {
         if (output->args[0]->kind == K::Product)
             expected = output->args.front();
     }
@@ -448,7 +444,7 @@ Ty Checker::tupleCall(const Node& e, Env& env, const Ty& hint) {
         return argument->op == Op::Tuple ? argument->args.at(i) : argument;
     };
     for (size_t i = 0; i < input->args.size(); ++i)
-        choose(application(input->args[i]), fieldAt(i)->loc);
+        choose(input->args[i], fieldAt(i)->loc);
     if (!head)
         fail(e->loc,
              "E_TUPLE_HEAD: provide a named constructor in an argument or expected result for " +
@@ -465,7 +461,7 @@ Ty Checker::tupleCall(const Node& e, Env& env, const Ty& hint) {
         Ty value;
         if (expected)
             value = expected->args[i];
-        else if (auto app = application(field); app && app->args.size() == 1)
+        else if (auto app = constructorApplication(field); app && app->args.size() == 1)
             value = app->args[0];
         else {
             Subst inferred;

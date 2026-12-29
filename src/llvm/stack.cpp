@@ -16,7 +16,7 @@ Ty fieldType(const Ty& product, unsigned field) {
 // A product of small immediate values can have a private slot ABI even
 // when it does not have an observable Plain Native layout in the language.
 T* Emitter::stackStorage(const Ty& physical, const Loc& loc) {
-    if (buffer(physical) || view(physical))
+    if (resourceBuffer(physical) || view(physical))
         return arrayStorage(physical, loc);
     if (physical->kind != K::Product)
         reject(loc, "unsupported stack layout for " + show(physical));
@@ -98,7 +98,7 @@ Value Emitter::stackValue(const Ty& physical, V* destination, const Loc& loc) {
     if (physical->kind == K::Product)
         return unpack(physical, destination, nullptr, loc);
     auto* array = llvm::cast<llvm::ArrayType>(arrayStorage(physical, loc));
-    return {buffer(physical) ? Value::StackBuffer : Value::View, destination, false,
+    return {resourceBuffer(physical) ? Value::StackBuffer : Value::View, destination, false,
             b.getInt64(array->getNumElements()), physical};
 }
 

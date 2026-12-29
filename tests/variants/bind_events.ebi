@@ -34,7 +34,7 @@ via_case(Flag, I) ->
 
 -spec via_maybe(i32(), i32()) -> bind_result:result(boolean()).
 via_maybe(Flag, I) ->
-    maybe {ok, X} ?= input(Flag, I), counted(X) end.
+    maybe X ?= input(Flag, I), counted(X) end.
 
 -spec via_hkt(i32(), i32()) -> bind_result:result(boolean()).
 via_hkt(Flag, I) ->

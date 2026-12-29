@@ -46,7 +46,7 @@ configure_file(cmake/config.hpp.in generated/ebi/config.hpp @ONLY)
 add_library(ebi_core STATIC
     src/process.cpp src/lexer.cpp src/parser.cpp src/program.cpp
     src/types.cpp src/map_types.cpp src/checker.cpp src/comparisons.cpp
-    src/patterns.cpp src/pattern_coverage.cpp src/conditional.cpp
+    src/patterns.cpp src/pattern_coverage.cpp src/conditional.cpp src/maybe.cpp
     src/verification.cpp src/rocq.cpp src/rocq_pure.cpp src/rocq_memory.cpp src/rocq_storage.cpp src/rocq_process.cpp
     src/rocq_vectors.cpp src/rocq_tuples.cpp src/rocq_model.cpp src/rocq_families.cpp src/rocq_payload.cpp
     src/rocq_laws.cpp src/rocq_tuple_all.cpp
@@ -55,7 +55,7 @@ add_library(ebi_core STATIC
     src/callbacks.cpp src/effects.cpp src/effect_resources.cpp src/origins.cpp src/backend.cpp src/contracts.cpp src/updates.cpp src/heap_interface.cpp src/obligations.cpp
     src/layout.cpp src/heap.cpp src/numbers.cpp src/records.cpp src/ownership.cpp src/owner_origins.cpp
     src/arrays.cpp src/slice_loans.cpp src/initialization_values.cpp src/initialization.cpp
-    src/generics.cpp src/generic_resources.cpp src/local_results.cpp
+    src/generics.cpp src/generic_resources.cpp src/permissions.cpp src/local_results.cpp
     src/tuple_expansion.cpp src/specialize.cpp src/derive.cpp src/variants.cpp)
 target_include_directories(ebi_core PUBLIC include "${PROJECT_BINARY_DIR}/generated")
 target_link_libraries(ebi_core PUBLIC "${GMPXX}" "${GMP}")

@@ -94,6 +94,8 @@ The types `A`, `B`, and `C` may differ. Both `bind/2` calls must use the same im
 3. Reject missing exports or callbacks, attempts to narrow a generic `bind/2` to integers alone, and mixed constructors. V1 permits one active implementation per constructor per interface. For duplicate declarations or a conflict with a derived implementation, report both source locations.
 4. LLVM lowering must preserve the statically selected call target and instance. Continue checking against that implementation after inlining or specialization. Kinds, constructor parameters, and static constraints produce no runtime dictionaries or extra arguments. Retain every callback that must actually execute.
 
+A constructor parameter such as `M` in `M(A)` carries its own identity before specialization. At a join, use the [same evidence as for an expanded application](02-types.md#new-versions-and-mismatch-branches). Two distinct parameters, or a parameter and a concrete constructor, cannot select one implicit operation merely because some future instance might coincide. The common name of two applications does not prove that a constructor is covariant. Check the full argument against the selected operation's signature. Keep both the decision and any unresolved origins on the erased variant shape. A proof template that consumes such a shape must check this evidence against the checked source. Only a selected operation may authorize specialization.
+
 | Interface | Core operations and relationships |
 |---|---|
 | Functor | `map(fun((A) -> B), M(A)) -> M(B)` |
@@ -111,6 +113,12 @@ In `ap(M(fun((A) -> B)), M(A))`, a callback nested inside a constructor can dete
 <a id="variant-bind"></a>
 
 ### Static bind selection
+
+The [steps of a `maybe` block](02-types.md#conditional-match) use the same named operations as explicit calls. A checked interface preserves the identity of each named constructor that can determine dispatch, including within a parameter, result, generic application, or callback. Changing the module, name, or arity of such a constructor changes the contract even if its expansion and native layout are unchanged. Verify that identity when comparing an interface and when replaying its source. Register `-behaviour(monad, [result/1]).` with checked `pure/1` and `bind/2` definitions. A refutable step additionally requires an exported, checked `fail/1` for that constructor. A combined `monad_fail` interface can declare all three. In a generic function the compiler infers the additional operation and records the requirement in its checked interface. Forwarding propagates this requirement through the selected constructor. A concrete call checks the implementation before specializing the body.
+
+Resolve the [input and callback permissions](07-functions-effects.md#permission-inference) for each instance. A generic signature can serve a reader, writer and consumer of the same payload type in one program. Keep their calling conventions separate in the specialization key. A fixed `borrow(A)` cannot become a consuming parameter through substitution.
+
+Specialize the known constructor, operation, callback target, and captured values wherever possible. This applies to custom implementations and derived operations as well as standard instances. A known call needs no runtime dictionary or dynamic dispatch. Preserve the instance’s own work, including effects of explicit `pure`, failure translation, and repeated calls. Compare each lowering with a direct implementation of those same operations. Check runtime events, calls, optimized IR and machine code under the same target options. The comparison includes explicit calls, derived operations, statement and field binds, and ordinary values in a Monad block. A plain step contributes only its own evaluation, match or reconstruction.
 
 The compiler may share a branch operation for a `case`, a `maybe` block and a statically selected `bind/2`. It must first establish that the successful pattern covers its entire alternative, the continuation runs exactly once there, and every other alternative passes through unchanged without calling it. Evaluate arguments in source order, including construction of the callback on a failure path. Preserve all effects, exceptions and cleanup. A callback count bound or a matching type alone cannot establish this behavior.
 
@@ -155,7 +163,13 @@ Each checked instance determines the payload of a [typed heap object](10-library
 
 A forwarding definition that fixes the element type of `array(N,T)` must still carry the storage obligation on `N`. Check the available type and usage requirements at each use. A pending storage obligation belongs to the enclosing template until substitution determines the complete payload. Recheck the call when instantiating the template. Optional specialization cannot produce a storage instance with an unresolved length.
 
-[Conditional matching](01-syntax.md#versions) branches directly on values. Explicit calls to `M:bind/2` still dispatch according to the declared behavior and its concrete implementation.
+An [ordinary conditional match](02-types.md#conditional-match) branches directly on the whole value. A step on a named Monad uses the same operation and observable call order as an explicit `M:bind/2`. A finite choice of two callback targets needs only a boolean branch. Preserve the point of selection and the order of any intervening effects.
+
+A status encoding alone cannot select a Monad implementation. The receiver must be registered with the constructor used by the checked result. Ordinary calls and Monad steps may share the same optimization of a tagged result consumed by the caller. Expansion of a private tagged producer must respect its entire checked body, including patterns, guards, exceptions and the source order of strict operands. Bound the total work copied at a call site, including repeated uses of expanded callees. Keep recursive and suspending calls on their checked paths. Disabling optional inlining retains ordinary calls. It does not disable the separately selected Monad operations or required specialization of local callbacks.
+
+When inlining and Monad normalization are enabled, a private producer can introduce a registered constructor through aliases, guard clauses or conditional expressions. Each normally returning path must deliver the result of the matching checked `pure/1`. Charge the checked body and every other body expanded with it to the same static budget. Evaluate the actual operation and all preceding effects in order. No runtime dispatch or cost test is introduced.
+
+With `--no-inline`, retain the existing direct introduction rule for a single unguarded clause with variable parameters and a single call to the matching `pure/1`. The additional alias and branch expansions are disabled. With `--no-monad-normalization`, neither introduction rule applies.
 
 ## Built-in derivation
 
@@ -207,11 +221,11 @@ An implementation may request [proofs of the collecting operation](09-proof-eras
 
 ## Expansion does not transfer unique fields
 
-An input with no explicit permission in this chapter only borrows the restricted resources it contains. The function `id/1` cannot return ownership of a borrowed resource, and `all/1` cannot move a borrowed field. Define a separate checked version when ownership must transfer.
+An unannotated generic input follows [permission inference](07-functions-effects.md#permission-inference). For example, `id(X) -> X` requires ownership when the result owns a resource. Its caller must hold that resource and loses the old binding on entry. A fixed `borrow(A)` cannot supply an owner. Tuple expansion has a separate aggregate contract. Use an explicit transfer for an owning expansion.
 
 ```erlang
 -spec all_owned(unique(ebi:tuple_map(result, Ts))) -> result(Ts).
 all_owned(Xs) -> ebi:tuple_all(Xs).
 ```
 
-On success, transfer each field once. On error or exception, clean up acquired resources that have yet to be delivered, including successful fields already received after the first error in field order. Leave fields that the operation has yet to acquire in place and do not destroy them. A resource-aware `sequence/1` must also declare explicitly that it takes ownership of the aggregate. The behavior, implementation, wrapper, and intermediate callbacks must each declare ownership wherever they take it, as in `fun((unique(A)) -> M(B))`. Check skipped, repeated, and retained callbacks against their actual contracts. Creating a wrapper can incur a separate cost. [The transfer itself requires no additional allocation](05-ownership.md).
+On success, transfer each field once. On error or exception, clean up acquired resources that have yet to be delivered, including successful fields already received after the first error in field order. Leave fields that the operation has yet to acquire in place and do not destroy them. A resource-aware `sequence/1` must also declare explicitly that it takes ownership of the aggregate. Check the behaviour, implementation, wrapper and intermediate callbacks for ownership at each handoff. An explicit declaration such as `fun((unique(A)) -> M(B))` fixes the payload permission. Check skipped, repeated, and retained callbacks against their actual contracts. Creating a wrapper can incur a separate cost. [The transfer itself requires no additional allocation](05-ownership.md).

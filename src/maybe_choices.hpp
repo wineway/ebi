@@ -58,7 +58,8 @@ private:
                 break;
             if (t.kind == TokenKind::Atom && t.text == "end")
                 ++ends;
-            if ((t.kind == TokenKind::Symbol && (t.text == "?=" || t.text == ":=")) ||
+            if ((t.kind == TokenKind::Symbol &&
+                 (t.text == "?=" || t.text == ":=" || t.text == "<-")) ||
                 (t.kind == TokenKind::Atom && t.text == "else"))
                 markers.emplace_back(i, ends);
         }

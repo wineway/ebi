@@ -122,6 +122,8 @@ Emitter::Continuation::Continuation(Emitter& outer, const RuntimeNode& node, con
             reject(loc,
                    "cannot retain a binary snapshot's temporary descriptor across " + boundary);
         add(release.identity);
+        for (auto* alias : release.aliases)
+            add(alias);
         add(release.acquired);
     }
 }
@@ -226,6 +228,8 @@ void Emitter::Continuation::resume(llvm::Function* fn, const std::function<void(
         value = emitter.resident->reload(builder, fn->getArg(2), value);
     for (auto& release : emitter.owners) {
         release.identity = get(release.identity);
+        for (auto*& alias : release.aliases)
+            alias = get(alias);
         release.acquired = get(release.acquired);
         release.slot = nullptr;
     }

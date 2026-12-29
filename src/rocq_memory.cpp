@@ -252,7 +252,7 @@ class Reserve {
             it->second.size() != 1 || events.size() != 2)
             invalidPlan("missing, duplicated or misplaced success cleanup");
         auto& cleanup = it->second.front();
-        if (cleanup.path != Path{{1, 2, "ok"}} || cleanup.immediate || cleanup.exceptionOnly ||
+        if (cleanup.path != Path{{1, 2, {"ok"}}} || cleanup.immediate || cleanup.exceptionOnly ||
             !cleanup.binding.empty() || !cleanup.existing.empty() || !cleanup.forwarded.empty())
             invalidPlan("cleanup must release the ok payload at scope exit");
         plan.release = true;

@@ -1,8 +1,27 @@
+#include "ebi/contracts.hpp"
+#include "ebi/heap.hpp"
 #include "emitter.hpp"
 
 #include <algorithm>
 
 namespace ebi::aot {
+V* JoinEdges::merge(llvm::IRBuilder<>& b, T* format, const char* name,
+                    llvm::function_ref<V*(size_t)> incoming) const {
+    if (blocks.empty()) {
+        V* data = incoming(0);
+        for (size_t i = 1; i < size(); ++i)
+            data = b.CreateSelect(predicates[i], incoming(i), data, name);
+        return data;
+    }
+    auto* phi = b.CreatePHI(format, size(), name);
+    for (size_t i = 0; i < size(); ++i) {
+        llvm::IRBuilderBase::InsertPointGuard saved(b);
+        b.SetInsertPoint(blocks[i]->getTerminator());
+        phi->addIncoming(incoming(i), blocks[i]);
+    }
+    return phi;
+}
+
 Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expected,
                            const Loc& loc, bool localProduct) {
     if (values.empty() || values.size() != exits.size())
@@ -14,9 +33,15 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
     // Inactive edges carry inert bits and no function target. In particular
     // they must never use a capture defined in a different predecessor.
     auto blank = [&](auto&& self, const Value& item) -> Value {
+        if (item.kind == Value::Cell || item.kind == Value::Buffer) {
+            auto v = item;
+            v.data = b.getInt64(0);
+            v.inactiveHandle = true;
+            return v;
+        }
         if (item.kind == Value::Callback)
             return {Value::Callback, nullptr, false, nullptr, item.type};
-        if (tupleScope && item.kind == Value::Bytes && item.literalBytes) {
+        if (specialization.tupleScope && item.kind == Value::Bytes && item.literalBytes) {
             Value bytes = item;
             bytes.data = llvm::Constant::getNullValue(b.getPtrTy());
             bytes.length = b.getInt64(0);
@@ -40,30 +65,50 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
         return value;
     };
     if (all(Value::Callback)) {
-        auto target = std::ranges::find_if(
-            values, [](const Value& value) { return value.callback || value.closure; });
+        if (values.size() == 1)
+            return first;
+        auto target = std::ranges::find_if(values, [](const Value& value) {
+            return value.callback || value.closure || value.callbackChoice();
+        });
         if (target == values.end())
             return first;
-        for (const auto& item : values) {
-            if (!item.callback && !item.closure)
-                continue;
-            if (target->closure && item.closure && target->closure->source == item.closure->source)
-                continue;
-            if (target->closure || item.closure)
-                reject(loc, "cannot merge different local callback targets");
-            if (!target->callback || !item.callback ||
-                target->callback->module != item.callback->module ||
-                target->callback->key != item.callback->key)
-                reject(loc, "requires a known, capture-free callback target");
-        }
+        if (std::ranges::any_of(values, [&](const Value& item) {
+                return item.callbackChoice() ||
+                       (item.closure &&
+                        (!target->closure || item.closure->source != target->closure->source)) ||
+                       (item.callback &&
+                        (!target->callback || item.callback->module != target->callback->module ||
+                         item.callback->key != target->callback->key));
+            }))
+            return joinClosures(values, exits, loc);
         if (!target->closure || std::ranges::all_of(values, [&](const Value& item) {
                 return item.closure == target->closure;
             }))
             return *target;
 
-        auto closure = std::make_shared<LocalClosure>();
-        closure->source = target->closure->source;
+        auto closure = std::make_shared<LocalClosure>(*target->closure);
+        closure->captures.clear();
         for (const auto& [binding, field] : target->closure->captures) {
+            // An immutable argument or constant already dominates every
+            // incoming edge. An inactive target does not need to overwrite
+            // it with zero (which would keep a redundant capture phi).
+            auto* phi = llvm::dyn_cast_or_null<llvm::PHINode>(field.data);
+            bool parameter = field.data && (llvm::isa<llvm::Argument, llvm::Constant>(field.data) ||
+                                            (phi && phi->getParent() == head &&
+                                             head->getParent() == b.GetInsertBlock()->getParent()));
+            if (parameter &&
+                (field.kind == Value::Int || field.kind == Value::Bool ||
+                 field.kind == Value::Float || field.kind == Value::Atom) &&
+                std::ranges::all_of(values, [&](const auto& item) {
+                    if (!item.closure)
+                        return true;
+                    auto& arg = item.closure->captures.at(binding);
+                    return arg.kind == field.kind && arg.data == field.data &&
+                           arg.negative == field.negative;
+                })) {
+                closure->captures.emplace(binding, field);
+                continue;
+            }
             Values column;
             for (const auto& item : values)
                 column.push_back(item.closure ? item.closure->captures.at(binding)
@@ -72,35 +117,39 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
         }
         auto result = *target;
         result.closure = std::move(closure);
+        closureFields(result);
         return result;
     }
+    if (all(Value::Cell) || all(Value::Buffer)) {
+        Value joined = first;
+        bool same = true;
+        for (const auto& value : values) {
+            if (!equal(value.type, first.type))
+                reject(loc, "different resource types on selection edges");
+            same &= value.data == first.data;
+            joined.writableBytes &= value.writableBytes;
+            joined.inactiveHandle &= value.inactiveHandle;
+        }
+        if (!same)
+            joined.data = exits.merge(b, b.getInt64Ty(), "selection.handle",
+                                      [&](size_t i) { return values[i].data; });
+        return joined;
+    }
+    // A single success does not imply an atom failure convention. A
+    // consumer can still match the declared error payload on another arm.
+    const bool ownedSum =
+        expected && expected->kind == K::Union && resourceType(expected) && !statusUnion(expected);
     if (values.size() == 1 && (variantLayouts || specialized()))
-        return first;
+        return ownedSum ? asVariant(first, expected, loc) : first;
 
-    auto join = [&](T* format, const char* name, auto incoming) -> V* {
-        if (exits.blocks.empty()) {
-            V* data = incoming(0);
-            for (size_t i = 1; i < values.size(); ++i)
-                data = b.CreateSelect(exits.predicates[i], incoming(i), data, name);
-            return data;
-        }
-        auto* phi = b.CreatePHI(format, values.size(), name);
-        for (size_t i = 0; i < values.size(); ++i) {
-            llvm::IRBuilderBase::InsertPointGuard saved(b);
-            b.SetInsertPoint(exits.blocks[i]->getTerminator());
-            phi->addIncoming(incoming(i), exits.blocks[i]);
-        }
-        return phi;
-    };
-
-    if (tupleScope && all(Value::Bytes)) {
+    if (specialization.tupleScope && all(Value::Bytes)) {
         for (const auto& value : values)
             if (!value.literalBytes)
                 reject(loc, "tuple selection retains borrowed binary storage");
         auto result = first;
-        result.data = join(b.getPtrTy(), "tuple.bytes", [&](size_t i) { return values[i].data; });
+        result.data = exits.merge(b, b.getPtrTy(), "tuple.bytes", [&](size_t i) { return values[i].data; });
         result.length =
-            join(b.getInt64Ty(), "tuple.length", [&](size_t i) { return values[i].length; });
+            exits.merge(b, b.getInt64Ty(), "tuple.length", [&](size_t i) { return values[i].length; });
         return result;
     }
 
@@ -119,12 +168,12 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
     // Local, unboxed tuples keep a separate SSA column for every field.
     // Recurse at the original boundaries, including the zero-field tuple.
     auto tuple = expected;
-    if (tupleScope && !tuple && first.domain() &&
+    if (specialization.tupleScope && !tuple && first.domain() &&
         std::ranges::all_of(values, [&](const Value& item) {
             return item.domain() && equal(first.domain(), item.domain());
         }))
         tuple = first.domain();
-    const bool products = localProduct || tupleScope || variantLayouts;
+    const bool products = localProduct || specialization.tupleScope || variantLayouts;
     if (products && !tuple && all(Value::Aggregate))
         tuple = edgeType();
     auto logical = tuple;
@@ -155,7 +204,7 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
             tuple = ty(K::Product, {}, std::move(fields));
         }
     }
-    if ((localTuple || tupleScope || variantLayouts) && all(Value::Aggregate) && tuple &&
+    if ((localTuple || specialization.tupleScope || variantLayouts) && all(Value::Aggregate) && tuple &&
         tuple->kind == K::Product && !tuple->layout && tuple->name.empty()) {
         for (const auto& item : values)
             if (item.data || item.fields.size() != tuple->args.size() ||
@@ -211,7 +260,7 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
                 reject(loc, "selection exceeds the prototype's SSA limit");
             format = b.getIntNTy(width);
         }
-        result.data = join(format, "selection.value", [&](size_t i) {
+        result.data = exits.merge(b, format, "selection.value", [&](size_t i) {
             auto* data = column[i].data;
             return data->getType() == format ? data
                                              : extend(column[i], format->getIntegerBitWidth());
@@ -234,7 +283,8 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
                 ++successes;
         return successes > 1 && columnShape(expected, loc).has_value();
     };
-    if ((variantLayouts || specialized()) && all(Value::Result) && !separateSuccesses()) {
+    if (!ownedSum && (variantLayouts || specialized() || contextual) && all(Value::Result) &&
+        !separateSuccesses()) {
         Values statuses;
         const Value* exemplar{};
         for (const auto& value : values) {
@@ -265,7 +315,7 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
             if (!payloadTypes.empty())
                 payloadType = unionOf(std::move(payloadTypes));
         }
-        result.fields.push_back(mergeValues(payloads, exits, payloadType, loc));
+        result.fields.push_back(mergeValues(payloads, exits, payloadType, loc, localProduct));
         return result;
     }
 
@@ -275,6 +325,28 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
             return v.kind == Value::Aggregate && v.type && record(v.type) &&
                    v.type->name == first.type->name;
         })) {
+        if (first.type->layout && first.type->layout->mode.empty() && resourceType(first.type)) {
+            // A local resource record has a declaration and named fields
+            // but no storage ABI. Keep its columns in SSA across the join.
+            const auto& t = first.type;
+            for (const auto& value : values) {
+                if (value.kind != Value::Aggregate || value.data || !value.type ||
+                    !value.type->layout || !value.type->layout->mode.empty() ||
+                    value.type->module != t->module || value.type->name != t->name ||
+                    value.fields.size() != t->args.size())
+                    reject(loc, "selection has different resource record declarations");
+            }
+            Value result{Value::Aggregate, nullptr, false, nullptr, t};
+            result.logical = expected;
+            for (size_t field = 0; field < t->args.size(); ++field) {
+                Values column;
+                for (const auto& value : values)
+                    column.push_back(value.fields[field]);
+                auto type = field ? t->layout->fieldStorage.at(field - 1) : t->args[0];
+                result.fields.push_back(mergeValues(column, exits, type, loc, true));
+            }
+            return result;
+        }
         Ty common;
         for (const auto& value : values) {
             const auto& type = value.type;
@@ -318,7 +390,7 @@ Value Emitter::mergeValues(const Values& values, JoinEdges exits, const Ty& expe
         result.logical = expected;
         return result;
     }
-    if (!variantLayouts && !tupleScope) {
+    if (!variantLayouts && !specialization.tupleScope) {
         if (first.kind == Value::Aggregate)
             reject(loc, "selection requires a declared native record");
         return scalar(values);

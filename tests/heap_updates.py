@@ -145,7 +145,8 @@ def negative():
         ("E_USE_AFTER_MOVE", allocator + "A = C, ebi_heap:take(C), ebi_heap:load(A), ok."),
         ("E_USE_AFTER_MOVE", allocator + "ebi_heap:free(C), ebi_heap:free(C)."),
         ("E_USE_AFTER_MOVE", allocator + "maybe ok ?= ebi_heap:free(C), ok end, ebi_heap:free(C)."),
-        ("E_RESOURCE_CAPTURE", allocator + "F = fun() -> ebi_heap:load(C) end, F(), ok."),
+        ("E_USE_AFTER_MOVE", allocator + "F = fun() -> ebi_heap:load(C) end, "
+                             "ebi_heap:take(C), F(), ok."),
         ("E_RESOURCE_SEND", counter + "self() ! {msg,C}, ok."),
         ("E_RESOURCE_ESCAPE", f"-spec f({owned}) -> term().\nf(C) -> {{hidden,C}}."),
         ("E_EXPORT_RESOURCE", "-export([f/1]).\n" + counter + "ebi_heap:free(C)."),
@@ -282,11 +283,69 @@ def negative():
     print(f"{len(tests)} located rejections with and without normalization cache")
 
 
+def checked_templates():
+    # Publish only a generic entry. Its private helpers are reached through
+    # a function reference and a direct call. No concrete body exists yet.
+    source = root / "roundtrip.ebi"
+    provider = """-module(roundtrip).
+-export_ebi([run/1]).
+-spec run(A) -> A.
+run(X) -> F = fun relay/1, G = F, G(X).
+-spec relay(B) -> B.
+relay(X) -> {ok,C} = store(X), ebi_heap:take(C).
+-spec store(C) -> {ok, ebi_heap:cell(C)} | {error, atom()}.
+store(X) -> heap:new(X).
+"""
+    package = root / "generic"
+    for bad in (provider.replace("export_ebi", "export"),
+                provider + "-spec unrelated(ebi_heap:cell(T)) -> T.\nunrelated(C) -> ebi_heap:take(C).\n"):
+        source.write_text(bad)
+        invoke(EBI, "check", source, "--emit-interface", "-o", package, error="E_HEAP_STORAGE")
+        assert not (package / "roundtrip.ebii").exists()
+    source.write_text(provider)
+    runtime = invoke(EBI, "check", source, "--emit-interface", "-o", package, "--dump-runtime")
+    assert "function roundtrip:" not in runtime, runtime
+    source.unlink()
+    library = package / "roundtrip.ebii"
+    saved = library.read_bytes()
+    for name, param in (("run", "A"), ("relay", "B"), ("store", "C")):
+        assert f'cell "roundtrip:{name}/1 constraint 1" parameter="{param}"'.encode() in saved
+    client = root / "recheck.ebi"
+    for flags in ([], ["--no-normalization-cache", "--no-partial-specialization"]):
+        for payload in ("u8()", "{u32(), u8()}", "none | {some,u32()}", "array(2,u32())",
+                        "binary()", "integer()", "atom()", "ebi_heap:cell(u8())"):
+            client.write_text(f"""-module(recheck).
+-spec use(u32(), {payload}) -> {payload}.
+use(N, Y) -> _ = roundtrip:run(N), F = fun roundtrip:run/1, F(Y).
+""")
+            invalid = payload in ("binary()", "integer()", "atom()", "ebi_heap:cell(u8())")
+            ir = invoke(EBI, "check", client, "-I", package, "--dump-runtime", *flags,
+                        error="E_HEAP_STORAGE" if invalid else None)
+            if not invalid:
+                assert ir.count("function roundtrip:") == 6, ir
+                assert "cell(A)" not in ir and "cell(C)" not in ir, ir
+    client.write_text("""-module(recheck).
+-spec use(u32()) -> u32().
+use(N) -> roundtrip:run(N).
+""")
+    library.write_bytes(saved.replace(b'relay/1 constraint 1" parameter="B"',
+                                      b'relay/1 constraint 1" parameter="A"', 1))
+    invoke(EBI, "check", client, "-I", package, error="E_INTERFACE_CONTRACT")
+    library.write_bytes(saved)
+    invoke(EBI, "check", client, "-I", package)
+
+
 def positive():
     files = ["cell_origins.ebi", "typed_counter.ebi", "typed_sample.ebi", "typed_move.ebi",
              "bindings.ebi", "cells.ebi", "conditionals.ebi",
              "move_set.ebi", "renewset.ebi", "readback.ebi", "update_paths.ebi", "maybe_forms.ebi",
              "maybe_order.ebi"]
+    (root / "reader.ebi").write_text("""-module(reader).
+-spec f(u8()) -> {u8(), u8()}.
+f(N) -> {ok,C} = ebi_heap:alloc(N), F = fun() -> ebi_heap:load(C) end,
+        X = F(), Y = ebi_heap:take(C), {X, Y}.
+""")
+    files.append("reader.ebi")
     for src in CASES.glob("*.ebi"):
         shutil.copy(src, root)
     for opts in ([], ["--no-normalization-cache"]):
@@ -332,4 +391,5 @@ def positive():
 with TemporaryDirectory(prefix="ebi-heap-") as tmp:
     root = Path(tmp)
     negative()
+    checked_templates()
     positive()

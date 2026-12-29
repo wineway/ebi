@@ -1,3 +1,4 @@
+#include "parameter_names.hpp"
 #include "pattern_coverage.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/contracts.hpp"
@@ -52,7 +53,8 @@ bool trackable(const Ty& type) {
 // A captured value stays fixed across clauses. Give each such name a
 // separate column so that A and not A can cover a case on B without
 // either of them proving anything about B alone.
-std::set<std::string> captures(const Clauses& clauses, const Env& outer, const Node& subject) {
+std::set<std::string> captures(const Clauses& clauses, const Env& outer, const Node& subject,
+                               bool anonymous) {
     std::set<std::string> names;
     auto collect = [&](const Node& x) {
         if (x->op != Op::Var || (subject && subject->text == x->text) || names.contains(x->text))
@@ -63,10 +65,17 @@ std::set<std::string> captures(const Clauses& clauses, const Env& outer, const N
         if (trackable(it->second.type))
             names.insert(x->text);
     };
-    for (const auto& clause : clauses)
+    for (const auto& clause : clauses) {
+        if (clause.guards.empty())
+            continue;
+        auto shadowed = anonymous ? parameterNames(clause.patterns) : std::set<std::string>{};
         for (const auto& guard : clause.guards)
             for (const auto& test : guard)
-                walk(test, collect);
+                walk(test, [&](const Node& x) {
+                    if (!shadowed.contains(x->text))
+                        collect(x);
+                });
+    }
     return names;
 }
 

@@ -71,15 +71,8 @@ bool runtimeSymbol(llvm::StringRef name) {
     return std::ranges::any_of(symbols, [&](const auto* symbol) { return name == symbol; });
 }
 
-bool Emitter::buffer(const Ty& type) {
-    return type->kind == K::Name && type->name == "buffer" &&
-           (type->module == "ebi_mem" || type->module == "ebi");
-}
-bool Emitter::handle(const Ty& type) {
-    return buffer(type) || heapCell(type);
-}
 bool Emitter::takes(const Ty& raw) {
-    return modeType(raw) && raw->name == "unique" && handle(base(raw));
+    return modeType(raw) && raw->name == "unique" && resourceHandle(base(raw));
 }
 
 V* Emitter::runtimeCall(llvm::StringRef name, llvm::ArrayRef<V*> args) {
@@ -115,19 +108,20 @@ V* Emitter::processStatus(V* status) {
     return b.CreateSelect(success, b.getInt32(Success), error);
 }
 
-void Emitter::acquire(const Value& value, V* acquired, V* slot) {
+void Emitter::acquire(const Value& value, V* acquired, V* slot, const RuntimeExpr* site) {
     if (value.kind == Value::Buffer || value.kind == Value::Cell || value.kind == Value::Bytes ||
-        value.kind == Value::Arena || value.kind == Value::ByteRoot)
-        owners.push_back({value.kind, value.data, acquired, slot, afterScopes.size()});
-}
-
-void Emitter::transfer(const Value& value, const Loc& loc) {
-    if (value.kind != Value::Buffer && value.kind != Value::Cell && value.kind != Value::Bytes)
-        return;
-    auto it = std::ranges::find(owners, value.data, &Owner::identity);
-    if (it == owners.end())
-        reject(loc, "cannot transfer a borrowed value or an untracked native allocation");
-    owners.erase(it);
+        value.kind == Value::Arena || value.kind == Value::ByteRoot) {
+        // Only a binary's destructor uses its storage slot. Handles are
+        // dropped by identity, which stays valid across a selection even
+        // when the original producer's output slot no longer dominates it.
+        owners.push_back({value.kind, value.data, acquired,
+                          value.kind == Value::Bytes ? slot : nullptr, afterScopes.size()});
+        if (value.kind == Value::Cell || value.kind == Value::Buffer) {
+            acquisitions.push_back(
+                {site ? site->loc : current->source.loc, site ? site->valueId : 0});
+            owners.back().origin = acquisitions.size();
+        }
+    }
 }
 
 void Emitter::release(const Owner& acquisition) {
@@ -156,6 +150,24 @@ void Emitter::unwind() {
         release(*it);
 }
 
+void Emitter::releaseLocals(size_t first, const Value& result) {
+    for (size_t i = owners.size(); i; --i) {
+        const auto& held = owners[i - 1];
+        if (held.origin <= first)
+            continue;
+        auto carries = [&](this auto&& self, const Value& value) -> bool {
+            if ((value.kind == Value::Cell || value.kind == Value::Buffer) &&
+                held.names(value.data))
+                return true;
+            return std::ranges::any_of(value.fields, self);
+        };
+        if (carries(result))
+            continue;
+        release(held);
+        owners.erase(owners.begin() + i - 1);
+    }
+}
+
 // Branch-local cleanup preserves the original failure and the successful
 // path's compile-time ownership map.
 void Emitter::stop(V* status) {
@@ -173,28 +185,53 @@ void Emitter::failBlock(Block* failure, V* status) {
 }
 
 void Emitter::discard(const RuntimeNode& term, const Value& result) {
-    if (!contextual || !current->source.contract)
+    if (!contextual || !activeContract())
         return;
-    const auto& plans = current->source.contract->cleanups;
+    const auto& plans = activeContract()->cleanups;
     auto it = plans.find(term->valueId);
     if (it == plans.end())
         return;
+    std::set<V*> dropping;
     for (const auto& cleanup : it->second) {
         if (!cleanup.immediate || cleanup.exceptionOnly)
             continue;
-        const auto& actual =
-            result.kind == Value::Result && !result.fields.empty() ? result.fields.front() : result;
-        auto acquisition = std::ranges::find(owners, actual.data, &Owner::identity);
-        if ((actual.kind != Value::Buffer && actual.kind != Value::Cell) ||
-            acquisition == owners.end())
+        const auto* actual = &result;
+        for (const auto& part : cleanup.path) {
+            if (actual->kind == Value::Result && part.field == 1 && part.tagged("ok") &&
+                !actual->fields.empty())
+                actual = &actual->fields.front();
+            else if (actual->kind == Value::Aggregate && part.arity == actual->fields.size())
+                actual = &actual->fields.at(part.field);
+            else
+                reject(term->loc, "unsupported immediate resource projection");
+        }
+        if (actual->kind == Value::Callback && (actual->closure || actual->callbackChoice())) {
+            auto collect = [&](this auto&& self, const Value& value) -> void {
+                if (value.kind == Value::Callback)
+                    for (const auto& field : value.fields)
+                        self(field);
+                else
+                    dropping.insert(value.data);
+            };
+            collect(*actual);
+            continue;
+        }
+        if ((actual->kind != Value::Buffer && actual->kind != Value::Cell) ||
+            std::ranges::none_of(owners, [&](const auto& o) { return o.names(actual->data); }))
             reject(term->loc, "unsupported immediate resource projection");
-        release(*acquisition);
-        owners.erase(acquisition);
+        dropping.insert(actual->data);
+    }
+    for (size_t i = owners.size(); i && !dropping.empty(); --i) {
+        const auto& held = owners[i - 1];
+        if (std::ranges::any_of(dropping, [&](auto* data) { return held.names(data); })) {
+            release(held);
+            owners.erase(owners.begin() + i - 1);
+        }
     }
 }
 
 Value Emitter::bytes(const RuntimeNode& node) {
-    if (!contextual && (!tupleScope || node->gc))
+    if (!contextual && (!specialization.tupleScope || node->gc))
         reject(node->loc, "binary data requires the resource ABI");
     std::string data;
     for (auto& field : node->args) {
@@ -315,7 +352,8 @@ Value Emitter::memory(const RuntimeNode& node, const Values& args) {
         if (name == "free" || name == "freeze") {
             // The operation accepts ownership before constructing the result.
             // In particular a freezing trap cannot return the handle.
-            transfer(buffer, loc);
+            operands.back() = transfer(buffer, loc, operands.back(), "ebi_rt_v1_" + name,
+                                       operands.size() - 1, node->args[0]->valueId);
         } else if (name == "write" || name == "read") {
             operands.push_back(integer(1));
             if (fromRoot)
@@ -366,7 +404,7 @@ Value Emitter::memory(const RuntimeNode& node, const Values& args) {
         value.kind = Value::Arena;
     // An arena owns its children collectively. No per-child destructor.
     if (!regional)
-        acquire(value, success, slot);
+        acquire(value, success, slot, node.get());
     return name == "freeze" ? value : Value::ok(status, value);
 }
 } // namespace ebi::aot

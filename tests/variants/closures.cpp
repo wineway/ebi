@@ -63,7 +63,9 @@ extern "C" I __wrap_ebi_rt_v1_alloc(ebi_rt_handle* out, Context* ctx, uint64_t s
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 4);
+    const bool reverse = argc == 4 && std::string_view(argv[3]) == "reverse";
+    const bool nested = argc == 4 && std::string_view(argv[3]) == "nested-alloc";
     const I denied = std::atoi(argv[1]), missing = std::atoi(argv[2]);
     assert(denied != missing && denied >= 16 && missing >= 16);
     const std::pair<I, I> cases[] = {
@@ -73,7 +75,7 @@ int main(int argc, char** argv) {
         probe<__int128>("", 0, 2 * (int64_t(i) - t), [&](auto* out, Context* c) {
             return ebi_8_closures_twice_2(out, c, i, t);
         });
-        probe<B>("13", 0, t > i,
+        probe<B>(nested ? "113" : "13", 0, t > i,
                  [&](B* out, Context* c) { return ebi_8_closures_nested_2(out, c, i, t); });
 
         for (I flag : {0, 1, 2, 3, 4}) {
@@ -87,7 +89,8 @@ int main(int argc, char** argv) {
             probe<I>(map, 0, noValue ? -1 : i > t, [&](I* out, Context* c) {
                 return ebi_8_closures_map_option_3(out, c, flag, i, t);
             });
-            probe<I>(ap, 0, noFunction || noValue ? -1 : i > threshold, [&](I* out, Context* c) {
+            bool comparison = reverse && flag == 4 ? i < threshold : i > threshold;
+            probe<I>(ap, 0, noFunction || noValue ? -1 : comparison, [&](I* out, Context* c) {
                 return ebi_8_closures_ap_option_3(out, c, flag, i, t);
             });
             probe<B>(map, noValue ? missing : 0, i > t, [&](B* out, Context* c) {

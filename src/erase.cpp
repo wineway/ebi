@@ -2,6 +2,7 @@
 #include "ebi/contracts.hpp"
 #include "ebi/driver.hpp"
 #include "ebi/flow.hpp"
+#include "ebi/generics.hpp"
 #include "ebi/interface.hpp"
 #include "ebi/layout.hpp"
 #include "ebi/numbers.hpp"
@@ -15,6 +16,127 @@
 
 namespace ebi {
 namespace {
+// Track the defining call of a returned value. This proof selects a
+// producer for expansion only. The entire checked body still executes.
+struct Introductions {
+    const Ty& head;
+    std::set<unsigned> bindings;
+
+    bool constructs(const Node& expr) const {
+        if (expr->op != Op::Call || !expr->target || expr->target->external)
+            return false;
+        auto target = expr->target->instanceOf ? expr->target->instanceOf : expr->target;
+        if (target->module != head->module || target->key != Key{"pure", 1})
+            return false;
+        const auto& result = target->sig->output->origins.selected;
+        return result && result->module == head->module && result->name == head->name;
+    }
+
+    void bind(const Node& pattern) {
+        if (pattern->op == Op::Var && pattern->binding)
+            bindings.insert(pattern->binding);
+        else if (pattern->op == Op::Match)
+            for (const auto& part : pattern->args)
+                bind(part);
+    }
+
+    bool sequence(const Nodes& statements) {
+        bool result = false;
+        for (const auto& statement : statements)
+            result = value(statement);
+        return result;
+    }
+
+    bool branches(const Clauses& clauses, const Node& join = {}, bool subject = false) {
+        bool returns = false, all = true;
+        std::set<unsigned> other;
+        for (size_t n = 0; n < clauses.size(); ++n) {
+            const auto& clause = clauses[n];
+            if (clause.body.empty())
+                return false;
+            const auto& last = clause.body.back();
+            if (last->type && last->type->kind == K::Bottom)
+                continue;
+            auto arm = *this;
+            if (subject && !clause.patterns.empty())
+                arm.bind(clause.patterns.front());
+            returns = true;
+            all &= arm.sequence(clause.body);
+            if (join)
+                for (const auto& merge : join->merges) {
+                    auto it = merge.inputs.find(n);
+                    if (it == merge.inputs.end() || !arm.bindings.contains(it->second))
+                        other.insert(merge.binding);
+                }
+        }
+        if (returns && join)
+            for (const auto& merge : join->merges)
+                if (!other.contains(merge.binding))
+                    bindings.insert(merge.binding);
+        return returns && all;
+    }
+
+    bool value(const Node& expr) {
+        switch (expr->op) {
+        case Op::Var:
+            return bindings.contains(expr->binding);
+        case Op::Match:
+            if (!value(expr->args[1]))
+                return false;
+            bind(expr->args[0]);
+            return true;
+        case Op::Block:
+            return sequence(expr->args);
+        case Op::Case:
+            return branches(expr->clauses, expr, value(expr->args.front()));
+        case Op::If:
+            return branches(expr->clauses, expr);
+        default:
+            return constructs(expr);
+        }
+    }
+};
+
+MonadBody staticOperation(const Function& f, bool monadResult) {
+    const auto& source = f.instanceOf ? *f.instanceOf : f;
+    auto& [name, arity] = source.key;
+    bool operation = (arity == 1 && (name == "pure" || name == "fail")) ||
+                     (arity == 2 && (name == "bind" || name == "map" || name == "ap"));
+    const auto& head = f.sig->output->origins.selected;
+    bool registered = operation && monadResult && head->module == source.module;
+    bool selected =
+        f.instanceOf && std::ranges::any_of(source.sig->interfaces, [&](auto& item) {
+            return monadInterface(item.second) && f.constructorBindings.contains(item.first);
+        });
+    auto body = MonadBody::Operation;
+    if (!registered && !selected) {
+        if (f.exported || !monadResult || f.clauses.empty())
+            return MonadBody::Ordinary;
+        const auto& clause = f.clauses.front();
+        Introductions proof{head};
+        if (f.clauses.size() == 1 && clause.guards.empty() && clause.body.size() == 1 &&
+            std::ranges::all_of(clause.patterns, [](const Node& p) { return p->op == Op::Var; }) &&
+            proof.constructs(clause.body.front()))
+            body = MonadBody::DirectIntroduction;
+        else if (proof.branches(f.clauses))
+            body = MonadBody::Introduction;
+        else
+            return MonadBody::Ordinary;
+    }
+    // A recursive computation needs its loop or call boundary. Keep
+    // specializing the non-recursive operations it uses.
+    std::set<const Function*> seen;
+    auto reaches = [&](this auto&& self, const Function& node) -> bool {
+        if (!seen.insert(&node).second)
+            return false;
+        for (auto* child : node.calls)
+            if (child == &f || child == &source || self(*child))
+                return true;
+        return false;
+    };
+    return reaches(f) ? MonadBody::Ordinary : body;
+}
+
 class Lowering {
     RuntimeProgram& program;
     RuntimeFunction& function;
@@ -156,7 +278,8 @@ struct RuntimeDump {
         out << "root";
         for (const auto& field : fields) {
             out << "[" << field.field + 1 << "/" << field.arity;
-            if (field.tag) out << " tag=" << *field.tag;
+            for (const auto& tag : field.tags)
+                out << " tag=" << tag;
             out << "]";
         }
     }
@@ -291,6 +414,8 @@ RuntimeProgram lower(Verified checked) {
             function.output = layoutType(f.sig->output, LayoutView::Runtime);
             function.requested = !f.specialization.requests.empty();
             function.instance = f.instanceOf != nullptr;
+            function.monadBody =
+                staticOperation(f, registeredMonad(p, f.sig->output->origins.selected));
             if (auto* source = lengthTemplate(p, f))
                 function.indexTemplate = source->runtimeKey();
             function.constructorBindings = f.constructorBindings;

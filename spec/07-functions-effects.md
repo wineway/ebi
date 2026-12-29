@@ -2,7 +2,7 @@
 
 [Specification](README.md) · [Previous — Regions and processes](06-regions.md) · [Next — Dependent types](08-dependent-types.md)
 
-This chapter draws on `approved-plan.md`, lines 81–106, 277–289, 594–620, 1089–1122, 1136, 1254–1327, 1551–1556, 1713, and 1735–1736. V1 uses fixed callback permissions. V2.1 sets the acceptance criteria for total functions and callback evidence. V2 introduces permission polymorphism separately. Its public syntax remains undecided.
+This chapter draws on `approved-plan.md`, lines 81–106, 277–289, 594–620, 1089–1122, 1136, 1254–1327, 1551–1556, 1713, and 1735–1736. V2.1 sets the acceptance criteria for total functions and callback evidence. Fixed signatures, inferred permission requirements and invocation bounds are checked separately.
 
 `stack:hint/1` records `region` on the original construction. It preserves the effects of evaluation, reservation, errors, and cleanup without adding a dispatch or suspension point. `heap:new`, `heap:alloc`, `heap:zalloc`, `arena:alloc`, and `arena:zalloc` have the effects of their corresponding resource operations. Placement at one site cannot establish that a whole function performs no allocations.
 
@@ -74,7 +74,7 @@ Suppose `pop/0` reads one message. The definition `saved() -> fun pop/0.` may be
 
 ## Ordered evaluation and resource state at exits
 
-The internal representation `Comp[ε,T]` describes ordered evaluation and possible effects. The public interface still returns `T`. The internal representation adds no runtime dictionaries, closures, or result wrappers. Ordinary comma sequencing accepts any normal value. For an explicit call to `result:bind/2`, the implementation determines whether to invoke the callback. `:=` contributes only the actual effects of its right-hand side. A mismatch at `?=` is a normal exit from the current block. Record it separately from exceptional paths.
+The internal representation `Comp[ε,T]` describes ordered evaluation and possible effects. The public interface still returns `T`. The internal representation adds no runtime dictionaries, closures, or result wrappers. Ordinary comma sequencing accepts any normal value. For an explicit call to `result:bind/2`, the implementation determines whether to invoke the callback. `:=` contributes only the actual effects of its right-hand side. An ordinary mismatch at `?=` returns from the current block. A Monad mismatch calls `fail/1` in the current computation. Include the selected operation’s effects and the effects of each continuation invocation. A plain step introduces neither a callback nor an implicit `pure` or `bind`. In both cases record normal exits separately from exceptions.
 
 Track owners, borrows, temporaries, handoffs, and cleanup separately for each exit. All five `ebi_heap` operations contribute `resource`. Implicit destruction contributes `drop` separately. A read-only `load` depends on the current contents, so a prior read cannot be reused after a write. Even if allocation ultimately fails or the result is ignored, preserve evaluation of the initializer and all calls, sends, exceptions, and resource effects reached during execution.
 
@@ -98,13 +98,54 @@ invoke_take(F, B) -> F(B).
 - `invoke_take/2` takes ownership on entry, and its callback also declares that it takes ownership. Failures and cleanup before and after callback entry follow the [handoff rules](05-ownership.md). Reject `F(B)` if only the callback parameter declares `unique` and the enclosing parameter remains read-only.
 - `once(F)` guarantees at most one invocation and permits zero. It grants no permissions over `B`, authorizes no move of closure captures, and establishes neither purity nor automatic cleanup. An interface that may call repeatedly cannot accept a function value limited to one call.
 
+Infer a bound of zero, one or many calls per source, even for parameters that omit `once`. Add successive calls, including calls through aliases and calls in exception handlers or `after`. Take the maximum over mutually exclusive paths. A call counts on entry even if the callback raises. A behaviour implementation may omit the outer `once` on a corresponding callback parameter. Check the remaining signature as usual and prove the bound from the implementation, including its downstream calls, independently of the existence of any callers.
+
+When a generic operation receives a callback, record the source, destination argument and transfer count. A declared `once` bound on the operation can discharge one transfer. Otherwise recheck the concrete implementation at specialization. A generic definition that promises `once` must establish it for every permitted implementation. Keep the source when the result stores the callback in a field or in another closure, even if it has zero immediate calls.
+
 Preserve provenance through named and anonymous functions, function values in containers, generic arguments, return values, and control-flow joins. Check whether function values are captured, retained, or returned, whether callbacks may run zero, one, or multiple times, whether inputs are copied or discarded, and who performs cleanup on each path. If a closure that captures a unique resource is skipped or an exception occurs, the actual holder must still clean up captures that have not been transferred. Apply the same checks to `map`, `ap`, `bind`, intermediate callbacks in tuple expansion, and derived versions.
 
 For unresolved dynamic targets, control-flow joins, and recursive groups, use only a contract that every possible target supports. If trustworthy evidence is missing, require a verifiable declaration or a rewrite. Whether the caller later uses `B` cannot establish permissions.
 
-### Permission polymorphism in V2
+<a id="permission-polymorphism-in-v2"></a>
 
-A forwarding definition may explicitly quantify a permission variable shared by an enclosing parameter and a callback parameter. The only possible instances are read-only access, exclusive mutable access, and ownership transfer. Check the definition under every permitted mode. Each call must have a unique instance determined by verified contracts. Reject conflicting constraints and require an explicit choice if the instance remains unresolved. Include variables, constraints, and instances in public contracts, import information, and specialization identities. Interfaces without quantification retain V1 rules. The main design leaves the quantification syntax unspecified.
+### Anonymous function clauses
+
+Each clause of an anonymous function has its own parameters. A parameter shadows an outer binding only in its own clause. Repeated occurrences in the same parameter patterns require equality. A map key or a binary size expression reads an available binding. It does not introduce a parameter.
+
+In `G = fun(true) -> F(); (F) -> 7 end`, the first clause calls the outer `F`. Its absence is an unbound variable error. The second clause binds its own `F` and does not call the outer function. Guards, coverage, captures, invocation bounds and ownership follow the resolved bindings in each clause. Selecting a branch preserves the sources associated with its published bindings.
+
+### Permission inference
+
+An invocation needs access to the callable itself as well as to its arguments. In `run(F) -> F()`, infer access from [what the body does with its captures](05-ownership.md#closure-captures). A reader requires a shared loan, a writer requires an exclusive loan and a consumer takes the environment. An owning reader can therefore be called more than once. A function that only forwards `F` inherits the receiving contract.
+
+In `keep(F) -> {saved,F}`, the call count is zero. Returning a non-copyable closure transfers its storage obligations and invalidates the caller's old holder. A borrowed receiver cannot pass that closure to `keep/1`. Follow later applications through the new field. If a callback produces another closure, check the returned closure independently, including uses inside a generic receiver. For `apply_to(F,G) -> F(G)`, a bound of one call on `F` gives no bound on `G` without the contract of `F`.
+
+Infer the minimum permissions at unannotated generic inputs and callback payloads from checked operations. Each position has its own variable. Matching value types alone place no equality constraint on these permissions. Keep explicit modes fixed and the default on a concrete resource parameter read-only. Follow aliases, fields, branch alternatives, calls and owned results. In a recursive group, propagate each argument's requirement back through the actual argument positions until all inferred permissions are stable. Recheck each selected combination against the actual caller's permissions, the order of operations and cleanup. Reject an unresolved or conflicting requirement.
+
+An input position includes its projection path. For example, in `{read,A} | {take,A}` an operation on the `take` payload can require a transfer while the `read` payload remains borrowed. The same applies to simultaneous fields in a tuple. Repacking or forwarding a field preserves its original parameter and path. Combine the uses of that path through recursive calls. One whole-parameter mode can express the result only when all resource positions agree. A concrete sibling retains its declared convention even when another field is polymorphic.
+
+Match a callback in a tagged union to its possible constructors by the checked tag, tuple arity and field path. The order of the alternatives in a declaration or in a branch join cannot select a calling convention. Keep mutually exclusive slots separate. An unknown tag or projection must cover every source that can reach the call. All possible targets at a single slot must agree on resource transfer, lifetime and cleanup.
+
+The receiver mode applies at the callable field. In `{inspect,borrow(F)} | unique({consume,F})`, only the second arm can take an owning closure that consumes its capture on invocation. Record the restriction through forwarding and recheck retained environments even when the receiver never invokes the callback. The mode on a receiver and those on its callback inputs are independent.
+
+Compare the callback's argument and result conventions at every compatible resource path. Align union alternatives by the shapes that can reach the same position, regardless of their order or number. Distribute a tuple's explicit permission to its resource fields before comparison. For example, a callback that borrows the `read` alternative and consumes the `take` alternative may accept either spelling in the [aggregate permission rule](05-ownership.md#who-owns-a-resource). A callback that consumes `read` instead fails that check even if reordering the alternatives would make the two lists of permission names identical.
+
+When the same closure arrives under mutually exclusive tags, check the receiver at each reaching position. Preserve the position through calls, aliases and repacking. Calls along the same execution path still count together. A reader that owns its capture can be lent on one arm and transferred on another. A consuming closure cannot pass through a reachable read-only invocation. A possible transfer prevents reusing the original closure after the join.
+
+The same structural paths, including known tags and arities, identify invocation bounds, retention, transfers and cleanup in a checked interface. An invocation of a callback in a disjoint constructor does not count against a `once` callback. Unknown discriminators cover all compatible alternatives. Native verification reconstructs the possible calls and their checked storage operations independently, keeping each target's own captured environment.
+
+For `bind({ok,X},K) -> K(X)` and `bind({error,E},_) -> {error,E}`, assume both alternatives are possible on entry. The following requirements apply whether the callback is named or anonymous.
+
+| Successful callback | Error payload | Required input permissions | Successful payload permission |
+|---|---|---|---|
+| Reads `X` | atom | `borrow` | `borrow` |
+| Writes and retains `X` | atom | `borrow_mut` | `borrow_mut` |
+| Consumes or returns `X` as an owner | atom | `unique` | `unique` |
+| Reads `X` | owner delivered with the error | `borrow` for `ok`, `unique` for `error` | `borrow` |
+
+In the last case the function must be able to deliver the error owner. Declare a fixed error resource explicitly, for example `{error,unique(cell())} | {ok,A}`. The type variable in the success alternative cannot grant ownership of the error. On success the caller retains `X` across the read. On failure the function delivers the error owner and skips `K`. A generic `pure(X) -> {ok,X}` that returns an owner also takes ownership of its input. A callback may consume a fresh argument on each invocation. Only consumption of the same captured value constrains subsequent invocations of that closure.
+
+Include the source and destination of generic requirements in checked interfaces. Specialize by data type and callback permission convention and recheck the body of the selected instance. The same rules apply to an ordinary higher-order definition, a selected behaviour operation and a derived definition.
 
 ## Evidence for actual callbacks
 

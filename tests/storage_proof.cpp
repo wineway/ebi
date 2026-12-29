@@ -211,7 +211,8 @@ void checkSliceLowering(const rocq::MemoryPlan& plan, auto mutate) {
     annotation([](auto& v) { v.alternative = 0; });
     annotation([](auto& v) { v.field = 1; });
     annotation([](auto& v) { v.edges.emplace_back(); });
-    annotation([](auto& v) { v.shape.application = atom("renamed"); });
+    annotation([](auto& v) { v.shape.origins.selected = atom("renamed"); });
+    annotation([](auto& v) { v.shape.origins.possible.push_back(atom("extra")); });
     annotation([](auto& v) { v.shape.alternatives[0].tag = "other"; });
     annotation([](auto& v) { v.shape.alternatives[1].fields.front() = atom("other"); });
     mutate([](auto& f) { f.tupleExpansion = TupleExpansion::All; });
@@ -851,7 +852,10 @@ set(B, Offset, Data) ->
             refused([](auto& c) { c.events[2].loan = c.events[1].loan; });
             refused([](auto& c) { c.events[3].source = "scope"; });
             refused([](auto& c) { c.cleanups.begin()->second.front().exceptionOnly = false; });
-            refused([](auto& c) { c.cleanups.begin()->second.front().path[0].tag = "error"; });
+            refused([](auto& c) { c.cleanups.begin()->second.front().path[0].tags = {"error"}; });
+            refused(
+                [](auto& c) { c.cleanups.begin()->second.front().path[0].tags.insert("error"); });
+            refused([](auto& c) { c.cleanups.begin()->second.front().path[0].tags.clear(); });
             refused([](auto& c) { c.pendingCleanups = c.cleanups; });
             refused([](auto& c) { c.cleanups.begin()->second.push_back({c.events[0].resource}); });
             auto& attempt = fn.clauses.front().body.back();

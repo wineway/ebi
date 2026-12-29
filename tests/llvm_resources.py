@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = EBI.parent / "aot-resources"
 OUTPUT.mkdir(exist_ok=True)
 COMMANDS = []
-ZERO_COSTS = {"native_allocations": 0, "payload_bytes_copied": 0, "gc_heap_words": 0}
+ZERO_COSTS = {"native_allocations": 0, "payload_bytes_copied": 0, "gc_heap_words": 0,
+              "resource_table_updates": 0}
 
 
 def run(*args, error=None):

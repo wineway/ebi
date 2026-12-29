@@ -36,6 +36,7 @@ struct Env {
 };
 // Project a tuple field or list cell consistently during pattern checks.
 Ty patternField(const Ty& input, size_t index);
+Ty tupleSizeType(const Ty& input);
 bool openPatternType(const Ty& type);
 
 class Checker {
@@ -49,6 +50,25 @@ class Checker {
     static bool scopedMatch(const Node& x) {
         return x && x->op==Op::Case && (x->text=="maybe" || x->text=="?=");
     }
+    struct StepDeclarations;
+    struct MaybeContext {
+        Ty head, expected;
+        Loc selected;
+        std::optional<Loc> arrow;
+        Node tail;
+        std::set<Node> checked;
+        std::map<Node, std::set<std::string>> producers;
+        std::map<Node, Types> declaredInputs;
+    };
+    MaybeContext* maybe{};
+    Ty maybeBlock(const Node& e, Env& outer, const Ty& hint);
+    Ty maybeStatement(const Node& e, Env& env, const Ty& hint);
+    Ty monadApplication(const Ty& type, const Loc& at) const;
+    void selectMonad(const Ty& application, const Loc& at);
+    void maybeOperation(const Node& call, const std::string& missing = {});
+    void maybeFailure(const Node& e, const std::string& missing);
+    Ty maybeStepHint(const Node& input) const;
+    void checkMaybeResult(const Node& e, const Ty& result);
     Ty conditionalMatch(const Node& e, Env& env, const Ty& hint);
     Subst solutions;
     int inGuard{}, inProof{};
@@ -127,6 +147,7 @@ class Checker {
     void unify(const Ty& formal, const Ty& actual, const Node& expr, Subst& subst, Env& env,
                Subst* callbackInputs = nullptr);
     std::vector<const Function*> instanceStack;
+    std::map<Function*, Types> payloadParameters;
     Ty genericCall(const Node& e, Env& env, const Ty& hint);
     Ty moduleCall(const Node& e, Env& env, const Ty& hint);
     Ty tupleCall(const Node& e, Env& env, const Ty& hint);

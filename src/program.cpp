@@ -347,7 +347,7 @@ class Resolver {
                 auto application=head->kind==K::Var
                     ? ty(K::Hkt,head->name,{args[1]},{},head->loc)
                     : named(mod,ty(K::Name,head->name,{args[1]},head->module,head->loc),{args[1]});
-                if (application->kind!=K::Hkt && !application->application)
+                if (application->kind!=K::Hkt && !application->origins.selected)
                     fail(head->loc,"E_TUPLE_MAP: expected a unary type constructor");
                 // Keep the mapped application intact for kind checking and
                 // constructor identity, even after expanding a named alias.
@@ -497,7 +497,7 @@ class Resolver {
                     args[i] = indexTerm(args[i]);
             auto result=applyLayout(module,key,withArgs(x,args),t->loc);
             if (size==1 && !a->indices[0])
-                return withApplication(result,ty(K::Hkt,n,args,module,t->loc));
+                return withOrigins(result,{ty(K::Hkt,n,args,module,t->loc)});
             return result;
         }
         if (!stack.emplace(module,key).second)
@@ -552,7 +552,7 @@ class Resolver {
         genericCells.erase(genericCells.begin()+firstCell,genericCells.begin()+last);
         auto expanded=applyLayout(module,key,substitute(body,subst),t->loc);
         if (size==1 && !indices.contains(a->params[0]->name))
-            return withApplication(expanded,ty(K::Hkt,n,args,module,t->loc));
+            return withOrigins(expanded,{ty(K::Hkt,n,args,module,t->loc)});
         return expanded;
     }
 public:
@@ -1004,6 +1004,13 @@ std::string Program::dump() const {
                 << x->text;
             if (x->binding) out << "#" << x->binding;
             out << " value=" << x->valueId;
+            if (x->recordField) {
+                auto& field = *x->recordField;
+                out << (x->op == Op::Block ? " update=#" : " field=#") << field.record << "."
+                    << field.field << " slot=" << field.slot;
+            }
+            if (!x->versionOf.empty() && x->args[1]->recordField)
+                out << " version-of=" << x->versionOf;
             for (auto& merge : x->merges) {
                 out << " merge #" << merge.binding << " [";
                 for (auto& [branch, id] : merge.inputs) out << " clause" << branch << "=#" << id;

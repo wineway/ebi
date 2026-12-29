@@ -47,9 +47,9 @@ const Function& selected(const Module& m, const Key& key, const Loc& request) {
     const auto& result = f.sig->output;
     const auto& binder = f.clauses.front().patterns[0];
     const auto& body = f.clauses.front().body[0];
-    if (input != base(input) || input->args.size() != 1 || !result->application ||
-        result->application->module.empty() || result->application->args.size() != 1 ||
-        result->application->args[0]->kind != K::Var || !term(body, Op::Call, 1) ||
+    if (input != base(input) || input->args.size() != 1 || !result->origins.selected ||
+        result->origins.selected->module.empty() || result->origins.selected->args.size() != 1 ||
+        result->origins.selected->args[0]->kind != K::Var || !term(body, Op::Call, 1) ||
         body->module != "ebi" || body->text != "tuple_all" || !term(binder, Op::Var, 0) ||
         !binder->binding || !term(body->args[0], Op::Var, 0) ||
         body->args[0]->binding != binder->binding)
@@ -66,16 +66,16 @@ void checkExpansion(const Function& source, const Function& f) {
         mismatch(loc, "expected one expanded tuple clause");
     const auto& output = f.sig->output;
     const auto& input = f.sig->inputs.front();
-    const auto& head = source.sig->output->application;
+    const auto& head = source.sig->output->origins.selected;
     auto sameHead = [&](const Ty& type) {
-        const auto& app = type->application;
+        const auto& app = type->origins.selected;
         return app && app->args.size() == 1 && app->name == head->name &&
                app->module == head->module;
     };
-    if (!sameHead(output) || output->application->args[0]->kind != K::Product ||
+    if (!sameHead(output) || output->origins.selected->args[0]->kind != K::Product ||
         input->kind != K::Product)
         mismatch(loc, "changed tuple or result constructor");
-    const auto& shape = output->application->args[0]->args;
+    const auto& shape = output->origins.selected->args[0]->args;
     const auto& tuple = f.clauses.front().patterns[0];
     if (!term(tuple, Op::Tuple, shape.size()) || input->args.size() != shape.size())
         mismatch(loc, "wrong input tuple arity");
@@ -94,7 +94,8 @@ void checkExpansion(const Function& source, const Function& f) {
     for (size_t i = 0; i < shape.size(); ++i) {
         const auto& field = tuple->args[i];
         introduce(field);
-        if (!sameHead(input->args[i]) || !equal(input->args[i]->application->args[0], shape[i]) ||
+        if (!sameHead(input->args[i]) ||
+            !equal(input->args[i]->origins.selected->args[0], shape[i]) ||
             !equal(field->type, input->args[i]) || !term(current, Op::Case, 1))
             mismatch(loc, "missing or mistyped field " + std::to_string(i + 1));
         use(field, current->args[0]);

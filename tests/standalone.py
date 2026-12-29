@@ -466,6 +466,22 @@ def rollback(command):
     print("PASS permission changes, incomplete replacement, rollback and ordinary retirement", flush=True)
 
 
+def record_examples():
+    examples = SOURCES.parents[1] / "examples"
+    for name, imports in (
+        ("record_move", ()),
+        ("record_retry", (examples / "heap/step_result.ebi", examples / "laws/monad.ebi")),
+    ):
+        dest = work / name
+        command = build(dest, examples / "heap" / (name + ".ebi"), *imports,
+                        flags=("--emit-llvm", "--allocation-report"))
+        invoke(*command)
+        assert run(dest / (name + ".run")) == "42\n"
+        report = json.loads((dest / (name + ".allocation.json")).read_bytes())
+        assert report["handoffs"] and all(not any(h["transfer"].values()) for h in report["handoffs"])
+        replay(command)
+
+
 def isolated():
     dest = work / "probe"
     command = build(dest, "blocked.ebi")
@@ -510,5 +526,6 @@ if __name__ == "__main__":
         selected = build(work / "launch", *SOURCES_IN_ORDER, level=3, flags=REPORTS)
         read_only(selected)
         rollback(selected)
+        record_examples()
         isolated()
         matrix()

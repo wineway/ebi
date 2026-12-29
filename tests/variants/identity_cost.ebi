@@ -1,0 +1,80 @@
+-module(identity_cost).
+-export([via_hkt/1, direct/1, explicit/1, statement/1, field/1, mapped/1, applied/1,
+         argument/1, result/1, joined/1, guarded/1, mixed/1]).
+-record(r, {t :: i32(), other :: i32()}).
+
+-spec bind(M(A), fun((A) -> M(B))) -> M(B) when M :: monad().
+bind(R, F) -> M:bind(R, F).
+
+-spec next(i32()) -> plainid:identity(boolean()).
+next(X) -> plainid:pure(X > 0).
+
+-spec start(i32()) -> plainid:identity(i32()).
+start(X) -> plainid:pure(X).
+
+-spec via_hkt(i32()) -> boolean().
+via_hkt(X) -> bind(start(X), fun next/1).
+
+-spec direct(i32()) -> boolean().
+direct(X) -> X > 0.
+
+-spec explicit(i32()) -> boolean().
+explicit(X) -> plainid:bind(start(X), fun next/1).
+
+-spec statement(i32()) -> boolean().
+statement(X) -> maybe Y <- start(X), next(Y) end.
+
+-spec field(i32()) -> boolean().
+field(X) ->
+    R = #r{t=X,other=0},
+    maybe R := R#r{t <- start(R#r.t)}, plainid:pure(R#r.t > R#r.other) end.
+
+-spec mapped(i32()) -> boolean().
+mapped(X) -> plainid:map(fun(Y) -> Y > 0 end, start(X)).
+
+-spec applied(i32()) -> boolean().
+applied(X) -> plainid:ap(predicate(), start(X)).
+
+-spec predicate() -> plainid:identity(fun((i32()) -> boolean())).
+predicate() -> fun(Y) -> Y > 0 end.
+
+-spec by_argument(i32()) -> plainid:identity(i32()).
+by_argument(X) -> A = X, plainid:pure(A).
+
+-spec by_result(i32()) -> plainid:identity(i32()).
+by_result(X) -> A = plainid:pure(X), A.
+
+-spec by_join(i32()) -> plainid:identity(i32()).
+by_join(X) ->
+    case X of
+        0 -> V = plainid:pure(0);
+        _ -> V = plainid:pure(X)
+    end,
+    V.
+
+-spec by_guard(i32()) -> plainid:identity(i32()).
+by_guard(X) when X < 0 -> plainid:pure(X);
+by_guard(X) -> A = X, plainid:pure(A).
+
+-spec by_mixed(i32()) -> plainid:identity(i32()).
+by_mixed(X) ->
+    case X of
+        0 -> V = X;
+        _ -> V = plainid:pure(X)
+    end,
+    V.
+
+-spec argument(i32()) -> boolean().
+argument(X) -> plainid:bind(by_argument(X), fun next/1).
+
+-spec result(i32()) -> boolean().
+result(X) -> plainid:bind(by_result(X), fun next/1).
+
+-spec joined(i32()) -> boolean().
+joined(X) -> plainid:bind(by_join(X), fun next/1).
+
+-spec guarded(i32()) -> boolean().
+guarded(X) -> plainid:bind(by_guard(X), fun next/1).
+
+-spec mixed(i32()) -> boolean().
+mixed(X) -> plainid:bind(by_mixed(X), fun next/1).

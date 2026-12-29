@@ -1,8 +1,10 @@
+#include "../projections.hpp"
 #include "../runtime/ebi_runtime.h"
 #include "cell_segments.hpp"
 #include "ebi/heap.hpp"
 #include "ebi/layout.hpp"
 #include "lower.hpp"
+#include "resource_specialization.hpp"
 #include "update_model.hpp"
 
 #include <llvm/Analysis/ValueTracking.h>
@@ -10,6 +12,8 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+
+#include <algorithm>
 
 namespace ebi::aot {
 namespace {
@@ -20,20 +24,212 @@ struct Format {
     auto operator<=>(const Format&) const = default;
 };
 
+using SitePath = std::vector<unsigned>;
+using Expansions = std::map<std::pair<std::string, Key>, const RuntimeFunction*>;
 struct Site {
     std::string function;
     Loc loc;
     Format format;
     bool finalizer{};
     unsigned binding{};
-    std::vector<unsigned> releases;
+    std::vector<SitePath> releases;
     std::map<const llvm::BasicBlock*, const llvm::CallBase*> blocks;
 };
 
-void collect(std::map<unsigned, Site>& sites, const RuntimeClauses& clauses,
-             const std::string& name, unsigned wordBits, bool inAfter = false,
-             std::vector<unsigned> releases = {}) {
-    auto visit = [&](auto&& self, const RuntimeNode& e, bool finalizer) -> void {
+// Reconstruct which checked body executes at each Apply. A Lambda only
+// captures its lexical environment here. Counting its operations at the
+// definition would miss repeated calls and invent work when it is skipped.
+struct TracedValue;
+using Scope = std::map<unsigned, TracedValue>;
+struct TracedValue {
+    using Bodies = std::map<const RuntimeExpr*, Scope>;
+    Bodies bodies;
+    std::map<Projection, TracedValue> fields;
+    bool handle{};
+
+    bool empty() const { return !handle && bodies.empty() && fields.empty(); }
+    // Unexpanded calls and native parameters can still supply a checked
+    // handle. Preserve the type path when no more precise source exists.
+    void addHandles(const Ty& t) {
+        if (!resourceType(t))
+            return;
+        if (modeType(t))
+            addHandles(t->args.front());
+        else if (t->kind == K::Union) {
+            for (const auto& arm : t->args)
+                addHandles(arm);
+        } else if (t->kind == K::Product) {
+            for (unsigned i = 0; i < t->args.size(); ++i)
+                if (resourceType(t->args[i]))
+                    fields[tuplePosition(t, i)].addHandles(t->args[i]);
+        } else if (resourceHandle(t))
+            handle = true;
+    }
+    void mergeBodies(const Bodies& others) {
+        for (const auto& [body, captures] : others) {
+            auto& scope = bodies[body];
+            for (const auto& [binding, value] : captures)
+                scope[binding].merge(value);
+        }
+    }
+    void merge(const TracedValue& other) {
+        handle |= other.handle;
+        mergeBodies(other.bodies);
+        for (const auto& [position, field] : other.fields)
+            fields[position].merge(field);
+    }
+    void visit(const auto& each, Path prefix = {}) const {
+        if (handle || !bodies.empty())
+            each(prefix, *this);
+        for (const auto& [step, field] : fields) {
+            prefix.push_back(step);
+            field.visit(each, prefix);
+            prefix.pop_back();
+        }
+    }
+
+    // Reconstruct the active fields from checked types, independently
+    // of the LLVM column layout used by specialization.
+    TracedValue narrowed(const Ty& type) const {
+        if (fields.empty())
+            return *this;
+        TracedValue out;
+        visit([&](Path path, const TracedValue& value) {
+            if (!refinePath(type, path))
+                return;
+            auto* slot = &out;
+            for (const auto& step : path)
+                slot = &slot->fields[step];
+            slot->handle |= value.handle;
+            slot->mergeBodies(value.bodies);
+        });
+        return out;
+    }
+
+    TracedValue get(const Projection& position) const {
+        TracedValue result;
+        for (const auto& [source, field] : fields)
+            if (compatibleProjections(source, position))
+                result.merge(field);
+        return result;
+    }
+};
+
+struct Trace {
+    std::map<SitePath, Site>& sites;
+    std::string name;
+    unsigned wordBits;
+    const Expansions& expanded;
+    SitePath path;
+    std::set<std::pair<unsigned, unsigned>> expanding;
+    std::vector<SitePath> releases;
+
+    SitePath at(unsigned id) const {
+        auto key = path;
+        key.push_back(id);
+        return key;
+    }
+
+    void bind(const RuntimeNode& pat, const TracedValue& arg, Scope& env) {
+        if (arg.empty())
+            return;
+        if (pat->op == Op::Var && pat->binding) {
+            if (!pat->type || resourceType(pat->type) || contains(pat->type, K::Fun) ||
+                contains(pat->type, K::Var) || pat->type->kind == K::Any)
+                env[pat->binding].merge(arg);
+        } else if (pat->op == Op::Match) {
+            for (auto& item : pat->args)
+                bind(item, arg, env);
+        } else if (pat->op == Op::Tuple) {
+            for (unsigned i = 0; i < pat->args.size(); ++i)
+                bind(pat->args[i], arg.get(tuplePosition(*pat, i)), env);
+        }
+    }
+
+    TracedValue rows(const RuntimeClauses& clauses, const std::vector<TracedValue>& inputs,
+                     const Scope& outer, bool finalizer, const RuntimeExpr* join = nullptr,
+                     Scope* published = nullptr) {
+        TracedValue result;
+        for (size_t n = 0; n < clauses.size(); ++n) {
+            auto& row = clauses[n];
+            auto env = outer;
+            for (size_t i = 0; i < std::min(inputs.size(), row.patterns.size()); ++i)
+                bind(row.patterns[i], inputs[i], env);
+            TracedValue last;
+            for (auto& e : row.body)
+                last = evaluate(e, env, finalizer);
+            result.merge(last);
+            if (join && published) {
+                for (auto& item : join->merges)
+                    if (auto it = item.inputs.find(n); it != item.inputs.end())
+                        (*published)[item.binding].merge(env[it->second]);
+            }
+        }
+        return result;
+    }
+
+    TracedValue invoke(const RuntimeNode& e, const RuntimeExpr* ref, const Scope& captures,
+                       const std::vector<TracedValue>& operands, bool finalizer) {
+        const RuntimeClauses* clauses{};
+        bool literalState = false;
+        Scope env;
+        if (ref->op == Op::Lambda) {
+            clauses = &ref->clauses;
+            env = captures;
+        } else if (ref->target && !ref->target->external) {
+            auto callee = expanded.find({ref->target->module, ref->target->key});
+            if (callee == expanded.end())
+                return {};
+            literalState = inlineCallbackBody(*callee->second);
+            clauses = &callee->second->clauses;
+        } else
+            return {};
+        // Nested binds can invoke different continuations at the same
+        // static Apply in bind/2. A cycle also requires the same target.
+        auto frame = std::pair{e->valueId, ref->valueId};
+        if (!expanding.insert(frame).second)
+            fail(e->loc, "E_CELL_ARTIFACT: recursive resource expansion");
+        path.push_back(e->valueId);
+        SpecializedInputs supplied(operands.size());
+        for (size_t i = 0; i < operands.size(); ++i)
+            operands[i].visit([&](const Path& fields, const TracedValue& value) {
+                if (value.handle)
+                    supplied[i].handles.push_back(fields);
+                if (!value.bodies.empty())
+                    supplied[i].callbacks.push_back(fields);
+            });
+        auto reduced = specializedRows(e, *clauses, supplied, literalState);
+        auto result = rows(reduced ? *reduced : *clauses, operands, env, finalizer);
+        path.pop_back();
+        expanding.erase(frame);
+        return result;
+    }
+
+    TracedValue evaluate(const RuntimeNode& e, Scope& env, bool finalizer) {
+        auto value = expression(e, env, finalizer);
+        if (value.empty())
+            value.addHandles(e->type);
+        return value;
+    }
+
+    TracedValue expression(const RuntimeNode& e, Scope& env, bool finalizer) {
+        if (e->op == Op::Var) {
+            auto it = env.find(e->binding);
+            return it == env.end() ? TracedValue{} : it->second.narrowed(e->type);
+        }
+        if (e->op == Op::Ref || e->op == Op::Lambda) {
+            TracedValue result;
+            auto& captures = result.bodies[e.get()];
+            for (auto id : e->captures)
+                if (env.contains(id))
+                    captures.emplace(id, env.at(id));
+            return result;
+        }
+        if (e->op == Op::Match) {
+            auto value = evaluate(e->args[1], env, finalizer);
+            bind(e->args[0], value, env);
+            return value;
+        }
         if (e->op == Op::Call && !e->target && e->module == "ebi_heap") {
             auto t = heapPayload(e->type, e->args.front()->type, e->text == "alloc");
             if (!t)
@@ -44,7 +240,7 @@ void collect(std::map<unsigned, Site>& sites, const RuntimeClauses& clauses,
             auto& first = e->args.front();
             auto binding = e->text != "alloc" && first->op == Op::Var ? first->binding : 0;
             Site site{name, e->loc, std::move(f), finalizer, binding, releases, {}};
-            if (!e->valueId || !sites.emplace(e->valueId, std::move(site)).second)
+            if (!e->valueId || !sites.emplace(at(e->valueId), std::move(site)).second)
                 fail(e->loc, "E_CELL_ARTIFACT: missing or duplicated operation identity");
         }
         // A leading free of a bound owner cannot be bypassed by an
@@ -56,20 +252,68 @@ void collect(std::map<unsigned, Site>& sites, const RuntimeClauses& clauses,
                 first->text == "free" && first->args.front()->op == Op::Var)
                 release = first->valueId;
         }
+        std::vector<TracedValue> args;
         for (size_t i = 0; i < e->args.size(); ++i) {
             if (release && i < 2)
-                releases.push_back(release);
-            self(self, e->args[i], finalizer || (e->op == Op::Try && i == 2));
+                releases.push_back(at(release));
+            args.push_back(evaluate(e->args[i], env, finalizer || (e->op == Op::Try && i == 2)));
             if (release && i < 2)
                 releases.pop_back();
         }
-        if (!e->clauses.empty())
-            collect(sites, e->clauses, name, wordBits, finalizer, releases);
-    };
-    for (auto& clause : clauses)
-        for (auto& e : clause.body)
-            visit(visit, e, inAfter);
-}
+        if (e->op == Op::Call && e->target)
+            return invoke(e, e.get(), {}, args, finalizer);
+        if (e->op == Op::Apply) {
+            auto receiver = std::move(args.front());
+            args.erase(args.begin());
+            // A local choice has one checked expansion per possible
+            // target. The arguments above are shared by all arms.
+            TracedValue result;
+            std::set<Expansions::key_type> named;
+            for (const auto& [ref, captures] : receiver.bodies) {
+                // Different occurrences of fun m:f/n denote one target.
+                // Lambdas retain distinct capture environments by site.
+                if (ref->op == Op::Ref && ref->target &&
+                    !named.emplace(ref->target->module, ref->target->key).second)
+                    continue;
+                result.merge(invoke(e, ref, captures, args, finalizer));
+            }
+            return result;
+        }
+        if (e->op == Op::Tuple) {
+            TracedValue result;
+            for (unsigned i = 0; i < args.size(); ++i)
+                if (!args[i].empty())
+                    result.fields.emplace(tuplePosition(*e, i), std::move(args[i]));
+            return result;
+        }
+        if (e->op == Op::Call && !e->target && e->text == "element" && args.size() == 2 &&
+            e->args[0]->type && e->args[0]->type->kind == K::Integer) {
+            auto index = lower(e->args[0]->type);
+            if (index && *index > 0 && index->fits_uint_p())
+                return args[1].get({static_cast<unsigned>(index->get_ui() - 1)});
+        }
+        if (e->op == Op::Block && !args.empty())
+            return std::move(args.back());
+        if (e->op == Op::Try) {
+            // The protected expression (or its of clauses) and any
+            // handler may deliver a callback. The after block has effects
+            // but its value never reaches a subsequent application.
+            if (release)
+                releases.push_back(at(release));
+            auto result = e->clauses.empty() ? std::move(args.front())
+                                             : rows(e->clauses, args, env, finalizer);
+            if (release)
+                releases.pop_back();
+            result.merge(args.at(1));
+            return result;
+        }
+        if (!e->clauses.empty()) {
+            auto outer = env;
+            return rows(e->clauses, args, outer, finalizer, e.get(), &env);
+        }
+        return {};
+    }
+};
 
 // A finalizer is emitted on the normal continuation and on unwind edges.
 // The copies for a single syntactic operation must be mutually exclusive.
@@ -182,11 +426,25 @@ bool update::Claim::matches(const llvm::CallInst& call) const {
            format.shape == shape && format.size == bytes && format.alignment == alignment;
 }
 
-bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized) {
-    std::map<unsigned, Site> sites;
+bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized,
+                const LoweringOptions& options) {
+    const bool specializeMonads = options.layout && options.normalize;
+    // Reconstruct every static invocation from checked calls. A single
+    // source operation in two specializations must occur once in each,
+    // even when both invocations are inside the same native function.
+    Expansions expanded;
     for (auto& module : program.modules)
         for (auto& fn : module.functions)
-            collect(sites, fn.clauses, symbol(module.name, fn.key), program.wordBits);
+            if (specializeResource(fn) ||
+                specializeOperation(fn, specializeMonads, options.allowInline) ||
+                (!fn.exported && !fn.requested && inlineCallbackBody(fn)))
+                expanded.emplace(std::pair{module.name, fn.key}, &fn);
+    std::map<SitePath, Site> sites;
+    for (auto& module : program.modules)
+        for (auto& fn : module.functions)
+            if (!expanded.contains({module.name, fn.key}))
+                Trace{sites, symbol(module.name, fn.key), program.wordBits, expanded}.rows(
+                    fn.clauses, {}, {}, false);
     std::set<Format> formats;
     for (auto& [_, site] : sites)
         formats.insert(site.format);
@@ -204,7 +462,15 @@ bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool opti
             if (!cell && !call->getMetadata("ebi.cell"))
                 continue;
             unsigned id = siteId(*call);
-            auto* site = sites.contains(id) ? &sites.at(id) : nullptr;
+            SitePath path;
+            if (auto* trace = call->getMetadata("ebi.cell.path")) {
+                for (const auto& operand : trace->operands()) {
+                    auto* n = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(operand);
+                    path.push_back(n && n->getBitWidth() == 32 ? n->getZExtValue() : 0);
+                }
+            }
+            path.push_back(id);
+            auto* site = sites.contains(path) ? &sites.at(path) : nullptr;
             auto& loc = site ? site->loc : program.modules.front().loc;
             auto reject = [&] {
                 fail(loc,
@@ -228,10 +494,10 @@ bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool opti
             }
         }
     if (!optimized)
-        for (auto& [id, site] : sites) {
-            checkCopies(id, site);
-            for (unsigned release : site.releases)
-                checkRelease(site, release, sites.at(release));
+        for (auto& [path, site] : sites) {
+            checkCopies(path.back(), site);
+            for (const auto& release : site.releases)
+                checkRelease(site, release.back(), sites.at(release));
         }
     return !sites.empty();
 }

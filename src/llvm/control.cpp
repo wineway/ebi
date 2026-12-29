@@ -1,5 +1,7 @@
+#include "../permissions.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/contracts.hpp"
+#include "ebi/generic_resources.hpp"
 #include "ebi/heap.hpp"
 #include "ebi/layout.hpp"
 #include "emitter.hpp"
@@ -11,18 +13,141 @@
 namespace ebi::aot {
 namespace {
 bool exclusiveBytes(const Ty& input) {
-    if (writableSlice(input))
-        return true;
-    if (!modeType(input) || input->name != "borrow_mut")
+    return writableSlice(input) ||
+           (modeType(input) && input->name == "borrow_mut" && resourceBuffer(input->args.front()));
+}
+
+// Once the head tag (and any literal reason) has been tested, every
+// remaining input must be a fresh binding. A specialized bind can have
+// a callback argument after its status, unlike an ordinary case.
+bool freshStatusBindings(const RuntimeClause& row, const Env& outer) {
+    std::set<unsigned> seen;
+    const auto& payload = row.patterns.front()->args[1];
+    for (size_t i = 0; i < row.patterns.size(); ++i) {
+        const auto& p = i ? row.patterns[i] : payload;
+        if (!i && p->op == Op::Atom)
+            continue;
+        if (p->op != Op::Var || (p->text != "_" && (outer.names.contains(p->binding) ||
+                                                    !seen.insert(p->binding).second)))
+            return false;
+    }
+    return true;
+}
+
+// Two disjoint, exhaustive status rows can use one test. This proves
+// nothing about the work performed on either arm of a custom bind.
+std::optional<size_t> exhaustiveStatus(const RuntimeClauses& rows, const Env& outer) {
+    if (rows.size() != 2)
+        return {};
+    std::optional<size_t> ok, error;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        if (!row.guards.empty() || row.patterns.empty())
+            return {};
+        const auto& pat = row.patterns.front();
+        if (pat->op != Op::Tuple || pat->args.size() != 2 || pat->args[0]->op != Op::Atom ||
+            pat->args[1]->op != Op::Var || !freshStatusBindings(row, outer))
+            return {};
+        if (pat->args[0]->text == "ok")
+            ok = i;
+        else if (pat->args[0]->text == "error")
+            error = i;
+    }
+    return error ? ok : std::nullopt;
+}
+
+// Only drop an entire failure row on statically known success if it
+// simply forwards the error, preserving the audited resource trace.
+bool forwardsError(const RuntimeClause& row) {
+    if (row.body.size() != 1)
         return false;
-    const auto& value = input->args.front();
-    return value->kind == K::Name && value->name == "buffer" &&
-           (value->module == "ebi_mem" || value->module == "ebi");
+    const auto& body = row.body.front();
+    const auto& reason = row.patterns.front()->args[1];
+    return body->op == Op::Tuple && !body->stack && !body->gc && body->args.size() == 2 &&
+           body->args[0]->op == Op::Atom && body->args[0]->text == "error" &&
+           body->args[1]->op == Op::Var && reason->binding &&
+           reason->binding == body->args[1]->binding;
+}
+
+// Both exhaustive arms start with the same discarded direct call. Its
+// literal arguments use no pattern bindings, and the result has no owner.
+// Share its execution after evaluating the scrutinee and callback producer.
+bool commonStatusCall(const RuntimeClauses& rows) {
+    if (rows[0].body.size() < 2 || rows[1].body.size() < 2)
+        return false;
+    const auto& x = rows[0].body.front();
+    const auto& y = rows[1].body.front();
+    if (x->op != Op::Call || y->op != Op::Call || !x->target || !y->target || x->target->external ||
+        y->target->external || x->target->module != y->target->module ||
+        x->target->key != y->target->key || x->args.size() != y->args.size() || x->stack ||
+        y->stack || x->gc || y->gc || x->type->kind != K::Literal || !equal(x->type, y->type))
+        return false;
+    for (size_t i = 0; i < x->args.size(); ++i) {
+        const auto& a = x->args[i];
+        const auto& b = y->args[i];
+        if ((a->op != Op::Atom && a->op != Op::Int) || a->op != b->op || a->text != b->text ||
+            a->stack || b->stack || a->gc || b->gc || !equal(a->type, b->type))
+            return false;
+    }
+    return true;
+}
+
+// A finite selection can return a different literal status on each
+// predecessor. Map each proven status to its first matching row. Decline
+// guards, repeated bindings and any omitted row with a nontrivial body.
+std::map<unsigned, size_t> knownStatuses(const RuntimeClauses& rows, const Env& outer,
+                                         llvm::PHINode& tag,
+                                         const std::map<std::string, unsigned>& atoms) {
+    std::set<unsigned> remaining;
+    for (auto& value : tag.incoming_values()) {
+        auto* key = llvm::dyn_cast<llvm::ConstantInt>(value.get());
+        if (!key || !remaining.insert(key->getZExtValue()).second)
+            return {};
+    }
+    std::map<unsigned, size_t> matched;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        if (!row.guards.empty() || row.patterns.empty())
+            return {};
+        const auto& pat = row.patterns.front();
+        if (pat->op != Op::Tuple || pat->args.size() != 2 || pat->args[0]->op != Op::Atom ||
+            !freshStatusBindings(row, outer))
+            return {};
+        const auto& payload = pat->args[1];
+        auto& name = pat->args[0]->text;
+        bool fresh = payload->op == Op::Var;
+        std::optional<unsigned> key;
+        if (name == "ok" && fresh)
+            key = Success;
+        else if (name == "error" && payload->op == Op::Atom && atoms.contains(payload->text))
+            key = atoms.at(payload->text);
+        else if (name == "error" && fresh) {
+            for (auto status : remaining)
+                if (status != Success) {
+                    if (key)
+                        return {};
+                    key = status;
+                }
+        } else
+            return {};
+        if (key && remaining.erase(*key))
+            matched.emplace(*key, i);
+        else if (row.body.size() != 1 ||
+                 (row.body[0]->op != Op::Atom && row.body[0]->op != Op::Int))
+            return {};
+    }
+    if (!remaining.empty())
+        return {};
+    return matched;
 }
 } // namespace
 
 void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure) {
     auto check = [&](V* matched) {
+        // The only alternative is the implicit clause error. Do not
+        // prune a later checked row that can contain audited operations.
+        if (matchingOnlyClause && matched == b.getTrue())
+            return;
         if (failure)
             branch(matched, failure);
         else
@@ -65,6 +190,8 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
                      pat->type->args[0]->kind == K::Literal && pat->type->args[0]->name == "error";
         auto [it, fresh] =
             env.names.emplace(pat->binding, error ? Value{Value::Result, value.data} : value);
+        if (fresh && !error && !owners.empty())
+            checkBinding(pat, value, it->second);
         if (fresh && pat->type && !(specialized() && contains(pat->type, K::Var)))
             it->second.logical = pat->type;
         if (!fresh)
@@ -150,6 +277,10 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
             pattern(pat->args[i], value.fields[i], env, failure);
         return;
     }
+    if (pat->op == Op::Atom && pat->text == "true" && value.kind == Value::Bool) {
+        check(value.data);
+        return;
+    }
     if (pat->op == Op::Atom || pat->op == Op::Int || pat->op == Op::Float) {
         auto literal = expression(pat, env);
         check(compare("=:=", literal.value(), value, pat->loc));
@@ -194,22 +325,104 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
     if (tuple)
         column = &column->fields.front();
 
-    auto row = [&](size_t index, bool keyed, Block* failure) {
+    Normal common;
+    auto row = [&](size_t index, bool keyed, Block* failure, V* reason = nullptr) {
         const auto& clause = choices[index];
         if (clause.patterns.size() != inputs.size())
             reject(clause.loc, "inconsistent clause arity");
         auto local = outer;
-        if (keyed && tuple) {
-            const auto& fields = inputs.front().fields;
-            for (size_t i = 1; i < fields.size(); ++i)
-                pattern(clause.patterns.front()->args[i], fields[i], local, failure);
+        if (common)
+            local.evaluated.emplace(clause.body.front().get(), *common);
+        {
+            llvm::SaveAndRestore matching(matchingOnlyClause, specialized() && choices.size() == 1);
+            if (keyed && !tuple && column->kind == Value::Result) {
+                const auto& pat = clause.patterns.front();
+                if (pat->args[0]->text == "ok")
+                    pattern(pat->args[1], column->fields.front(), local, failure);
+                else if (pat->args[1]->op != Op::Atom)
+                    pattern(pat->args[1], {Value::Atom, reason ? reason : column->data}, local,
+                            failure);
+            }
+            if (keyed && tuple) {
+                const auto& fields = inputs.front().fields;
+                for (size_t i = 1; i < fields.size(); ++i)
+                    pattern(clause.patterns.front()->args[i], fields[i], local, failure);
+            }
+            for (size_t i = keyed ? 1 : 0; i < inputs.size(); ++i)
+                pattern(clause.patterns[i], inputs[i], local, failure);
         }
-        for (size_t i = keyed ? 1 : 0; i < inputs.size(); ++i)
-            pattern(clause.patterns[i], inputs[i], local, failure);
         guards(clause, local, failure);
         emit(index, local);
         owners = incoming;
     };
+
+    if (column && !tuple && column->kind == Value::Bool && inputs.size() == 1 &&
+        choices.size() == 2) {
+        auto literal = [&](size_t index, std::string_view name) {
+            const auto& clause = choices[index];
+            return clause.patterns.size() == 1 && clause.guards.empty() &&
+                   clause.patterns.front()->op == Op::Atom && clause.patterns.front()->text == name;
+        };
+        size_t yes = literal(0, "true") ? 0 : 1;
+        if (literal(yes, "true") && literal(1 - yes, "false")) {
+            auto* no = block("bool.false");
+            branch(column->data, no);
+            row(yes, true, nullptr);
+            b.SetInsertPoint(no);
+            row(1 - yes, true, nullptr);
+            return;
+        }
+    }
+
+    if (normalizeMonads && !tuple && column && column->kind == Value::Result &&
+        !column->fields.empty()) {
+        auto ok = exhaustiveStatus(choices, outer);
+        if (ok && owners.empty() && afterScopes.empty() && !inGuard && outer.evaluated.empty() &&
+            commonStatusCall(choices)) {
+            const auto& call = choices.front().body.front();
+            if (!mayWait(call) && definitions.contains({call->target->module, call->target->key})) {
+                auto env = outer;
+                common = expression(call, env, false);
+                if (!common)
+                    return;
+            }
+        }
+        auto* status = llvm::dyn_cast<llvm::PHINode>(column->data);
+        if (status && owners.empty() && afterScopes.empty() &&
+            status->getNumIncomingValues() >= 2) {
+            auto keys = knownStatuses(choices, outer, *status, atoms);
+            if (!keys.empty()) {
+                auto* first = block("status.arm");
+                auto* dispatch = b.CreateSwitch(status, first, keys.size() - 1);
+                localChoices.push_back(dispatch);
+                for (auto [key, index] : keys) {
+                    auto* arm = key == keys.begin()->first ? first : block("status.arm");
+                    if (arm != first)
+                        dispatch->addCase(b.getInt32(key), arm);
+                    b.SetInsertPoint(arm);
+                    // A unique incoming reason can be returned directly
+                    // without keeping the dispatch PHI live on that arm.
+                    row(index, true, nullptr, b.getInt32(key));
+                }
+                return;
+            }
+        }
+        if (ok) {
+            auto* success = b.CreateIsNull(column->data);
+            if (success == b.getTrue() && forwardsError(choices[1 - *ok])) {
+                row(*ok, true, nullptr);
+                return;
+            }
+            // The caller still performs its usual per-arm releases and
+            // joins. Only the second (complementary) tag test disappears.
+            auto* other = block("status.error");
+            branch(success, other);
+            row(*ok, true, nullptr);
+            b.SetInsertPoint(other);
+            row(1 - *ok, true, nullptr);
+            return;
+        }
+    }
 
     auto literalHead = [&](size_t i) -> const RuntimeExpr* {
         if (!column || choices[i].patterns.empty())
@@ -275,11 +488,15 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
             }
             i += heads.size();
         }
-        b.SetInsertPoint(next);
         if (llvm::pred_empty(next)) {
-            b.CreateUnreachable();
+            next->eraseFromParent();
             return;
         }
+        // Keep each clause together. Otherwise the next test can
+        // separate a fallthrough call from its propagation edge at O0.
+        if (next->getNextNode())
+            next->moveAfter(&next->getParent()->back());
+        b.SetInsertPoint(next);
     }
     stop(b.getInt32(miss));
 }
@@ -301,14 +518,20 @@ const Definition& Emitter::target(const RuntimeNode& node, bool resumable) const
     return it->second;
 }
 
-std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const Definition& callee,
-                                                  Env& env, V** resultSlot) {
-    std::vector<V*> values;
-    Values consumed;
+std::optional<Emitter::PreparedCall>
+Emitter::arguments(const RuntimeNode& node, const Definition& callee, Env& env, CallSite site) {
+    PreparedCall prepared;
+    auto& values = prepared.values;
+    const bool isLoop = site == CallSite::Loop;
+    struct Input {
+        Value value;
+        size_t index, operand;
+    };
+    std::vector<Input> consumed;
     std::vector<V*> complete;
-    const bool legacy = !specialized() && current->source.contract &&
-                        current->source.contract->initializedCalls.contains(node->valueId);
-    bool borrowed = false;
+    const bool legacy =
+        activeContract() && activeContract()->initializedCalls.contains(node->valueId);
+    bool borrowedStorage = false, borrowedHandle = false;
     for (size_t i = 0; i < node->args.size(); ++i) {
         const auto& x = node->args[i];
         auto type = scalarDomain(callee.source.inputs.at(i));
@@ -320,7 +543,8 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
             return {};
         auto& value = *operand;
         if (value.data && (value.kind == Value::Aggregate || value.kind == Value::View))
-            borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
+            borrowedStorage |=
+                std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
         if (writableSlice(callee.source.inputs[i])) {
             if (value.kind != Value::BufferView || !value.writableBytes || !value.offset ||
                 !value.length || callee.boundary || !node->target ||
@@ -336,7 +560,7 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
             // fields. Reusing a temporary across a rotation could overwrite
             // another live input. Other synchronous calls can borrow a whole
             // unchanged argument, subject to the final tail lifetime audit.
-            bool reuse = resultSlot && value.physical && value.imageType &&
+            bool reuse = !isLoop && value.physical && value.imageType &&
                          sameNativeType(value.imageType, image->type);
             values.push_back(reuse ? value.physical : prepareImage(*image, value, x->loc));
         } else if (const auto& layout = callee.variantInputs.at(i)) {
@@ -348,18 +572,27 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
         } else if (type->kind == K::Binary && value.kind == Value::Bytes) {
             values.push_back(value.data);
             values.push_back(value.length);
-            borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
-        } else if ((buffer(type) && value.kind == Value::Buffer) ||
+            borrowedStorage |=
+                std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
+        } else if ((resourceBuffer(type) && value.kind == Value::Buffer) ||
                    (heapCell(type) && value.kind == Value::Cell && equal(type, value.type))) {
             values.push_back(value.data);
             if (legacy && value.kind == Value::Buffer)
                 complete.push_back(value.data);
             if (takes(callee.source.inputs[i]))
-                consumed.push_back(value);
-            else
-                borrowed |= std::ranges::find(owners, value.data, &Owner::identity) != owners.end();
+                consumed.push_back({value, i, values.size() - 1});
+            else if (node->tail && !specialized() &&
+                     std::ranges::any_of(
+                         owners, [&](const auto& held) { return held.names(value.data); })) {
+                const auto access = resourceAccess(callee.source.inputs[i], {});
+                if (!callee.source.contract || access.conditional ||
+                    (access.permission != Permission::Read &&
+                     access.permission != Permission::Write))
+                    reject(x->loc, "missing checked borrow for a local owner");
+                borrowedHandle = true;
+            }
         } else if (view(type) && value.kind == Value::View) {
-            if (value.localSequence && !resultSlot)
+            if (value.localSequence && isLoop)
                 reject(x->loc, "a numeric sequence temporary cannot outlive a tail transfer");
             if (!equal(value.type->args.back(), type->args.back()) &&
                 !arraySubtype(value.type, type))
@@ -387,30 +620,45 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
     // Reservation can fail. No owned argument is committed until all entry
     // preparations, including the caller's output space, have succeeded.
     if (callee.callerSlot()) {
-        if (resultSlot)
-            *resultSlot = stackDestination(node, callee.payload);
+        if (!isLoop)
+            prepared.resultSlot = stackDestination(node, callee.payload);
         else if (!current->callerSlot() || !current->slots->forwarded.contains(node.get()))
             reject(node->loc, "a recursive stack result must reuse the incoming slot");
     }
-    for (const auto& value : consumed)
-        transfer(value, node->loc);
+    for (const auto& [value, i, pos] : consumed) {
+        const auto& arg = node->args[i];
+        auto* loop = &callee == current && pos < loopArgs.size() ? loopArgs[pos] : nullptr;
+        values[pos] = transfer(value, arg->loc, values[pos], callee.function->getName().str(),
+                               pos + 2, arg->valueId, loop);
+    }
     if (node->tail && !specialized() && !owners.empty()) {
         // A direct call that borrows a byte range returns to finish() or
         // stop() for cleanup. A jump back to this function's own loop has
         // no such continuation and cannot carry the caller's owners.
-        if (std::ranges::any_of(callee.source.inputs, exclusiveBytes)) {
-            if (!resultSlot)
+        if (!borrowedHandle && std::ranges::any_of(callee.source.inputs, exclusiveBytes)) {
+            if (isLoop)
                 reject(node->loc, "a recursive byte view cannot retain a local owner");
-            return values;
+            return prepared;
         }
         if (std::ranges::find(owners, Value::Arena, &Owner::kind) != owners.end())
             reject(node->loc, "a tail call cannot bypass arena cleanup");
-        if (borrowed)
+        if (borrowedStorage)
             reject(node->loc, "tail call retains a borrowed native owner");
+        if (borrowedHandle) {
+            // The checked callee cannot publish the loan as an owner. A
+            // local result could still carry it back to the caller. Keep
+            // finish()/stop() as the sole cleanup continuation and verify
+            // the call edge once all callback targets have been emitted.
+            if (site != CallSite::Terminal || current->callerSlot() || callee.callerSlot() ||
+                containsLocalValue(callee.source.output) || containsSlice(callee.source.output) ||
+                mayWait(node))
+                reject(node->loc, "tail call retains a borrowed native owner");
+            return prepared;
+        }
         unwind();
         owners.clear();
     }
-    return values;
+    return prepared;
 }
 
 std::pair<Value, V*> Emitter::readPayload(const Ty& payload, T* type, V* dest, V* status,
@@ -462,15 +710,22 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
         loopBack(node, env);
         return {};
     }
-    V* dest{};
-    auto prepared = arguments(node, callee, env, &dest);
+    auto prepared =
+        arguments(node, callee, env, terminal ? CallSite::Terminal : CallSite::Ordinary);
     if (!prepared)
         return {};
-    auto& args = *prepared;
+    auto& args = prepared->values;
+    auto* dest = prepared->resultSlot;
+    if (terminal && forwardTail(node, callee, args, dest))
+        return {};
+    if (terminal || specialization.through(node) != ReturnPath::Value) {
+        // A specialized body may still need to release its inputs on
+        // return. Its final call participates in the same cycle checks
+        // as a named call, including when resolved from a callback.
+        tailEdges[current->function].push_back(
+            {.callee = callee.function, .loc = loc, .retainsOwners = !owners.empty()});
+    }
     if (terminal) {
-        if (forwardTail(node, callee, args, dest))
-            return {};
-        tailEdges[current->function].push_back({callee.function, loc});
         // Keep the original argument values. A returning adapter must
         // never repeat argument effects or reserve the result slot twice.
         reportOperation(node, false);
@@ -499,7 +754,7 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
 
     auto [result, success] =
         readPayload(callee.payload, type, dest, callee.tagged ? status : nullptr, loc, image);
-    acquire(result, success, dest);
+    acquire(result, success, dest, node.get());
     return callee.tagged ? Value::ok(status, result) : result;
 }
 
@@ -515,12 +770,7 @@ Normal Emitter::call(const RuntimeNode& node, Env& env) {
             return listLookup(node, env);
         if (inlineBodies.contains({node->target->module, node->target->key}))
             return callback(node, env);
-        const auto& callee = target(node);
-        // An expanded callback that returns a value here still has a
-        // continuation, even when there are no pending owner cleanups.
-        if (node->tail && callbackTail)
-            tailEdges[current->function].push_back({callee.function, node->loc});
-        return directCall(node, callee, env);
+        return directCall(node, target(node), env);
     }
     if (processes && spawnPrimitive(*node))
         return spawnProcess(node, env);
@@ -683,7 +933,7 @@ void Emitter::reportOperation(const RuntimeNode& node, bool tail) {
 Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUsed) {
     const auto& loc = node->loc;
     auto& args = node->args;
-    reportOperation(node, node->tail);
+    reportOperation(node, specialization.through(node) == ReturnPath::Direct);
     switch (node->op) {
     case Op::Binary:
         return bytes(node);
@@ -723,10 +973,26 @@ Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUse
     case Op::Unary:
         return operation(node, env);
     case Op::Call:
-        return call(node, env);
+    case Op::Apply: {
+        const auto first = acquisitions.size();
+        auto value = node->op == Op::Call ? call(node, env) : callback(node, env);
+        if (!value || first == acquisitions.size() || !activeContract())
+            return value;
+        // Exception edges already unwind their live owners. On a normal
+        // return, also end a borrowed temporary's lifetime before the
+        // next operand runs. Named operands have separate scope plans.
+        const auto& plans = activeContract()->argumentCleanups;
+        for (const auto& arg : node->args) {
+            auto it = plans.find(arg->valueId);
+            if (it == plans.end() || std::ranges::all_of(it->second, &Cleanup::exceptionOnly))
+                continue;
+            releaseLocals(first, *value);
+            break;
+        }
+        return value;
+    }
     case Op::Ref:
     case Op::Lambda:
-    case Op::Apply:
         return callback(node, env);
     case Op::Tuple: {
         // A one-field record named ok or error has a declared layout,
@@ -743,7 +1009,7 @@ Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUse
                     return {};
                 if (error->kind == Value::Atom)
                     return Value{Value::Result, error->data};
-                if (!variantLayouts)
+                if (!variantLayouts && !resourceType(node->type))
                     reject(loc, "error reasons must be atoms");
                 return Value{Value::Aggregate, nullptr,    false,
                              nullptr,          node->type, {atomValue("error"), std::move(*error)}};
@@ -831,7 +1097,7 @@ void Emitter::finish(const Value& value, const Loc& loc) {
         return;
     }
     auto* physical = pack(*result, current->payload, loc);
-    transfer(*result, loc);
+    physical = transfer(*result, loc, physical, {}, 0);
     unwind();
     b.CreateAlignedStore(physical, current->function->getArg(0), llvm::Align(1));
     returnStatus(b.getInt32(Success));
@@ -912,8 +1178,12 @@ void Emitter::emitTail(const RuntimeNode& tail, Env& env) {
     bool tailCall = tail->op == Op::Call && tail->target && tail->tail && !tail->target->external &&
                     !listLookups.contains({tail->target->module, tail->target->key}) &&
                     !inlineBodies.contains({tail->target->module, tail->target->key});
-    if (tailCall || (tail->op == Op::Apply && tail->tail)) {
+    bool expand = tail->op == Op::Call && tail->target && tail->tail &&
+                  inlineBodies.contains({tail->target->module, tail->target->key});
+    if (tailCall || expand || (tail->op == Op::Apply && tail->tail)) {
         return bindOperands(tail->args, env, [&](Env& local) {
+            if (expand)
+                reportOperation(tail, true);
             auto result = tailCall ? directCall(tail, target(tail), local, true)
                                    : emitCallback(tail, local, true);
             if (result) {

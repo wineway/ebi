@@ -14,6 +14,7 @@ import sys
 from types import SimpleNamespace
 
 from llvm_host import Host, check
+from monad_costs import check_costs, measure
 from monad_fixtures import MONAD
 from variant_local import cases, excess, ir_cost, machine_code
 
@@ -72,10 +73,28 @@ unsupported(F, I) -> F(I).
     check("bind_public.ebi:4:" in error and "fun(" in error, error)
     dynamic = src / "bind_dynamic.ebi"
     host.run(host.ebi, "check", dynamic)
-    error = host.run(host.ebi, "build", dynamic, "-o", host.out / "dynamic", error="E_LLVM_UNSUPPORTED")
-    if not frozen:
-        check("bind_dynamic.ebi:15:" in error and "known, capture-free callback target" in error, error)
-    (host.out / "dynamic.err").write_text(error)
+    if frozen:
+        error = host.run(host.ebi, "build", dynamic, "-o", host.out / "dynamic",
+                         error="E_LLVM_UNSUPPORTED")
+        (host.out / "dynamic.err").write_text(error)
+    else:
+        # The flag is dynamic, but both callback identities are checked.
+        # No public callback ABI or indirect call is needed.
+        for level in (0, 3):
+            out = host.out / "dynamic" / f"O{level}"
+            host.run(host.ebi, "build", dynamic, "--emit-llvm", f"-O{level}", "--no-inline",
+                     "-o", out)
+            for suffix in ("before.ll", "ll"):
+                ir = (out / f"bind_dynamic.{suffix}").read_text()
+                check(not re.search(r"\b(?:call|invoke)\b[^@\n]*%\S+\(", ir), suffix)
+            choose = scalar_library(host, out).ebi_12_bind_dynamic_choose_2
+            choose.argtypes = [c.POINTER(c.c_uint8), c.c_int32, c.c_int32]
+            choose.restype = c.c_int32
+            for flag, value in product((0, 1, -1), (-2**31, -1, 0, 1, 2**31 - 1)):
+                slot = c.c_uint8(42)
+                status = choose(c.byref(slot), flag, value)
+                expected = value < 0 if flag else value > 0
+                check(not status and slot.value == expected, (level, flag, value, status, slot.value))
     return src
 
 
@@ -110,19 +129,137 @@ def frozen_controls(host, src):
     return controls
 
 
+def producer_expansion(host, src):
+    # The same producer can select constructors via clauses, guards, or
+    # cases. The first failure is observable even when a later call would
+    # also fail. Repeated calls count towards the transitive expansion cost.
+    path = src / "producers.ebi"
+    path.write_text("""-module(producers).
+-export([run/2, fanout/2]).
+-spec first(i32()) -> ok.
+first(D) -> _ = 1 div D, ok.
+-spec second(i32()) -> ok.
+second(0) -> error(badarg);
+second(_) -> ok.
+-spec choose(i32(),i32()) -> bind_result:result(i32()).
+choose(X,D) when X < 0 -> first(D), {error,negative};
+choose(X,D) ->
+    first(D),
+    second(X),
+    case X of
+        1 -> {error,one};
+        2 -> {error,two};
+        3 -> {ok,42};
+        4 -> {ok,17};
+        _ -> {ok,X}
+    end.
+-spec run(i32(),i32()) -> i32().
+run(X,D) ->
+    case choose(X,D) of {ok,V} -> V; {error,_} -> -1 end.
+-spec repeat(i32(),i32()) -> bind_result:result(i32()).
+repeat(X,D) -> choose(X,D), choose(X,D), choose(X,D), choose(X,D).
+-spec fanout(i32(),i32()) -> i32().
+fanout(X,D) ->
+    case repeat(X,D) of {ok,V} -> V; {error,_} -> -1 end.
+""")
+    prefix = "ebi_9_producers_"
+    for label, flags in (("expand", []), ("ordinary", ["--no-inline"]),
+                         ("plain", ["--no-monad-normalization"])):
+        out = host.out / "producers" / label
+        host.run(host.ebi, "build", path, "-O0", "--emit-llvm", "--opt-report", *flags, "-o", out)
+        info = json.loads((out / "producers.opt.json").read_text())
+        targets = {row["symbol"]: row["direct_calls"] for row in info["before"]}
+        calls = targets[prefix + "run_2"]
+        if not flags:
+            check(calls.count(prefix + "first_1") == 2 and
+                  calls.count(prefix + "second_1") == 1 and prefix + "choose_2" not in calls, calls)
+        else:
+            check(calls == [prefix + "choose_2"], calls)
+        check(targets[prefix + "fanout_2"] == [prefix + "repeat_2"], targets)
+        codes = json.loads((out / "producers.abi.json").read_text())["status"]
+        lib = scalar_library(host, out)
+        for name in ("run", "fanout"):
+            fn = getattr(lib, prefix + name + "_2")
+            fn.argtypes, fn.restype = [c.c_void_p, c.c_int32, c.c_int32], c.c_int32
+            for x, d in product((-17, -1, 0, 1, 2, 3, 4, 9, 2147483647), (-1, 0, 1)):
+                answer = c.c_int32(-77)
+                status = fn(c.byref(answer), x, d)
+                expected = codes["badarith"] if not d else codes["badarg"] if x == 0 else 0
+                value = -77 if expected else -1 if x <= 2 else {3: 42, 4: 17}.get(x, x)
+                check((status, answer.value) == (expected, value),
+                      (label, name, x, d, status, answer.value, expected, value))
+
+
 def recursive_calls(host, src):
     """Keep ordinary recursion valid. Reject incompatible tail adapters on every cycle."""
+    # Identical forwarding of arguments is insufficient for expansion. Two
+    # private status producers in a cycle still require their tail edges.
+    cycle = src / "adapters.ebi"
+    cycle.write_text("""-module(adapters).
+-export([run/1]).
+-spec run(i32()) -> bind_result:result(i32()).
+run(0) -> {ok, 0};
+run(I) -> one(I).
+-spec one(i32()) -> bind_result:result(i32()).
+one(I) -> two(I).
+-spec two(i32()) -> bind_result:result(i32()).
+two(I) -> one(I).
+""")
+    out = host.out / "adapters"
+    host.run(host.ebi, "build", cycle, "-O0", "--emit-llvm", "-o", out)
+    ir = (out / "adapters.before.ll").read_text()
+    for name in ("one", "two"):
+        check(f"musttail call i32 @ebi_8_adapters_{name}_1" in ir, ir)
+
     module = "bind_recursive"
     source = src / f"{module}.ebi"
     text = source.read_text()
     direct = text.replace("not invoke", "invoke")
     mutual = text.replace("not invoke(fun run/1", "invoke(fun other/1")
     mixed = mutual.replace("invoke(fun run/1, I - 1)", "run(I - 1)")
-    for name, body in (("direct", direct), ("mutual", mutual), ("mixed", mixed)):
+    # The I=1 arm crosses to other/1. All larger I use the loop backedge.
+    selected = direct.replace("-> invoke(fun run/1, I - 1);",
+                              "-> F = case I of 1 -> fun other/1; _ -> fun run/1 end, "
+                              "invoke(F, I - 1);", 1)
+    local = selected.replace("fun run/1 end", "fun(V) -> run(V) end end")
+    for name, body in (("direct", direct), ("mutual", mutual), ("mixed", mixed),
+                       ("selected", selected), ("local", local)):
         out = host.out / "cycles" / name
         out.mkdir(exist_ok=True, parents=True)
         probe = out / source.name
         probe.write_text(body)
+        host.run(host.ebi, "check", probe)
+        # The specialized invoke body no longer needs a returning adapter.
+        # Check the actual backedge before a deep run, even without LLVM
+        # optimizations or optional inlining.
+        host.run(host.ebi, "build", probe, "-O0", "--no-inline", "--emit-llvm", "-o", out)
+        ir = (out / f"{module}.before.ll").read_text()
+        if name == "direct":
+            check(ir.count("br label %loop") >= 2 and "call i32 @ebi_" not in ir, ir)
+        else:
+            check(ir.count("musttail call i32 @ebi_14_bind_recursive_") == 2, ir)
+            if name in ("selected", "local"):
+                check(ir.count("br label %loop") >= 3, ir)
+        library = out / "tail.so"
+        host.run(host.cxx, "-shared", "-Wl,-z,defs", out / f"{module}.o", "-o", library)
+        run = c.CDLL(str(library)).ebi_14_bind_recursive_run_1
+        run.argtypes, run.restype = [c.POINTER(c.c_uint8), c.c_int32], c.c_int32
+        for value in (-1, 0, 1, 1000000, 1000001):
+            result = c.c_uint8(42)
+            status = run(c.byref(result), value)
+            expected = value >= 0 and (name == "direct" or value % 2 == 0)
+            if name in ("selected", "local"):
+                expected = value == 0
+            check(not status and result.value == expected, (name, value, status, result.value))
+    # A callback that actually changes arity on the cycle must still fail.
+    for name, body in (("both", mutual), ("mixed", mixed)):
+        out = host.out / "cycles" / f"incompatible-{name}"
+        out.mkdir(exist_ok=True, parents=True)
+        probe = out / source.name
+        probe.write_text(body.replace("fun other/1", "fun(X) -> other(X, true) end")
+                         .replace("other(i32())", "other(i32(), boolean())")
+                         .replace("other(0)", "other(0, _)").replace("other(I)", "other(I, _)")
+                         .replace("other(_)", "other(_, _)"))
         host.run(host.ebi, "check", probe)
         error = host.run(host.ebi, "build", probe, "-o", out, error="E_LLVM_UNSUPPORTED")
         check("recursive tail transfer requires a compatible ABI" in error, error)
@@ -154,7 +291,10 @@ def snapshots(abi, module, runtime, enabled):
         symbol = f"ebi_{len(module)}_{module}_{name}_{arity}"
         rows = [row for row in binds if row["function"] == symbol]
         body = runtime.split(f"  function {module}:{name}/{arity} ", 1)[1].split("\n  function ", 1)[0]
-        pattern = {"case": " case :: ", "maybe": " case maybe :: ", "hkt": " call "}[form]
+        # bind_events uses a registered Result. bind_values joins none
+        # with a named branch, so R retains an ordinary structural type.
+        maybe = " call " if module == EVENTS else " case maybe :: "
+        pattern = {"case": " case :: ", "maybe": maybe, "hkt": " call "}[form]
         for row in rows:
             node = row["normalized"]
             value = f' value={row["value_id"]} '
@@ -305,6 +445,20 @@ def exercise_events(host, out, abi):
     return {"traces": len(trace.splitlines()), "atoms": abi["atoms"]}
 
 
+def redirect_control(host, tools, out, level):
+    # The alternative instance changes the error, even though the wrappers
+    # above and below bind both forward their values unchanged.
+    ref = out / "first-order"
+    host.run(host.ebi, "build", SOURCE / "bind_reference" / "bind_events.ebi",
+             *FLAGS, f"-O{level}", "-o", ref)
+    abi = json.loads((ref / "bind_events.abi.json").read_text())
+    exercise_events(host, ref, abi)
+    pair = {key: measure(tools, folder, EVENTS, ("redirect",))["redirect"]
+            for key, folder in (("specialized", out), ("direct", ref))}
+    (out / "redirect-costs.json").write_text(json.dumps(pair, indent=2, sort_keys=True) + "\n")
+    check_costs(pair["specialized"], pair["direct"], out)
+
+
 def direct_calls(out, module, abi, symbols, opt):
     """Confirm the targets in optimized IR and in the ELF under --no-inline."""
     rows = {row["symbol"]: row for row in opt["after"]}
@@ -326,9 +480,14 @@ def direct_calls(out, module, abi, symbols, opt):
         verify("chain_2", prefix + step + "_1")
     if module == EVENTS:
         verify("custom_3", prefix + "custom_counted_1", 2)
+        verify("redirect_2", prefix + "redirect_input_2")
         verify("redirect_2", prefix + "redirect_counted_1")
         return
     private = [e for e in abi["entries"] if e["function"].startswith("bind_option:")]
+    if abi["variant_options"]["normalize"]:
+        check(not private, private)
+        check(not rows[prefix + "via_pure_2"]["direct_calls"], rows[prefix + "via_pure_2"])
+        return
     check(len({e["symbol"] for e in private}) == len(private) == 2, private)
     check({e["parameters"][0]["type"] for e in private} == {"ebi:i32()", "true | false"}, private)
     for entry in private:
@@ -402,7 +561,7 @@ def execute(host, tools, src, name, level, *options):
             check(stats["reachable_instances"] > 0 and stats["specialized_calls"] > 0, stats)
             if name == "native":
                 check(not stats["packs"] and not stats["unpacks"], stats)
-            if module == VALUES and not modes["inline"]:
+            if module == VALUES and not modes["inline"] and not modes["normalize"]:
                 check(stats["packs"] and stats["unpacks"], stats)
         for path in out.glob("*.abi.json"):
             for row in json.loads(path.read_text())["entries"]:
@@ -413,6 +572,8 @@ def execute(host, tools, src, name, level, *options):
             check_fusion(out, module, abi, opt, 3 if name == "native" and module == VALUES else None)
         if not modes["inline"]:
             direct_calls(out, module, abi, symbols, opt)
+        if name == "native" and module == EVENTS:
+            redirect_control(host, tools, out, level)
         results = (exercise_values(host, out, abi, baseline) if module == VALUES
                    else exercise_events(host, out, abi))
         metrics = costs(abi, symbols, opt)
@@ -436,11 +597,13 @@ if __name__ == "__main__":
     host.compile(SOURCE / "bind_host.cpp", host.out / "driver.o", "-UNDEBUG")
     modes = {"native": (), "ordinary": ("--no-monad-normalization",),
              "legacy": ("--no-variant-layout",), "both": ("--no-monad-normalization", "--no-variant-layout"),
-             "direct": ("--no-inline",)}
+             "direct": ("--no-inline",),
+             "private": ("--no-inline", "--no-monad-normalization")}
     if frozen:
         source = frozen_controls(host, source)
         modes = {"baseline": ()}
     else:
+        producer_expansion(host, source)
         recursive_calls(host, source)
         fusion_guards(host, source)
     summary = {name: {f"O{level}": execute(host, tools, source, name, level, *options)

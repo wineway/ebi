@@ -1,5 +1,7 @@
 #include "ebi/contracts.hpp"
+#include "ebi/updates.hpp"
 #include "emitter.hpp"
+#include "resource_specialization.hpp"
 #include "runtime_visit.hpp"
 
 #include <algorithm>
@@ -9,13 +11,18 @@ namespace {
 // The same traversal includes guard operands and function references. A
 // named callback counts as a dependency even when Apply is not direct yet.
 std::set<KeyedFunction> dependencies(const RuntimeFunction& fn,
-                                     std::set<KeyedFunction>& callableUses) {
+                                     std::set<KeyedFunction>& callableUses,
+                                     std::set<KeyedFunction>& consumed) {
     std::set<KeyedFunction> result;
     visitTerms(fn.clauses, [&](const RuntimeNode& node) {
         if (!node->target || node->target->external)
             return;
         KeyedFunction callee{node->target->module, node->target->key};
         result.insert(callee);
+        // A tail call already forwards its status. Only a value use
+        // (including a callback target) can expose a decision to fuse.
+        if (node->op != Op::Call || !node->tail)
+            consumed.insert(callee);
         // A closed callable can instantiate a type parameter without a
         // separate generic clone. In particular, pure(F) inside ap still
         // needs specialization at its use site.
@@ -31,6 +38,12 @@ std::set<KeyedFunction> dependencies(const RuntimeFunction& fn,
 bool retained(const RuntimeFunction& fn) {
     if (fn.requested)
         return true;
+    // A fixed resource in one arm can give the generic template cleanup
+    // events. Only its concrete instances have a native data layout.
+    if (!fn.instance &&
+        (contains(fn.output, K::Var) ||
+         std::ranges::any_of(fn.inputs, [](const Ty& t) { return contains(t, K::Var); })))
+        return false;
     // The source checker has already discharged purity and totality. A
     // private callback can therefore specialize at its checked use sites,
     // even with --no-inline. Native checks still need the original symbol.
@@ -49,6 +62,96 @@ bool retained(const RuntimeFunction& fn) {
 bool libraryBody(const RuntimeFunction& fn) {
     auto open = [](const Ty& type) { return contains(type, K::Var) || contains(type, K::Fun); };
     return !fn.instance && !open(fn.output) && !std::ranges::any_of(fn.inputs, open);
+}
+
+using Bodies = std::map<KeyedFunction, const RuntimeFunction*>;
+using Dependencies = std::map<KeyedFunction, std::set<KeyedFunction>>;
+using Costs = std::map<KeyedFunction, size_t>;
+
+// Charge the checked terms copied by both kinds of expansion. A
+// mandatory body with unbounded cost keeps its callers out of the
+// optional producer pass, even when the call itself is very small.
+size_t producerCost(const RuntimeFunction& fn, const Costs& expanded, const Bodies& mandatory,
+                    bool requireChoice) {
+    if (!fn.contract)
+        return 0;
+    const auto& c = *fn.contract;
+    if (c.validateResult || !c.events.empty() || !c.cleanups.empty() || !c.boundCleanups.empty() ||
+        !c.pendingCleanups.empty() || !c.argumentCleanups.empty() || !c.initializedCalls.empty() ||
+        std::ranges::any_of(fn.inputs, [](const Ty& t) { return modeType(t) || resourceType(t); }))
+        return 0;
+
+    if (requireChoice && statusUnion(fn.output)) {
+        Types returns;
+        for (const auto& row : fn.clauses) {
+            if (row.body.empty() || !row.body.back()->type)
+                return 0;
+            returns.push_back(row.body.back()->type);
+        }
+        if (unionOf(std::move(returns))->kind != K::Union)
+            return 0;
+    }
+
+    // Count occurrences, not distinct targets. This bounds code copied
+    // through a diamond or repeated calls even when every body is tiny.
+    constexpr size_t budget = 64;
+    size_t cost = 0;
+    visitTerms(fn.clauses, [&](const RuntimeNode& term) {
+        if (cost > budget)
+            return;
+        if (term->stack || term->gc || term->op == Op::Apply || term->op == Op::Lambda ||
+            term->op == Op::Ref || (term->type && resourceType(term->type))) {
+            cost = budget + 1;
+            return;
+        }
+        ++cost;
+        if (term->target) {
+            KeyedFunction target{term->target->module, term->target->key};
+            if (auto it = expanded.find(target); it != expanded.end())
+                cost += it->second;
+            else if (mandatory.contains(target))
+                cost = budget + 1;
+        }
+    });
+    return cost <= budget ? cost : 0;
+}
+
+Costs smallProducers(const std::set<KeyedFunction>& candidates, const Bodies& functions,
+                     const Dependencies& edges, const Bodies& mandatory) {
+    // Process the complete dependency graph, including ordinary helpers.
+    // A cycle, a missing target or a wait leaves the corresponding callers
+    // unresolved. Their existing ABI and wait graph therefore remain intact.
+    std::map<KeyedFunction, size_t> remaining;
+    std::map<KeyedFunction, std::vector<KeyedFunction>> callers;
+    std::vector<KeyedFunction> ready;
+    for (const auto& [key, targets] : edges) {
+        if (mayParkHere(*functions.at(key)))
+            continue;
+        remaining[key] = targets.size();
+        if (targets.empty())
+            ready.push_back(key);
+        for (const auto& target : targets)
+            callers[target].push_back(key);
+    }
+    Costs costs, selected;
+    while (!ready.empty()) {
+        auto key = std::move(ready.back());
+        ready.pop_back();
+        const auto& fn = *functions.at(key);
+        bool optional = candidates.contains(key);
+        if (optional || mandatory.contains(key)) {
+            bool choice = optional && !fn.introducesMonad();
+            if (auto cost = producerCost(fn, costs, mandatory, choice)) {
+                costs.emplace(key, cost);
+                if (optional)
+                    selected.emplace(key, cost);
+            }
+        }
+        for (const auto& caller : callers[key])
+            if (--remaining.at(caller) == 0)
+                ready.push_back(caller);
+    }
+    return selected;
 }
 
 bool pairPattern(const RuntimeNode& node) {
@@ -87,12 +190,50 @@ std::string canonicalShape(const Ty& type) {
 }
 } // namespace
 
+bool specializeOperation(const RuntimeFunction& fn, bool normalize, bool allowInline) {
+    // Ordinary builds account for private introductions in the producer
+    // budget. With --no-inline keep just the original direct form.
+    bool operation =
+        fn.monadBody == MonadBody::Operation ||
+        (fn.monadBody == MonadBody::DirectIntroduction && (!allowInline || retained(fn)));
+    if (!normalize || !operation || fn.exported || fn.requested || mayParkHere(fn) ||
+        !fn.contract || fn.requirements.contains("stack"))
+        return false;
+    const auto& c = *fn.contract;
+    return !c.directForward && !c.update && supportsPublishedOwners(fn) &&
+           supportsPendingOwners(fn) && std::ranges::all_of(fn.requirements, [](const auto& check) {
+               return check.first == "pure" || check.first == "total";
+           });
+}
+
+bool specializeResource(const RuntimeFunction& fn) {
+    const auto& c = fn.contract;
+    if (!c || c->events.empty() || fn.exported || fn.requested || !fn.requirements.empty() ||
+        c->directForward || (c->update && c->update->checkedWrite))
+        return false;
+    // A lone handle and a successful status carrying one handle have a
+    // checked ABI. Other owned products and sums remain local SSA values.
+    auto composite = [](const Ty& type) {
+        auto value = base(type);
+        return resourceType(type) && (value->kind == K::Union || value->kind == K::Product);
+    };
+    if (inlineCallbackBody(fn) || std::ranges::any_of(fn.inputs, composite))
+        return true;
+    if (!composite(fn.output))
+        return false;
+    if (!statusUnion(fn.output) || fn.output->layout)
+        return true;
+    return std::ranges::any_of(fn.output->args, [&](const Ty& alt) {
+        return alt->kind == K::Product && alt->args[0]->name == "ok" && composite(alt->args[1]);
+    });
+}
+
 void Emitter::planCalls() {
     // Source checks, including all proof and ownership checks on unreachable
     // functions, already ran. Select native bodies before asking for any ABI.
-    std::map<KeyedFunction, const RuntimeFunction*> functions;
-    std::map<KeyedFunction, std::set<KeyedFunction>> edges;
-    std::set<KeyedFunction> needed, callableUses;
+    Bodies functions;
+    Dependencies edges;
+    std::set<KeyedFunction> needed, callableUses, consumed;
     std::vector<KeyedFunction> pending;
     auto keep = [&](const KeyedFunction& key) {
         if (needed.insert(key).second)
@@ -113,7 +254,7 @@ void Emitter::planCalls() {
         auto key = pending.back();
         pending.pop_back();
         if (auto it = functions.find(key); it != functions.end()) {
-            auto& targets = edges[key] = dependencies(*it->second, callableUses);
+            auto& targets = edges[key] = dependencies(*it->second, callableUses, consumed);
             for (const auto& target : targets)
                 keep(target);
         }
@@ -182,24 +323,8 @@ void Emitter::planCalls() {
                 pending.push_back(adjacent);
     }
 
-    // Only expand small non-recursive value producers here. Obligations that
-    // refer to another function's slots, cleanup table or wait graph must
-    // stay attached to that function. Higher-order arguments instead use
-    // mandatory, checked call-site specialization, even with --no-inline.
-    auto expandProducer = [&](const KeyedFunction& key, const RuntimeFunction& fn) {
-        auto& c = fn.contract;
-        if (!variantLayouts || !allowInline || !normalizeMonads || !c || retained(fn) ||
-            !fn.output->application || fn.clauses.size() > 4 || mayParkHere(fn) ||
-            !c->events.empty() || !c->cleanups.empty() || !c->boundCleanups.empty() ||
-            !c->pendingCleanups.empty() || !c->argumentCleanups.empty() ||
-            !c->initializedCalls.empty() ||
-            std::ranges::any_of(fn.inputs, [](const Ty& type) {
-                return modeType(type) || resourceType(type);
-            }) || !variantLayout(fn.output, fn.loc))
-            return false;
-        // A leaf cannot call back into this or any other expansion.
-        return edges.at(key).empty();
-    };
+    std::vector<std::pair<const RuntimeModule*, const RuntimeFunction*>> ordinary;
+    std::set<KeyedFunction> candidates;
     for (const auto& module : program.modules) {
         for (const auto& fn : module.functions) {
             KeyedFunction key{module.name, fn.key};
@@ -212,15 +337,53 @@ void Emitter::planCalls() {
                 listLookups.insert(key);
                 continue;
             }
-            bool native = fn.exported || (probe && &module == &owner && fn.checkedExport) ||
-                          retained(fn);
-            if (!native && (tupleBodies.contains(key) || inlineCallbackBody(fn) ||
-                            callableUses.contains(key) || expandProducer(key, fn)))
+            const bool boundary = fn.exported || (probe && &module == &owner && fn.checkedExport);
+            // A local typed handle can use the checked scalar ABI. Owned
+            // aggregates and callback parameters require the actual checked
+            // clauses at the call site, even when optional inlining is off.
+            if (!boundary &&
+                (specializeResource(fn) ||
+                 specializeOperation(fn, variantLayouts && normalizeMonads, allowInline))) {
                 inlineBodies.emplace(key, &fn);
-            else
-                declare(module, fn);
+                continue;
+            }
+            bool native = boundary || retained(fn);
+            // The reason passed to a checked fail/1 is a local atom. It
+            // needs no public atom ABI or runtime constructor dictionary.
+            bool atomOperation = fn.output->origins.selected && fn.inputs.size() == 1 &&
+                                 fn.inputs[0]->kind == K::Atom && !mayParkHere(fn);
+            // A generic identity or forwarder can also receive an entire
+            // named status (including its atom reason). Keep this value in
+            // local SSA if the target has no private storage ABI for it.
+            bool localInput = fn.instance && !mayParkHere(fn) &&
+                              std::ranges::any_of(fn.inputs, [&](const Ty& type) {
+                                  return type->origins.selected && type->kind == K::Union &&
+                                         !variantLayout(type, fn.loc);
+                              });
+            if (!native && (atomOperation || localInput || tupleBodies.contains(key) ||
+                            inlineCallbackBody(fn) || callableUses.contains(key))) {
+                inlineBodies.emplace(key, &fn);
+                continue;
+            }
+            ordinary.emplace_back(&module, &fn);
+            if (!native && variantLayouts && normalizeMonads && allowInline && fn.contract &&
+                !resourceType(fn.output) &&
+                (fn.introducesMonad() ||
+                 (fn.output->origins.selected &&
+                  (statusUnion(fn.output) ? consumed.contains(key)
+                                          : variantLayout(fn.output, fn.loc).has_value()))))
+                candidates.insert(key);
         }
     }
+
+    if (!candidates.empty()) {
+        auto producers = smallProducers(candidates, functions, edges, inlineBodies);
+        for (const auto& [key, _] : producers)
+            inlineBodies.emplace(key, functions.at(key));
+    }
+    for (auto [module, fn] : ordinary)
+        if (!inlineBodies.contains({module->name, fn->key}))
+            declare(*module, *fn);
 }
 
 std::optional<Emitter::BindVariant>
@@ -252,7 +415,7 @@ Emitter::bindPlan(const RuntimeNode& site, const RuntimeClauses& choices, const 
     }
     if (!continuation || !equal(continuation->body.front()->type, outputType))
         return {};
-    const auto& source = form == "hkt" && specializationSite ? specializationSite : site;
+    const auto& source = form == "hkt" && specialization.site ? specialization.site : site;
     auto callbackName = next.module + ":" + label(next.key);
     llvm::json::Array sequence{
         llvm::json::Object{{"op", "SwitchVariant"}, {"success", tag}},

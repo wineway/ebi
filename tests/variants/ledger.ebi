@@ -1,0 +1,71 @@
+-module(ledger).
+-export([direct/2,explicit/2,statement/2,field/2,chain/2,mapped/2,applied/2,direct_map/2,direct_ap/2]).
+-record(r, {t :: u32(), other :: u32()}).
+
+-spec add(M(A),fun((A) -> M(B))) -> M(B) when M :: monad().
+add(V,K) -> M:bind(V,K).
+
+-spec initial(u32()) -> journal:entry(u32()).
+initial(X) -> marks:event(1), {note, X, X div 2}.
+
+-spec save(u32(),u32()) -> journal:entry(u32()).
+save(X,D) -> marks:event(2), {note, D, X div 2 + D div 2}.
+
+-spec direct(u32(),u32()) -> u32().
+direct(N,D) ->
+    {note,I,X} = initial(N),
+    marks:event(5),
+    {note,J,Y} = save(X,D),
+    (I div 2 + J div 2) div Y.
+
+-spec explicit(u32(),u32()) -> u32().
+explicit(N,D) ->
+    {note,S,Y} = journal:bind(initial(N),fun(X) -> save(X,D) end),
+    S div Y.
+
+-spec statement(u32(),u32()) -> u32().
+statement(N,D) ->
+    {note,S,Y} = maybe X <- initial(N), save(X,D) end,
+    S div Y.
+
+-spec field(u32(),u32()) -> u32().
+field(N,D) ->
+    R = #r{t=N,other=D},
+    {note,S,Y} = maybe R := R#r{t <- initial(R#r.t)}, save(R#r.t,R#r.other) end,
+    S div Y.
+
+-spec chain(u32(),u32()) -> u32().
+chain(N,D) ->
+    {note,S,Y} = add(initial(N),fun(X) -> save(X,D) end),
+    S div Y.
+
+-spec mapped(u32(),u32()) -> u32().
+mapped(N,D) ->
+    {note,S,Y} = journal:map(fun(X) -> X div 2 + D div 2 end, initial(N)),
+    S div Y.
+
+-spec applied(u32(),u32()) -> u32().
+applied(N,D) ->
+    {note,S,Y} = journal:ap({note,D,fun half/1}, initial(N)),
+    S div Y.
+
+-spec half(u32()) -> u32().
+half(X) -> X div 2.
+
+-spec direct_map(u32(),u32()) -> u32().
+direct_map(N,D) ->
+    {note,I,X} = initial(N),
+    marks:event(5),
+    Y = X div 2 + D div 2,
+    marks:event(6),
+    (I div 2 + 4) div Y.
+
+-spec direct_ap(u32(),u32()) -> u32().
+direct_ap(N,D) ->
+    {note,I,X} = initial(N),
+    marks:event(5),
+    marks:event(5),
+    Y = half(X),
+    marks:event(6),
+    S = I div 2 + 4,
+    (D div 2 + S div 2) div Y.

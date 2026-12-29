@@ -1,0 +1,233 @@
+-module(routes).
+-export([mixed/2, shared/2, optional/2, repeat/2, skip/2,
+         declared/2, joined/2, dynamic/2, nested/2, dispatched/2,
+         narrowed/2, relayed/2, paired/2, unwind/2, captured/2, selected/2, explicit/2,
+         plain/2, forwarded/2, limited/2, matched/2, grouped/2,
+         inspected/2]).
+-type cell() :: ebi_heap:cell(u32()).
+
+-spec read(cell()) -> u32().
+read(C) -> ebi_heap:load(C).
+
+-spec update(borrow_mut(cell())) -> u32().
+update(C) ->
+    ok = ebi_heap:store(C, 17),
+    read(C).
+
+-spec take(unique(cell())) -> u32().
+take(C) -> ebi_heap:take(C).
+
+-spec mixed(u32(), boolean()) -> u32().
+mixed(N, B) ->
+    {ok, C} = heap:new(N),
+    Choice = case B of true -> {right, fun take/1}; false -> {left, fun read/1} end,
+    router:apply_one(C, Choice).
+
+-spec shared(u32(), boolean()) -> u32().
+shared(N, B) ->
+    {ok, C} = heap:new(N),
+    Choice = case B of true -> {left, fun update/1}; false -> {right, fun read/1} end,
+    V = router:apply_one(C, Choice),
+    V = ebi_heap:take(C).
+
+-spec optional(u32(), boolean()) -> u32().
+optional(N, B) ->
+    {ok, C} = heap:new(N),
+    Choice = case B of true -> {some, fun take/1}; false -> none end,
+    router:optional(C, Choice).
+
+-spec repeat(u32(), boolean()) -> u32().
+repeat(N, B) ->
+    {ok, C} = heap:new(N),
+    Choice = case B of
+        true -> {one, fun() -> ebi_heap:take(C) end};
+        false -> {two, fun() -> ebi_heap:load(C) end}
+    end,
+    router:repeat(Choice).
+
+-spec skip(u32(), boolean()) -> u32().
+skip(N, B) ->
+    {ok, C} = heap:new(N),
+    Choice = case B of
+        true -> {two, fun() -> ebi_heap:take(C) end};
+        false -> {one, fun() -> ebi_heap:take(C) end}
+    end,
+    router:skip(Choice).
+
+-spec op({read, cell()} | unique({take, cell()})) -> u32().
+op({read, C}) -> read(C);
+op({take, C}) -> take(C).
+
+-spec declared(u32(), boolean()) -> u32().
+declared(N, B) ->
+    {ok, C} = heap:new(N),
+    case B of
+        true -> op({take, C});
+        false -> V = {read, C}, N = op(V), take(C)
+    end.
+
+-spec joined(u32(), boolean()) -> u32().
+joined(N, B) ->
+    {ok, C} = heap:new(N),
+    {ok, _D} = heap:new(N),
+    V = case B of true -> {take, C}; false -> {read, C} end,
+    op(V).
+
+-spec dynamic(u32(), boolean()) -> u32().
+dynamic(N, B) ->
+    {ok, C} = heap:new(N),
+    {ok, _D} = heap:new(N),
+    K = case B of true -> take; false -> read end,
+    op({K, C}).
+
+-spec box({box, {take, unique(cell())} | {read, cell()}}) -> u32().
+box({box, {read, C}}) -> read(C);
+box({box, {take, C}}) -> take(C).
+
+-spec nested(u32(), boolean()) -> u32().
+nested(N, B) ->
+    {ok, C} = heap:new(N),
+    {ok, _D} = heap:new(N),
+    K = case B of false -> read; true -> take end,
+    box({box, {K,C}}).
+
+-spec dispatched(u32(), boolean()) -> u32().
+dispatched(N, B) ->
+    {ok, C} = heap:new(N),
+    {ok, _D} = heap:new(N),
+    K = case B of true -> take; false -> read end,
+    router:route({K,C}, fun read/1, fun take/1).
+
+-spec narrowed(u32(), boolean()) -> u32().
+narrowed(N, B) ->
+    {ok, C} = heap:new(N),
+    V = case B of true -> {take, C}; false -> {read, C} end,
+    case V of
+        {read, _} -> N = op(V), take(C);
+        _ -> op(V)
+    end.
+
+-spec relayed(u32(), boolean()) -> u32().
+relayed(N, B) ->
+    {ok, C} = heap:new(N),
+    case B of
+        true -> router:relay({take,C}, fun read/1, fun take/1, true);
+        false ->
+            N = router:relay({read,C}, fun read/1, fun take/1, true),
+            take(C)
+    end.
+
+-spec paired(u32(), u32()) -> u32().
+paired(N, M) ->
+    {ok, A} = heap:new(N),
+    {ok, B} = heap:new(M),
+    N = router:together({A,B}, fun read/1, fun take/1),
+    take(A).
+
+-spec unwind(u32(), boolean()) -> u32().
+unwind(N, B) ->
+    {ok, C} = heap:new(N),
+    {ok, _D} = heap:new(N),
+    V = case B of true -> {take, C}; false -> {read, C} end,
+    _ = router:route(V, fun read/1, fun take/1),
+    erlang:error(badarith).
+
+-spec make_reader(unique(cell())) -> fun(() -> u32()).
+make_reader(C) -> fun() -> ebi_heap:load(C) end.
+
+-spec captured(u32(), boolean()) -> u32().
+captured(N, B) ->
+    {ok, C} = heap:new(N),
+    F = make_reader(C),
+    {ok, _D} = heap:new(N),
+    K = case B of true -> give; false -> use end,
+    router:dispatch({K, F}).
+
+-spec selected(u32(), boolean()) -> u32().
+selected(N, B) ->
+    {ok, C} = heap:new(N),
+    F = make_reader(C),
+    {ok, _D} = heap:new(N),
+    V = case B of true -> {give, F}; false -> {use, F} end,
+    router:dispatch(V).
+
+-spec explicit(u32(), boolean()) -> u32().
+explicit(N, B) ->
+    {ok, C} = heap:new(N),
+    F = make_reader(C),
+    {ok, _D} = heap:new(N),
+    case B of
+        true -> router:dispatch({give, F});
+        false -> router:dispatch({use, F})
+    end.
+
+-spec plain(u32(), boolean()) -> u32().
+plain(N, B) ->
+    {ok, C} = heap:new(N),
+    F = make_reader(C),
+    {ok, _D} = heap:new(N),
+    Outer = case N of 0 -> normal; _ -> reverse end,
+    Inner = case B of true -> pass; false -> read end,
+    router:choose({Outer,{Inner,F}}).
+
+-spec forwarded(u32(), boolean()) -> u32().
+forwarded(N, B) ->
+    {ok, C} = heap:new(N),
+    F = make_reader(C),
+    {ok, _D} = heap:new(N),
+    Outer = case N of 0 -> normal; _ -> reverse end,
+    Inner = case B of true -> pass; false -> read end,
+    router:forward({Outer,{Inner,F}}).
+
+-spec limited(u32(), boolean()) -> u32().
+limited(N, B) ->
+    {ok, C} = heap:new(N),
+    F = make_reader(C),
+    {ok, _D} = heap:new(N),
+    K = case B of true -> watch; false -> peek end,
+    X = {K,F},
+    N = router:inspect(X),
+    F().
+
+-spec matched(u32(), boolean()) -> u32().
+matched(N, B) ->
+    {ok, C} = heap:new(N),
+    F = make_reader(C),
+    {ok, _D} = heap:new(N),
+    K = case B of
+        true -> give;
+        false -> case N of 0 -> peek; _ -> watch end
+    end,
+    X = {K,F},
+    case X of
+        {give,_} -> router:inspect(X);
+        _ -> N = router:inspect(X), F()
+    end.
+
+-spec act({read, cell()} | unique({move | take, cell()})) -> u32().
+act({read, C}) -> read(C);
+act({move, C}) -> take(C);
+act({take, C}) -> take(C).
+
+-spec grouped(u32(), boolean()) -> u32().
+grouped(N, B) ->
+    {ok, C} = heap:new(N),
+    {ok, _D} = heap:new(N),
+    K = case B of
+        true -> case N of 0 -> move; _ -> take end;
+        false -> read
+    end,
+    X = {K,C},
+    case X of
+        {read,_} -> N = act(X), take(C);
+        _ -> act(X)
+    end.
+
+-spec inspected(u32(), boolean()) -> u32().
+inspected(N, B) ->
+    {ok, C} = heap:new(N),
+    {ok, _D} = heap:new(N),
+    Key = case B of true -> peek; false -> watch end,
+    X = {Key,C},
+    N = router:dispatch_data(X, fun read/1, fun take/1),
+    read(C).

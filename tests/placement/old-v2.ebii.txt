@@ -1,9 +1,10 @@
 EBI-INTERFACE 2
 3
 old
-992
+1013
 compiler 0.2.0 contract 2
 logical ABI ebi-v1 word=64 layout=linux-x86_64
+type-origin-format 2
 module "old"
 checked "old:close/1" contract v2 (ebi:unique(ebi_mem:buffer())) -> ok
   effects pure=0 total=0 throw=1 diverge=1 validate-return=0

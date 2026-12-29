@@ -1,6 +1,8 @@
 #include "ebi/callbacks.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/effects.hpp"
+#include "permissions.hpp"
+#include "projections.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -8,6 +10,22 @@
 #include <sstream>
 
 namespace ebi {
+std::string_view callbackAccessName(CallbackAccess access) {
+    switch (access) {
+    case CallbackAccess::Transfer:
+        return "transfer";
+    case CallbackAccess::Exclusive:
+        return "exclusive";
+    case CallbackAccess::Copy:
+        return "copy";
+    case CallbackAccess::ReadOnly:
+        return "read-only";
+    case CallbackAccess::Borrowed:
+        return "borrowed";
+    }
+    std::unreachable();
+}
+
 std::string_view callbackEffectName(CallbackEffect effect) {
     switch (effect) {
     case CallbackEffect::Pure:
@@ -55,10 +73,23 @@ struct Field {
     enum Kind { Item, Tuple, Map, MapKey, Capture } kind;
     std::string key;
     const Expr* lambda{};
+    std::optional<Projection> position;
+    unsigned binding{};
     auto operator<=>(const Field&) const = default;
 };
-Field tupleField(size_t i) {
-    return {Field::Tuple, std::to_string(i)};
+Field tupleField(Projection position) {
+    return {Field::Tuple, {}, nullptr, std::move(position)};
+}
+// An untagged projection may select a field in several alternatives.
+// Only a known tag or arity can prove two equal offsets disjoint.
+bool reaches(const Field& a, const Field& b) {
+    if (a.kind != b.kind)
+        return false;
+    if (a.kind == Field::Tuple)
+        return !a.position || !b.position || compatibleProjections(*a.position, *b.position);
+    if (a.kind == Field::Map)
+        return a.key.empty() || b.key.empty() || a.key == b.key;
+    return a == b;
 }
 Field mapField(const Node& key) {
     if (key->op == Op::Atom)
@@ -87,11 +118,17 @@ struct Source {
     // Latent arguments can feed a function back to itself via term().
     // Retain the expansion sites when a future formal crosses a work item.
     std::vector<const Expr*> expansions;
+    // Keep the invocation identity across a return. The old holder,
+    // however, ceases to be usable for a non-copyable argument.
+    const Expr* holder{};
+    // A single argument can deliver the same lambda through disjoint
+    // constructors. Keep its arrival position through later projections.
+    std::vector<Field> argumentPath;
     auto operator<=>(const Source&) const = default;
 };
 using Value = std::set<Source>;
 using Values = std::vector<Value>;
-using Scope = std::map<std::string, Value>;
+using Scope = std::map<unsigned, Value>;
 
 size_t typedPrefix(const Ty& type, std::span<const Field> path);
 
@@ -158,9 +195,7 @@ Value get(const Value& aggregate, const Field& field) {
             continue;
         }
         auto& actual = s.path.front();
-        if (actual != field && !(actual.kind == field.kind &&
-                                 (field.kind == Field::Map || field.kind == Field::Tuple) &&
-                                 (actual.key.empty() || field.key.empty())))
+        if (!reaches(actual, field))
             continue;
         s.path.erase(s.path.begin());
         result.insert(std::move(s));
@@ -177,8 +212,8 @@ std::string effectPath(std::string path, const std::vector<Field>& fields) {
     for (auto& field : fields) {
         switch (field.kind) {
         case Field::Tuple:
-            path += ".field(" +
-                    (field.key.empty() ? "*" : std::to_string(std::stoul(field.key) + 1)) + ")";
+            path += ".field(" + (field.position ? std::to_string(field.position->field + 1) : "*") +
+                    ")";
             break;
         case Field::Item:
             path += ".item";
@@ -251,9 +286,46 @@ struct Parameter {
     size_t index;
     std::vector<Field> field;
     bool single;
+    std::optional<CallbackForward> route;
+    const Expr* lambda{};
+    const Expr* operand{};
+    std::optional<CallbackAccess> access;
+    const Expr* holder{};
     auto operator<=>(const Parameter&) const = default;
 };
 using Counts = std::map<Parameter, unsigned>;
+
+CallbackSlot callbackSlot(size_t index, const std::vector<Field>& path) {
+    CallbackSlot slot{index};
+    for (auto& field : path)
+        if (field.kind == Field::Tuple && field.position)
+            slot.fields.push_back(*field.position);
+    return slot;
+}
+Parameter closureKey(const Source& s) {
+    return {s.owner, 0, s.argumentPath, false, {}, s.origin, s.argument};
+}
+Parameter accessKey(const Source& s, CallbackAccess access) {
+    Parameter key = s.kind == Source::Lambda
+                        ? closureKey(s)
+                        : Parameter{s.owner, s.parameter, s.parameterPath, false};
+    key.access = access;
+    if (access == CallbackAccess::Transfer)
+        key.holder = s.holder;
+    return key;
+}
+CallbackResult retainedIn(const CallbackSlot& slot, const Source& s) {
+    CallbackResult route{slot};
+    for (auto& field : s.path) {
+        if (field.kind == Field::Capture) {
+            route.captured = true;
+            break;
+        }
+        if (field.kind == Field::Tuple && field.position)
+            route.fields.push_back(*field.position);
+    }
+    return route;
+}
 bool once(Ty t) {
     while (modeType(t)) {
         if (t->name == "once")
@@ -270,9 +342,10 @@ Ty unmode(Ty t) {
 
 Ty projectedType(const Ty& parent, const Field& field) {
     auto type = unmode(parent);
-    if (type->kind == K::Product && field.kind == Field::Tuple && !field.key.empty()) {
-        auto index = std::stoul(field.key);
-        if (index < type->args.size())
+    if (type->kind == K::Product && field.kind == Field::Tuple && field.position) {
+        auto index = field.position->field;
+        if (index < type->args.size() &&
+            compatibleProjections(*field.position, tuplePosition(type, index)))
             return type->args[index];
     }
     if ((type->kind == K::List || type->kind == K::Vector) && field.kind == Field::Item)
@@ -321,7 +394,7 @@ void parameterSources(Value& out, Source source, const Ty& input) {
     }
     if (type->kind == K::Product) {
         for (size_t i = 0; i < type->args.size(); ++i)
-            project(tupleField(i), type->args[i]);
+            project(tupleField(tuplePosition(type, i)), type->args[i]);
         return;
     }
     if (type->kind == K::List || type->kind == K::Vector) {
@@ -359,61 +432,80 @@ bool restricted(const Ty& t) {
         return true;
     return std::ranges::any_of(t->args, restricted);
 }
-bool localMode(Ty t) {
-    for (; modeType(t); t = t->args.front())
-        if (t->name == "local")
-            return true;
-    return false;
-}
-std::string permission(Ty t, bool output) {
-    if (localMode(t))
-        output = false;
-    while (modeType(t)) {
-        if (t->name == "unique" || t->name == "borrow" || t->name == "borrow_mut")
-            return t->name;
-        t = t->args[0];
-    }
-    return output ? "unique" : "borrow";
-}
+// Structural subtyping has already checked the values. Compare resource
+// conventions on alternatives that can describe the same value, carrying
+// enclosing permissions as far as the field that actually holds the handle.
+struct CallbackAgreement {
+    const Loc& at;
+    const Loc& declaration;
 
-// Function subtyping establishes value compatibility. A resource callback
-// also needs the same transfer and destruction convention at each position.
-// Compare declared modes, before specialization could accidentally turn an
-// unqualified type variable into an ownership annotation.
-void checkSignature(Ty expected, Ty actual, const Loc& at, const Loc& declaration,
-                    bool output = false) {
-    expected = unmode(expected);
-    actual = unmode(actual);
-    if (!expected || !actual || expected->kind != actual->kind ||
-        expected->args.size() != actual->args.size() || equal(expected, actual))
-        return;
-    for (size_t i = 0; i < expected->args.size(); ++i) {
-        auto& want = expected->args[i];
-        auto& got = actual->args[i];
-        bool result = expected->kind == K::Fun ? i + 1 == expected->args.size() : output;
-        if (restricted(want) || restricted(got)) {
-            auto required = permission(want, result), supplied = permission(got, result);
-            if (localMode(want) != localMode(got))
-                fail(
-                    at,
-                    "E_CALLBACK_PERMISSION: callback lifetime does not match the local contract\n" +
-                        declaration.str() + ": callback declared here");
-            // A function accepting term() could send or retain a hidden
-            // handle. Matching read modes cannot supply field provenance.
-            if (resourceType(want) != resourceType(got) && !contains(want, K::Var) &&
-                !contains(got, K::Var))
-                fail(at,
-                     "E_CALLBACK_PERMISSION: callback cannot hide or invent a resource field\n" +
-                         declaration.str() + ": callback declared here");
-            if (required != supplied)
-                fail(at, "E_CALLBACK_PERMISSION: callback " +
-                             (result ? "result" : "argument " + std::to_string(i + 1)) +
-                             " requires " + required + ", got " + supplied + "\n" +
-                             declaration.str() + ": callback declared here");
-        }
-        checkSignature(want, got, at, declaration, result);
+    [[noreturn]] void mismatch(const std::string& detail) const {
+        fail(at, "E_CALLBACK_PERMISSION: callback " + detail + "\n" + declaration.str() +
+                     ": callback declared here");
     }
-}
+
+    void position(Ty want, Ty got, unsigned argument, PositionMode required = {},
+                  PositionMode supplied = {}) const {
+        auto a = want, b = got;
+        required = stripModes(a, required);
+        supplied = stripModes(b, supplied);
+        if (!a || !b)
+            return;
+        if (a->kind == K::Union) {
+            for (const auto& arm : a->args)
+                position(arm, b, argument, required, supplied);
+            return;
+        }
+        if (b->kind == K::Union) {
+            for (const auto& arm : b->args)
+                position(a, arm, argument, required, supplied);
+            return;
+        }
+        if (a->kind == K::Product && b->kind == K::Product) {
+            if (a->args.size() != b->args.size() ||
+                !compatibleShapes(tuplePosition(a, 0), tuplePosition(b, 0)))
+                return;
+            for (size_t i = 0; i < a->args.size(); ++i)
+                position(a->args[i], b->args[i], argument, required, supplied);
+            return;
+        }
+        if (a->kind != b->kind && a->kind != K::Var && b->kind != K::Var && a->kind != K::Hkt &&
+            b->kind != K::Hkt && meet(a, b)->kind == K::Bottom)
+            return;
+        if (restricted(want) || restricted(got) || required.local || supplied.local ||
+            a->kind == K::Var || b->kind == K::Var) {
+            if (required.local != supplied.local)
+                mismatch("lifetime does not match the local contract");
+            // A function accepting term() could send or retain a hidden
+            // handle even if both declarations use a read-only default.
+            if (resourceType(a) != resourceType(b) && !contains(a, K::Var) && !contains(b, K::Var))
+                mismatch("cannot hide or invent a resource field");
+            auto fallback = argument || required.local ? Permission::Read : Permission::Own;
+            auto left = required.permission(fallback), right = supplied.permission(fallback);
+            if (left != right)
+                mismatch((argument ? "argument " + std::to_string(argument) : "result") +
+                         " requires " + std::string(permissionName(left)) + ", got " +
+                         std::string(permissionName(right)));
+        }
+        if (a->kind != b->kind || a->args.size() != b->args.size() || equal(a, b))
+            return;
+        if (a->kind == K::Fun)
+            return signature(a, b);
+        for (size_t i = 0; i < a->args.size(); ++i)
+            position(a->args[i], b->args[i], argument);
+    }
+
+    void signature(Ty expected, Ty actual) const {
+        expected = unmode(expected);
+        actual = unmode(actual);
+        if (!expected || !actual || expected->kind != K::Fun || actual->kind != K::Fun ||
+            expected->args.size() != actual->args.size() || equal(expected, actual))
+            return;
+        for (unsigned i = 0; i < expected->args.size(); ++i)
+            position(expected->args[i], actual->args[i],
+                     i + 1 == expected->args.size() ? 0 : i + 1);
+    }
+};
 void checkCallback(Ty expected, const Value& origins, const Expr& arg) {
     if (origins.empty())
         return;
@@ -435,7 +527,8 @@ void checkCallback(Ty expected, const Value& origins, const Expr& arg) {
         }
     } else if (expected->kind == K::Product) {
         for (size_t i = 0; i < expected->args.size(); ++i)
-            checkCallback(expected->args[i], get(origins, tupleField(i)), arg);
+            checkCallback(expected->args[i], get(origins, tupleField(tuplePosition(expected, i))),
+                          arg);
     } else if (expected->kind == K::List || expected->kind == K::Vector) {
         checkCallback(expected->args.back(), get(origins, {Field::Item}), arg);
     }
@@ -459,7 +552,7 @@ void checkCallback(Ty expected, const Value& origins, const Expr& arg) {
         } else if (s.kind == Source::Parameter) {
             actual = s.onResult ? arg.type : s.parameterType;
         }
-        checkSignature(expected, actual, arg.loc, declaration);
+        CallbackAgreement{arg.loc, declaration}.signature(expected, actual);
     }
 }
 
@@ -505,7 +598,7 @@ class Analysis {
     std::map<Function*, CallbackContract> contracts;
     std::map<Context, Value> results;
     std::map<Context, Counts> summaries;
-    std::map<const Expr*, std::set<std::string>> freeVariables;
+    std::map<const Expr*, std::set<unsigned>> freeVariables;
     Counts uses;
     using Active = std::map<Context, size_t>;
     Active active;
@@ -588,8 +681,127 @@ class Analysis {
         return it;
     }
 
-    const Value& enqueue(Context call, const Expr* site, const Expr* supplied = nullptr) {
+    static bool callable(const Source& source) {
+        return source.kind == Source::Lambda ||
+               (source.kind == Source::Parameter && !source.onResult && source.symbolType &&
+                unmode(source.symbolType)->kind == K::Fun);
+    }
+
+    // F(G) need not use the worst case of an abstract F once its body is
+    // selected. Reuse the solved context, following G through aliases,
+    // nested wrappers and returned fields, independently of F's own count.
+    void resolvedUses(const Context& call, const Expr& site) {
+        using enum CallbackAccess;
+        // A callback may itself produce a fresh callable. Its captures
+        // belong to that result, independently of the number of times the
+        // producing callback can run. A returned argument is accounted for
+        // separately below, with the caller's existing identity.
+        for (const auto& result : results[call]) {
+            if (result.kind != Source::Lambda || result.anyField)
+                continue;
+            auto route = retainedIn({}, result);
+            // A wrapper can capture a newly produced closure. This value
+            // has a holder of its own, even when the generic wrapper has
+            // no captured resources in its abstract signature.
+            if (route.captured && !result.holder)
+                continue;
+            auto forwarded = [&](const Value& argument) {
+                return std::ranges::any_of(argument, [&](const Source& s) {
+                    return s.kind == Source::Lambda && s.origin == result.origin;
+                });
+            };
+            if (std::ranges::any_of(call.arguments, forwarded))
+                continue;
+            auto& contract = contracts[current->function];
+            auto& instances = current->lambda || currentId == graph.roots.at(current->function)
+                                  ? contract.created
+                                  : contract.instantiated[currentId];
+            instances[site.valueId].insert(
+                {result.owner, result.origin->valueId, std::move(route.fields)});
+        }
+        const auto& formals =
+            call.lambda ? unmode(call.lambda->type)->args : call.function->sig->inputs;
+        const auto& counts = summaries[call];
+        for (size_t i = 0; i < call.arguments.size(); ++i) {
+            for (const auto& s : call.arguments[i]) {
+                if (!callable(s) || s.anyField ||
+                    std::ranges::any_of(s.path, [](auto& p) { return p.kind != Field::Tuple; }))
+                    continue;
+                auto slot = callbackSlot(i, s.path);
+                CallbackUse* use{};
+                if (s.kind == Source::Lambda) {
+                    use = &contracts[current->function].sites[site.valueId][slot];
+                    if (auto it = counts.find(closureKey(s)); it != counts.end())
+                        use->calls = std::max(use->calls, it->second);
+                }
+                auto record = [&](CallbackAccess access) {
+                    uses[accessKey(s, access)] = 1;
+                    if (use)
+                        use->access.insert(access);
+                };
+                for (auto access : {Transfer, Exclusive, Copy, ReadOnly, Borrowed})
+                    if (counts.contains(accessKey(s, access)))
+                        record(access);
+                receiverModes(formals.at(i), slot.fields, [&](Permission mode) {
+                    if (mode == Permission::Own)
+                        record(Transfer);
+                    if (mode == Permission::Write) {
+                        record(Exclusive);
+                        record(Borrowed);
+                    }
+                    if (mode == Permission::Read)
+                        record(ReadOnly);
+                });
+                for (const auto& result : results[call]) {
+                    if (!callable(result) || accessKey(result, Copy) != accessKey(s, Copy))
+                        continue;
+                    record(Transfer);
+                    if (use)
+                        use->retained.insert(retainedIn(slot, result));
+                }
+            }
+        }
+    }
+
+    static void receiverArguments(Context& call, const Expr& site) {
+        const auto& inputs =
+            call.lambda ? unmode(call.lambda->type)->args : call.function->sig->inputs;
+        for (size_t i = 0; i < call.arguments.size(); ++i) {
+            auto& values = call.arguments[i];
+            auto tracked = [](const Source& s) {
+                return s.kind == Source::Lambda && !s.anyField && !s.path.empty() &&
+                       std::ranges::all_of(s.path, [](const Field& f) {
+                           return f.kind == Field::Tuple && f.position;
+                       });
+            };
+            if (std::ranges::none_of(values, tracked))
+                continue;
+            Value resolved;
+            for (const auto& source : values) {
+                if (!tracked(source)) {
+                    resolved.insert(source);
+                    continue;
+                }
+                auto slot = callbackSlot(i, source.path);
+                for (auto& path : argumentPositions(inputs.at(i), slot.fields)) {
+                    auto item = source;
+                    for (size_t j = 0; j < path.size(); ++j)
+                        item.path[j].position = path[j];
+                    if (item.argumentPath.empty() &&
+                        i + (site.op == Op::Apply) < site.args.size() &&
+                        site.args[i + (site.op == Op::Apply)].get() == item.argument)
+                        item.argumentPath = item.path;
+                    resolved.insert(std::move(item));
+                }
+            }
+            values = std::move(resolved);
+        }
+    }
+
+    Value enqueue(Context call, const Expr* site, const Expr* supplied = nullptr) {
         call.observing = current->observing;
+        if (site && !call.observing)
+            receiverArguments(call, *site);
         if (call.observing)
             call.effect = Effect::Runtime;
         auto it = schedule(std::move(call), site, supplied != nullptr);
@@ -597,8 +809,17 @@ class Analysis {
         // not contribute an execution edge to the enclosing expression.
         if (site) {
             graph.contexts[currentId].calls[site].targets.try_emplace(it->second, supplied);
-            if (!current->observing)
+            if (!current->observing) {
                 accumulate(uses, summaries[it->first], site);
+                resolvedUses(it->first, *site);
+                Value output;
+                for (auto s : results[it->first]) {
+                    if (callable(s))
+                        s.holder = site;
+                    output.insert(std::move(s));
+                }
+                return output;
+            }
         }
         return results[it->first];
     }
@@ -653,12 +874,18 @@ class Analysis {
         auto& args = pattern->args;
         switch (pattern->op) {
         case Op::Var:
-            if (pattern->text != "_")
-                joinInto(env[pattern->text], value);
+            if (pattern->text != "_") {
+                // A disjoint arm at the same tuple offset may carry a
+                // function, e.g. {ok,F} beside {error,Reason}. Retain only
+                // callback sources that can reach this binding.
+                auto& slot = env[pattern->binding];
+                if (!pattern->type || carriesFunctions(pattern->type))
+                    joinInto(slot, value);
+            }
             break;
         case Op::Tuple:
             for (size_t i = 0; i < args.size(); ++i)
-                bind(args[i], get(value, tupleField(i)), env);
+                bind(args[i], get(value, tupleField(tuplePosition(*pattern, i))), env);
             break;
         case Op::Cons:
             bind(args[0], get(value, {Field::Item}), env);
@@ -682,12 +909,14 @@ class Analysis {
             result = eval(x, env);
         return result;
     }
-    Value clauses(const Clauses& rows, const Values& inputs, Scope& outer, bool publish = false) {
+    Value clauses(const Clauses& rows, const Values& inputs, Scope& outer,
+                  const Expr* control = nullptr) {
         Scope exits;
         Value result;
         auto before = uses;
         Counts maximum;
-        for (auto& row : rows) {
+        for (size_t n = 0; n < rows.size(); ++n) {
+            const auto& row = rows[n];
             uses = before;
             auto env = outer;
             for (size_t i = 0; i < row.patterns.size(); ++i)
@@ -696,47 +925,42 @@ class Analysis {
                 sequence(guard, env);
             joinInto(result, sequence(row.body, env));
             accumulate(maximum, uses);
-            if (publish)
-                for (auto& [name, v] : env)
-                    joinInto(exits[name], v);
+            if (control)
+                for (const auto& join : control->merges)
+                    if (auto it = join.inputs.find(n); it != join.inputs.end())
+                        joinInto(exits[join.binding], env[it->second]);
         }
         if (!rows.empty())
             uses = std::move(maximum);
-        if (publish)
-            outer = std::move(exits);
+        for (auto& [binding, sources] : exits)
+            joinInto(outer[binding], sources);
         return result;
     }
     Value closure(const Expr& e, const Scope& env) {
         Value value{{Source::Lambda, current->function, &e}};
-        auto& names = freeVariables[&e];
+        // Binding identities distinguish a capture in one clause from
+        // both a parameter in another and a shadow inside a nested lambda.
+        auto& bindings = freeVariables[&e];
         walk(e.clauses, [&](const Node& x) {
-            if (x->op == Op::Var && env.contains(x->text))
-                names.insert(x->text);
+            if (x->op == Op::Var && env.contains(x->binding))
+                bindings.insert(x->binding);
         });
-        // Function argument names shadow outer bindings. Keep even scalar
-        // captures: matching such a variable again is a test that may fail.
-        for (auto& row : e.clauses)
-            for (auto& p : row.patterns)
-                walk(p, [&](const Node& x) {
-                    if (x->op == Op::Var)
-                        names.erase(x->text);
-                });
-        for (auto& name : names) {
-            auto it = env.find(name);
+        for (auto binding : bindings) {
+            auto it = env.find(binding);
             if (it == env.end())
                 continue;
             auto& captured = it->second;
             for (auto& s : captured)
                 if (!current->observing && s.kind == Source::Parameter)
                     contracts[s.owner].captured.insert(s.parameter);
-            put(value, {Field::Capture, name, &e}, captured);
+            put(value, {Field::Capture, {}, &e, {}, binding}, captured);
         }
         return value;
     }
     Scope captures(const Value& value, const Expr& lambda) {
         Scope fields;
-        for (auto& name : freeVariables[&lambda])
-            fields.emplace(name, get(value, {Field::Capture, name, &lambda}));
+        for (auto binding : freeVariables[&lambda])
+            fields.emplace(binding, get(value, {Field::Capture, {}, &lambda, {}, binding}));
         return fields;
     }
 
@@ -808,11 +1032,7 @@ class Analysis {
         parameterSources(slots, std::move(source), type);
         for (auto& slot : slots) {
             if (slot.path.size() < projection.size() ||
-                !std::equal(projection.begin(), projection.end(), slot.path.begin(),
-                            [](auto& a, auto& b) {
-                                return a.kind == b.kind &&
-                                       (a.key.empty() || b.key.empty() || a.key == b.key);
-                            }))
+                !std::equal(projection.begin(), projection.end(), slot.path.begin(), reaches))
                 continue;
             auto fn = unmode(slot.symbolType);
             if (fn->kind != K::Fun)
@@ -884,6 +1104,30 @@ class Analysis {
     }
 
     void returnedCalls(const Value& value) {
+        // A saved callable may have zero current calls. Preserve which
+        // returned field (or captured field) carries the future obligation.
+        for (auto& s : value) {
+            if (s.kind == Source::Lambda)
+                contracts[s.owner].escapingLambdas.insert(s.origin->valueId);
+            if (s.kind != Source::Parameter || s.owner != current->function || s.onResult ||
+                !s.symbolType)
+                continue;
+            // A fallback clause can carry alternatives already removed
+            // by a preceding tuple pattern. Match the returned callable's
+            // shape, keeping captures of that callable.
+            auto output = unmode(current->function->sig->output);
+            if (output->kind == K::Fun && !s.path.empty() && s.path.front().kind != Field::Capture)
+                continue;
+            contracts[s.owner].results.insert(
+                retainedIn(callbackSlot(s.parameter, s.parameterPath), s));
+            if (unmode(s.symbolType)->kind != K::Fun)
+                continue;
+            uses[accessKey(s, CallbackAccess::Transfer)] = 1;
+            std::string path = "result";
+            for (auto& field : s.path)
+                path = field.kind == Field::Capture ? path + ".capture" : effectPath(path, {field});
+            contracts[s.owner].forwards[{s.symbol, "return", path, once(s.symbolType)}] = 1;
+        }
         Latent returned;
         std::set<const Expr*> expanding;
         auto output = current->function->sig->output;
@@ -978,6 +1222,8 @@ class Analysis {
         if (auto ref = checkedReference(value))
             checkedEscape(*ref, at);
         for (auto s : value) {
+            if (s.kind == Source::Lambda)
+                contracts[s.owner].uncheckedLambdas.insert(s.origin->valueId);
             if (s.kind == Source::Parameter && !s.onResult && once(s.parameterType))
                 fail(at.loc, "E_ONCE: unchecked code may invoke this callback more than once");
             if (std::ranges::any_of(s.path, [](auto& p) { return p.kind == Field::Capture; }))
@@ -998,6 +1244,69 @@ class Analysis {
         }
     }
 
+    // An operation may be abstract while the callback source is known.
+    // Keep the dependency in the interface and use its guaranteed bound
+    // when checking this definition. A concrete clone follows the actual
+    // checked clauses through call() and enqueue() instead.
+    void forward(const Expr& call, const Value& value, Ty formal, size_t argument,
+                 const std::string& operation) {
+        if (current->observing)
+            return;
+        std::map<std::string, Counts> choices;
+        for (const auto& s : value) {
+            auto slot = formal;
+            auto path = "arg" + std::to_string(argument + 1);
+            bool capture = false;
+            for (const auto& field : s.path) {
+                if (field.kind == Field::Capture) {
+                    capture = true;
+                    break;
+                }
+                path = effectPath(path, {field});
+                if (slot)
+                    slot = projectedType(slot, field);
+            }
+            bool single = !s.anyField && slot && once(slot);
+            if (s.kind == Source::Parameter) {
+                auto t = unmode(s.symbolType);
+                if (!t || t->kind != K::Fun)
+                    continue;
+                CallbackForward route{s.symbol, operation, path + (capture ? ".capture" : ""),
+                                      single};
+                // Count forwarding separately. One unresolved transfer and
+                // two sequential transfers can have the same call bound.
+                Parameter sent{s.owner, s.parameter, s.parameterPath, false, route};
+                accumulate(choices[path], {{sent, 1}});
+                if (s.onResult || capture)
+                    continue;
+                Parameter key{s.owner, s.parameter, s.parameterPath, once(s.parameterType)};
+                accumulate(choices[path], {{key, single ? 1u : 2u}});
+            } else if (!capture && s.kind == Source::Lambda) {
+                accumulate(choices[path], {{closureKey(s), single ? 1u : 2u}});
+                // Invocation can enter a wrapper that calls its captures
+                // several times. Count the wrapper body, without adding a
+                // speculative current-effect edge for a latent argument.
+                auto item = value;
+                for (auto& field : s.path)
+                    item = get(item, field);
+                auto arity = s.origin->clauses.front().patterns.size();
+                Context wrapper{s.owner, s.origin, Effect::Runtime, Values(arity, unknown(call)),
+                                captures(item, *s.origin)};
+                auto it = schedule(std::move(wrapper));
+                auto counts = summaries[it->first];
+                if (!single)
+                    for (auto& [_, count] : counts)
+                        if (count)
+                            count = 2;
+                accumulate(choices[path], counts);
+            }
+        }
+        // Different arguments and fields can carry aliases of one source.
+        // Alternative targets in a single field are mutually exclusive.
+        for (auto& [_, counts] : choices)
+            accumulate(uses, counts, &call);
+    }
+
     Value invoke(const Source& s, const Value& value, const Values& args, const Expr& call,
                  Effect effect, bool escapes = false) {
         auto& supplied = s.argument ? *s.argument : *s.origin;
@@ -1014,17 +1323,8 @@ class Analysis {
                 auto receiver = unmode(s.parameterType);
                 if (!s.onResult && receiver && receiver->kind == K::Fun &&
                     receiver->args.size() == args.size() + 1) {
-                    for (size_t i = 0; i < args.size(); ++i) {
-                        if (once(receiver->args[i]))
-                            continue;
-                        for (auto& candidate : args[i])
-                            if ((candidate.path.empty() ||
-                                 candidate.path.front().kind == Field::Capture) &&
-                                candidate.kind == Source::Parameter && !candidate.onResult &&
-                                once(candidate.parameterType))
-                                fail(call.loc,
-                                     "E_ONCE: callback parameter may repeat a single-use argument");
-                    }
+                    for (size_t i = 0; i < args.size(); ++i)
+                        forward(call, args[i], receiver->args[i], i, s.symbol + ".call");
                 }
             } else if (effect != Effect::Runtime)
                 rejectInvocation(effect, supplied, call,
@@ -1059,6 +1359,8 @@ class Analysis {
             return {returned};
         }
         bool ref = s.kind == Source::Ref;
+        if (!ref && !escapes && !current->observing)
+            accumulate(uses, {{closureKey(s), 1}}, &call);
         auto* f = ref ? s.origin->target : s.owner;
         auto arity = ref ? f->sig->inputs.size() : s.origin->clauses.front().patterns.size();
         if (arity != args.size()) {
@@ -1114,6 +1416,25 @@ class Analysis {
         }
         return args;
     }
+    // Keep both the formal slot and the actual environments. Whether a
+    // projection requires this evidence depends on the owner's lifetime.
+    void recordProjection(const Expr& e, const Value& value) {
+        auto& proof = contracts[current->function].projections[e.valueId];
+        for (const auto& source : value) {
+            if (source.anyField || source.kind == Source::Unknown) {
+                proof.unknown = true;
+            } else if (source.kind == Source::Lambda) {
+                proof.closures.insert({source.owner, source.origin->valueId});
+            } else if (source.kind == Source::Parameter) {
+                auto slot = callbackSlot(source.parameter, source.parameterPath);
+                if (source.onResult || slot.fields.size() != source.parameterPath.size())
+                    proof.unknown = true;
+                else
+                    proof.inputs[source.owner].insert(std::move(slot));
+            }
+        }
+    }
+
     Value call(const Expr& e, const Values& args) {
         if (e.target && !e.target->external) {
             for (size_t i = 0; !current->observing && i < args.size(); ++i) {
@@ -1134,6 +1455,18 @@ class Analysis {
         }
         if (!e.target && e.module == "ebi")
             return {};
+        if (e.abstractCall) {
+            const auto operation = callName(e);
+            if (current->effect != Effect::Runtime)
+                effectError(e, "unverified call to " + operation, operation);
+            for (size_t i = 0; i < args.size(); ++i) {
+                auto& formal = e.abstractCall->inputs.at(i);
+                if (!current->observing)
+                    checkCallback(formal, args[i], *e.args[i]);
+                forward(e, args[i], formal, i, operation);
+            }
+            return carriesFunctions(e.type) ? unknown(e) : Value{};
+        }
         auto primitive = builtinEffect(e);
         if (primitive == BuiltinEffect::RuntimeData) {
             if (current->effect == Effect::Total)
@@ -1171,11 +1504,11 @@ class Analysis {
             if (e.text == "get")
                 return get(args[0], {Field::Item});
             if (e.text == "at")
-                put(out, tupleField(1), get(args[0], {Field::Item}), e.type);
+                put(out, tupleField({1}), get(args[0], {Field::Item}), e.type);
             if (e.text == "sub")
                 return args[0];
             if (e.text == "checked_sub")
-                put(out, tupleField(1), args[0], e.type);
+                put(out, tupleField({1}), args[0], e.type);
             if (!out.empty())
                 return out;
             return carriesFunctions(e.type) ? unknown(e) : Value{};
@@ -1216,8 +1549,12 @@ class Analysis {
         }
         if (n == "element" && e.args[0]->type->kind == K::Integer) {
             auto i = lower(e.args[0]->type);
-            if (i && *i > 0 && i->fits_ulong_p())
-                return get(args[1], tupleField(i->get_ui() - 1));
+            if (i && *i > 0 && i->fits_uint_p()) {
+                auto value = get(args[1], tupleField({static_cast<unsigned>(i->get_ui() - 1)}));
+                if (e.recordField && contains(e.type, K::Fun))
+                    recordProjection(e, value);
+                return value;
+            }
         }
         if (n == "element")
             return get(args[1], {Field::Tuple});
@@ -1237,7 +1574,7 @@ class Analysis {
             return;
         switch (e.op) {
         case Op::Match:
-            if (e.args[0]->op != Op::Var || env.contains(e.args[0]->text))
+            if (e.args[0]->op != Op::Var || env.contains(e.args[0]->binding))
                 effectError(e, "possibly failing pattern in callback");
             break;
         case Op::BinaryOp:
@@ -1270,9 +1607,31 @@ class Analysis {
             effectError(e, "explicit stack allocation");
         switch (e.op) {
         case Op::Var: {
-            auto it = env.find(e.text);
-            if (it != env.end())
-                return it->second;
+            auto it = env.find(e.binding);
+            if (it != env.end()) {
+                Value result;
+                for (auto source : it->second) {
+                    // Refine only the current aggregate path. The original
+                    // input and invocation identities must survive a match.
+                    if (!source.anyField && !source.path.empty()) {
+                        Path prefix;
+                        for (const auto& field : source.path) {
+                            if (field.kind != Field::Tuple || !field.position)
+                                break;
+                            prefix.push_back(*field.position);
+                        }
+                        if (!refinePath(e.type, prefix))
+                            continue;
+                        for (size_t i = 0; i < prefix.size(); ++i)
+                            source.path[i].position = std::move(prefix[i]);
+                    }
+                    if (callable(source) &&
+                        uses.contains(accessKey(source, CallbackAccess::Transfer)))
+                        uses[accessKey(source, CallbackAccess::Copy)] = 1;
+                    result.insert(std::move(source));
+                }
+                return result;
+            }
             return carriesFunctions(e.type) ? unknown(e) : Value{};
         }
         case Op::Ref:
@@ -1329,7 +1688,7 @@ class Analysis {
         case Op::Tuple: {
             Value result;
             for (size_t i = 0; i < xs.size(); ++i)
-                put(result, tupleField(i), eval(xs[i], env), e.type);
+                put(result, tupleField(tuplePosition(e, i)), eval(xs[i], env), e.type);
             return result;
         }
         case Op::Cons: {
@@ -1351,9 +1710,9 @@ class Analysis {
             return result;
         }
         case Op::Case:
-            return clauses(e.clauses, {eval(xs[0], env)}, env, true);
+            return clauses(e.clauses, {eval(xs[0], env)}, env, &e);
         case Op::If:
-            return clauses(e.clauses, {}, env, true);
+            return clauses(e.clauses, {}, env, &e);
         case Op::Block:
             return sequence(xs, env);
         case Op::Receive: {
@@ -1468,6 +1827,10 @@ class Analysis {
             auto old = result.size();
             joinInto(result, returned);
             changed |= old != result.size();
+            if (current->lambda)
+                for (const auto& item : result)
+                    if (item.kind == Source::Lambda && item.owner == &f)
+                        contracts[&f].returnedByLambda.insert(item.origin->valueId);
             if (current->observing)
                 continue;
             if (currentId == graph.roots.at(&f))
@@ -1485,9 +1848,21 @@ class Analysis {
             changed |= prev != summary;
             if (!current->lambda) {
                 auto& max = contracts[&f].maximumCalls;
-                for (auto& [key, n] : summary)
-                    if (key.owner == &f)
-                        max[key.index] = std::max(max[key.index], n);
+                for (auto& [key, n] : summary) {
+                    if (key.lambda || key.owner != &f)
+                        continue;
+                    if (key.access) {
+                        contracts[&f].access[callbackSlot(key.index, key.field)].insert(
+                            *key.access);
+                        continue;
+                    }
+                    if (!key.route) {
+                        auto& slot = contracts[&f].calls[callbackSlot(key.index, key.field)];
+                        slot = std::max(slot, n);
+                    }
+                    auto& count = key.route ? contracts[&f].forwards[*key.route] : max[key.index];
+                    count = std::max(count, n);
+                }
             }
         }
         return changed;
@@ -1513,6 +1888,16 @@ public:
                                chain(unverifiedRef, "reference to " + ref->target->name()));
         for (auto f : program.order) {
             auto& contract = contracts[f];
+            for (const auto& [slot, access] : contract.access) {
+                using enum CallbackAccess;
+                receiverModes(f->sig->inputs.at(slot.parameter), slot.fields, [&](Permission mode) {
+                    if ((access.contains(Transfer) && mode != Permission::Own) ||
+                        (access.contains(Exclusive) && mode == Permission::Read))
+                        fail(f->sig->loc,
+                             "E_PERMISSION: callback " + std::to_string(slot.parameter + 1) +
+                                 " requires more than its declared borrow in " + f->name());
+                });
+            }
             for (auto& r : contract.requirements)
                 if (f->exported && r.effect != Effect::Runtime)
                     fail(f->loc, "E_CALLBACK_EXPORT: " + f->name() + " requires a checked " +
@@ -1526,6 +1911,42 @@ public:
     }
 };
 } // namespace
+
+std::optional<CallbackUse> CallbackContract::use(unsigned site, const CallbackSlot& slot,
+                                                 const CallbackContract* receiver) const {
+    auto matches = [&](const CallbackSlot& candidate) {
+        return candidate.parameter == slot.parameter &&
+               compatiblePaths(candidate.fields, slot.fields);
+    };
+    // Counts already include sequential calls in each possible execution.
+    // Paths with different known discriminators are mutually exclusive.
+    CallbackUse result;
+    if (auto it = sites.find(site); it != sites.end()) {
+        bool found = false;
+        for (const auto& [source, value] : it->second) {
+            if (!matches(source))
+                continue;
+            found = true;
+            result.calls = std::max(result.calls, value.calls);
+            result.access.insert(value.access.begin(), value.access.end());
+            result.retained.insert(value.retained.begin(), value.retained.end());
+        }
+        if (found)
+            return result;
+    }
+    if (!receiver)
+        return {};
+    for (const auto& [source, count] : receiver->calls)
+        if (matches(source))
+            result.calls = std::max(result.calls, count);
+    for (const auto& [source, modes] : receiver->access)
+        if (matches(source))
+            result.access.insert(modes.begin(), modes.end());
+    for (const auto& route : receiver->results)
+        if (matches(route.source))
+            result.retained.insert(route);
+    return result;
+}
 
 EffectGraph checkCallbacks(Program& program) {
     return Analysis(program).run();
@@ -1553,6 +1974,10 @@ std::string dumpCallbacks(const Function& f) {
         out << "  callback source parameter " << i + 1 << " returned\n";
     for (auto i : c.captured)
         out << "  callback source parameter " << i + 1 << " captured\n";
+    for (auto& [route, count] : c.forwards)
+        out << "  callback forward " << route.source << " -> " << route.operation << " "
+            << route.argument << " bound=" << (route.single ? "one" : "dependent")
+            << " transfers=" << (count > 1 ? "many" : "one") << '\n';
     return out.str();
 }
 } // namespace ebi

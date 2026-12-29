@@ -25,8 +25,7 @@ constexpr std::string_view memoryMagic = "EBI-INTERFACE 4\n";
 constexpr std::string_view batchMagic = "EBI-INTERFACE 5\n";
 constexpr std::string_view replayHeader = "PROOF-SEMANTICS 1\nMEMORY-CONTRACT 1\n";
 constexpr std::string_view definitions = "DEFINITIONS\n";
-constexpr std::string_view contractEncoding = "type-origin-format 1\n";
-enum class SummaryFormat { Unversioned, Current };
+constexpr std::string_view contractEncoding = "type-origin-format 2\n";
 
 [[noreturn]] void invalid(const fs::path& file, const std::string& reason) {
     fail({file.string()}, "E_INTERFACE: " + reason);
@@ -150,6 +149,8 @@ void summary(std::ostringstream& out, const Function& f) {
         out << "  constraint " << name << " " << contractType(type) << '\n';
     for (auto& [name, behaviour] : sig.interfaces)
         out << "  behaviour " << std::quoted(name) << " " << std::quoted(behaviour) << '\n';
+    for (auto& [name, _] : f.failureRequirements)
+        out << "  operation " << std::quoted(name) << " fail/1\n";
     for (auto& [requirement, _] : f.requirements)
         out << "  requires " << requirement << '\n';
     if (!f.contract) return;
@@ -183,11 +184,23 @@ void summary(std::ostringstream& out, const Function& f) {
         for (auto& [at, effect, returned] : requirements)
             out << "  callback " << at+1 << " effect=" << callbackEffectName(effect)
                 << " on-result=" << returned << '\n';
-        for (auto& [at, count] : callbacks.maximumCalls)
-            out << "  calls " << at+1 << " maximum=" << (count > 1 ? "many" : count ? "one" : "zero") << '\n';
         for (auto at : callbacks.returned) out << "  returns parameter " << at+1 << '\n';
         for (auto at : callbacks.captured) out << "  captures parameter " << at+1 << '\n';
+        for (auto& [route, count] : callbacks.forwards)
+            out << "  forwards " << std::quoted(route.source) << " to "
+                << std::quoted(route.operation) << " " << std::quoted(route.argument)
+                << " bound=" << (route.single ? "one" : "dependent")
+                << " transfers=" << (count > 1 ? "many" : "one") << '\n';
+        for (auto& [at, count] : callbacks.maximumCalls)
+            out << "  calls " << at + 1 << " maximum="
+                << (count > 1 ? "many"
+                    : count   ? "one"
+                              : "zero")
+                << '\n';
     }
+    for (auto& relation : c.permissions)
+        out << "  permission " << std::quoted(relation) << '\n';
+    out << closureContract(f);
     for (auto& [parameter, capability] : usageRequirements(f))
         out << "  usage " << parameter << " requires " << capability << '\n';
     std::set<std::string> proofs;
@@ -223,23 +236,12 @@ void exports(std::ostringstream& out, const Module& m) {
     }
 }
 
-// Only a full recheck of the embedded definitions can validate a summary
-// predating the encoding marker. Always recompute every contract field.
-SummaryFormat importFormat(std::string_view summary) {
-    for (unsigned i = 0; i < 2; ++i) {
-        auto end = summary.find('\n');
-        if (end == std::string_view::npos) return SummaryFormat::Current;
-        summary.remove_prefix(end + 1);
-    }
-    return summary.starts_with("module ") ? SummaryFormat::Unversioned : SummaryFormat::Current;
-}
-
 std::string describe(const Program& p, const std::set<std::string>& modules,
-                     bool* storage = nullptr, SummaryFormat format = SummaryFormat::Current) {
+                     bool* storage = nullptr) {
     std::ostringstream out;
     out << "compiler " << config::version << " contract " << FunctionContract::version << '\n';
     out << "logical ABI ebi-v1 word=" << p.wordBits << " layout=" << p.layoutAbiName << '\n';
-    if (format == SummaryFormat::Current) out << contractEncoding;
+    out << contractEncoding;
     for (auto& name : modules) {
         auto found = p.modules.find(name);
         if (found == p.modules.end() || found->second.header) {
@@ -298,18 +300,14 @@ std::string difference(const std::string& expected, const std::string& actual) {
     return "\n  expected " + oldLine + "\n  actual   " + newLine;
 }
 
-void compare(const Program& p, const ImportedInterface& recorded,
-             SummaryFormat format = SummaryFormat::Current) {
+void compare(const Program& p, const ImportedInterface& recorded) {
     bool storage{};
-    const auto actual = describe(p, recorded.modules, &storage, format);
+    const auto actual = describe(p, recorded.modules, &storage);
     if (storage != recorded.storage)
         invalid(recorded.path, "resource summary version mismatch, rebuild the package from source");
     if (actual == recorded.summary) return;
     auto it = p.modules.find(recorded.entry);
     auto at = it == p.modules.end() ? Loc{recorded.path.string()} : it->second.loc;
-    if (format == SummaryFormat::Current && importFormat(recorded.summary) == SummaryFormat::Unversioned)
-        fail(at, "E_INTERFACE_CONTRACT: " + recorded.path.string() +
-                 " lacks a type and ownership format, rebuild the producer and dependents from source");
     fail(at, "E_INTERFACE_CONTRACT: " + recorded.entry + " differs from " + recorded.path.string() +
              difference(recorded.summary, actual));
 }
@@ -524,8 +522,8 @@ void loadInterface(Program& program, const fs::path& path, std::vector<SourceUni
 void verifyInterfaces(const Program& program, const std::vector<fs::path>& requirements) {
     auto& packages = *program.packages;
     packages.replay.clear();
-    auto check = [&](const ImportedInterface& info, SummaryFormat format) {
-        compare(program, info, format);
+    auto check = [&](const ImportedInterface& info) {
+        compare(program, info);
         for (auto& request : info.memory) {
             auto plan = rocq::memoryPlan(program, info.path, request.selection);
             auto& f = *plan.function;
@@ -537,9 +535,9 @@ void verifyInterfaces(const Program& program, const std::vector<fs::path>& requi
         }
     };
     for (auto& item : packages.imports)
-        check(item, importFormat(item.summary));
+        check(item);
     for (auto& file : requirements)
-        check(decode(file, readFile(file)).metadata, SummaryFormat::Current);
+        check(decode(file, readFile(file)).metadata);
 }
 
 std::string dumpInterfaces(const Program& program) {

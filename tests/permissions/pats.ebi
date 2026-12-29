@@ -1,0 +1,40 @@
+-module(pats).
+-export([owned/2, borrowed/2, both/2]).
+-type cell() :: ebi_heap:cell(u32()).
+-type input() :: bind_result:result({cell(),boolean()}).
+-type result() :: bind_result:result(u32()).
+
+-spec check(input()) -> result().
+check(Input) ->
+    maybe
+        {X,true} ?= Input,
+        bind_result:pure(ebi_heap:load(X))
+    end.
+
+-spec use(unique(input())) -> result().
+use(Input) ->
+    maybe
+        {X,true} <- Input,
+        bind_result:pure(ebi_heap:take(X))
+    end.
+
+-spec owned(u32(),boolean()) -> result().
+owned(N,B) ->
+    {ok,C} = heap:new(N),
+    use({ok,{C,B}}).
+
+-spec borrowed(u32(),boolean()) -> result().
+borrowed(N,B) ->
+    {ok,C} = heap:new(N),
+    R = check({ok,{C,B}}),
+    N = ebi_heap:take(C), R.
+
+-spec both(u32(),boolean()) -> result().
+both(N,B) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(N),
+    maybe
+        {X,true,Y} <- bind_result:pure({C,B,D}),
+        N = ebi_heap:take(Y),
+        bind_result:pure(ebi_heap:take(X))
+    end.

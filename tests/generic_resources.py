@@ -111,7 +111,10 @@ ordinary() ->
     print("PASS nested and cross-module handoff in Runtime IR")
 
     for name, use, code in [
-        ("borrowed identity", "id(B), ok.", "E_PERMISSION"),
+        ("inferred owning identity", "id(B), ok.", None),
+        ("identity invalidates aliases", "Alias = B, id(B), discard(Alias).", "E_USE_AFTER_MOVE"),
+        ("fixed read cannot transfer", "discard(B).\n-spec read(buffer()) -> buffer().\n"
+             "read(X) -> id(X).", "E_PERMISSION"),
         ("explicit Copy", "duplicate(B), ok.", "E_COPY"),
         ("nested Copy", "duplicate({some,B}), ok.", "E_COPY"),
         ("explicit Send", "relay(self(), B).", "E_SEND"),
@@ -121,8 +124,11 @@ ordinary() ->
         ("nested owner", "discard_owned({some,B}), discard(B).", "E_USE_AFTER_MOVE"),
         ("open map", "discard(#{tag => ok, extra => B}).", "E_RESOURCE_ESCAPE"),
         ("opaque output", "hide(B), ok.\n-spec hide(unique(A)) -> term().\nhide(X) -> X.", "E_RESOURCE_ESCAPE"),
-        ("indirect callback", "G = fun id/1, G(B), ok.", "E_PERMISSION"),
-        ("captured", "discard(fun() -> ebi_mem:freeze(B) end).", "E_RESOURCE_CAPTURE"),
+        ("indirect callback", "G = fun id/1, G(B), ok.", None),
+        ("indirect old owner", "G = fun id/1, G(B), discard(B).", "E_USE_AFTER_MOVE"),
+        ("discarded closure", "discard(fun() -> ebi_mem:freeze(B) end).", None),
+        ("discarded capture", "discard(fun() -> ebi_mem:freeze(B) end), discard(B).",
+         "E_USE_AFTER_MOVE"),
     ]:
         check(name, USE + use, code)
 
@@ -154,7 +160,10 @@ raise(X) -> throw(id(X)).""", "E_LOCAL_ESCAPE"),
 copy(F) -> duplicate(F), ok.""", "E_COPY"),
         ("unbound variable", """-spec foo(A) -> A when B :: ebi:copy().
 foo(X) -> X.""", "E_USAGE"),
-        ("explicit Drop cannot grant ownership", """-spec wrong(A) -> ok when A :: ebi:drop().
+        ("inferred transfer to an owner", """-spec forward(A) -> ok when A :: ebi:drop().
+forward(X) -> discard_owned(X).
+""" + USE + "forward(B), discard(B).", "E_USE_AFTER_MOVE"),
+        ("explicit Drop cannot grant ownership", """-spec wrong(borrow(A)) -> ok when A :: ebi:drop().
 wrong(X) -> discard_owned(X).
 """ + USE + "wrong(B).", "E_PERMISSION"),
         ("explicit callback cleanup", """-spec apply_one(fun((unique(buffer())) -> ok), unique(buffer())) -> ok.

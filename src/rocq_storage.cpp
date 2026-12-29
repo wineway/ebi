@@ -70,7 +70,8 @@ bool boundsResult(const RuntimeExpr& term, const Ty& output) {
     const auto& info = term.variant;
     if (!info || info->op != VariantOp::Construct || info->source != term.valueId || info->field ||
         !info->edges.empty() || info->alternative != 1 ||
-        !sameType(info->shape.application, output->application))
+        !sameType(info->shape.origins.selected, output->origins.selected) ||
+        !std::ranges::equal(info->shape.origins.possible, output->origins.possible, sameType))
         return false;
     const auto& arms = info->shape.alternatives;
     return arms.size() == 2 && !arms[0].tuple && arms[0].tag == "ok" && arms[0].fields.empty() &&
@@ -346,7 +347,7 @@ class Recognizer {
         proof(it != c.cleanups.end() && it->second.size() == 1, subject->loc,
               "missing or duplicated cleanup");
         auto& drop = it->second.front();
-        Path path = tagged ? Path{{1, 2, "ok"}} : Path{};
+        Path path = tagged ? Path{{1, 2, {"ok"}}} : Path{};
         auto paths = forwarded ? std::vector<Path>{{}} : std::vector<Path>{};
         proof(drop.resource == id && drop.path == path && drop.exceptionOnly == exception &&
                   !drop.immediate && drop.forwarded == paths && drop.binding.empty() &&

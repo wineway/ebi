@@ -422,10 +422,10 @@ Bound plus(const Bound& a, const Bound& b) {
         return *a + *b;
     return {};
 }
-std::optional<std::string> tagOf(const Ty& type) {
+Projection::Tags tagOf(const Ty& type) {
     if (type && type->kind == K::Product && !type->args.empty() &&
         type->args[0]->kind == K::Literal)
-        return type->args[0]->name;
+        return {type->args[0]->name};
     return {};
 }
 void merge(Regions& into, const Regions& values) {
@@ -443,7 +443,7 @@ Regions project(const Regions& values, unsigned field, const Ty& tuple) {
         if (r.output.empty())
             continue;
         auto& head = r.output.front();
-        if (head.field != field || (tag && head.tag && *head.tag != *tag))
+        if (head.field != field || (!tag.empty() && !head.tags.empty() && head.tags != tag))
             continue;
         r.output.erase(r.output.begin());
         r.loan.conditional = false;
@@ -456,7 +456,7 @@ bool sameField(const Path& path, const Path& expected) {
         return false;
     for (size_t i = 0; i < path.size(); ++i)
         if (path[i].arity != expected[i].arity || path[i].field != expected[i].field ||
-            (expected[i].tag && expected[i].tag != path[i].tag))
+            (!expected[i].tags.empty() && expected[i].tags != path[i].tags))
             return false;
     return true;
 }
@@ -604,7 +604,7 @@ class ViewAnalysis {
             return false;
         for (unsigned i = 0; i < p->args.size(); ++i) {
             auto& q = p->args[i];
-            if (!i && q->op == Op::Atom && step.tag == q->text)
+            if (!i && q->op == Op::Atom && step.tagged(q->text))
                 continue;
             if (i != step.field && q->op != Op::Var)
                 return false;
@@ -640,7 +640,7 @@ class ViewAnalysis {
                 r.loan = loans.reborrow(r.loan, expr, vars.loans, checked, exclusive);
             }
             if (checked)
-                r.output = {{1, 2, "ok"}};
+                r.output = {{1, 2, {"ok"}}};
         }
         return values;
     }
@@ -841,10 +841,10 @@ class ViewAnalysis {
                 auto inputs = source;
                 auto tag = tagOf(p->type);
                 if (p->op == Op::Tuple && !p->args.empty() && p->args[0]->op == Op::Atom)
-                    tag = p->args[0]->text;
-                if (tag)
+                    tag = {p->args[0]->text};
+                if (!tag.empty())
                     std::erase_if(inputs, [&](const Region& r) {
-                        if (r.output.empty() || !r.output[0].tag || r.output[0].tag == tag)
+                        if (r.output.empty() || r.output[0].tags.empty() || r.output[0].tags == tag)
                             return false;
                         local.loans.exclude(r.loan);
                         return true;

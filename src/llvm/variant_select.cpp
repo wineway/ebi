@@ -311,7 +311,7 @@ Emitter::VariantSelection Emitter::selectVariant(const Value& value, llvm::Array
             source = unionOf(std::move(live));
         }
         bool known = source && (taggedAlternative(source) || source->kind == K::Union) &&
-                     !(tupleScope && contains(source, K::Var));
+                     !(specialization.tupleScope && contains(source, K::Var));
         if (!known && group.size() != 1)
             reject(loc, "ambiguous variant edge for " + literal->name);
         std::vector<unsigned> choices;

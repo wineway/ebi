@@ -35,7 +35,7 @@ NativeImage Emitter::imageLayout(const Ty& type, const Loc& loc, ImageUse use) {
     const bool cell = use == ImageUse::Cell;
     const auto view = cell ? LayoutView::Declared : LayoutView::Runtime;
     auto abi = layoutAbi(program.wordBits);
-    auto plan = [&](this auto&& self, const Ty& t) -> NativeImage {
+    auto plan = [&](auto&& self, const Ty& t) -> NativeImage {
         NativeImage image{NativeImage::Scalar, t};
         if (t->usageLimit != UsageLimit::None ||
             (t->layout &&
@@ -53,14 +53,14 @@ NativeImage Emitter::imageLayout(const Ty& type, const Loc& loc, ImageUse use) {
             for (size_t i = named; i < t->args.size(); ++i) {
                 auto field = named ? layoutType(t->layout->fieldStorage[i - 1], view) : t->args[i];
                 auto name = named ? t->layout->fieldNames[i - 1] : std::to_string(i + 1);
-                auto& child = image.fields.emplace_back(self(field));
+                auto& child = image.fields.emplace_back(self(self, field));
                 fields.emplace_back(std::move(name), child.layout);
             }
             image.layout = productLayout(fields);
         } else if (cell && arrayContainer(t)) {
             image.kind = NativeImage::Array;
             image.layout = solveLayout(t, abi, loc);
-            image.fields.push_back(self(t->args.back()));
+            image.fields.push_back(self(self, t->args.back()));
         } else if (t->kind == K::Literal) {
             image.kind = NativeImage::Constant;
         } else if (integerDomain(t) || t->kind == K::Float ||
@@ -85,7 +85,7 @@ NativeImage Emitter::imageLayout(const Ty& type, const Loc& loc, ImageUse use) {
                     if (meet(prior, arm)->kind != K::Bottom)
                         reject(loc, "overlapping native alternatives in " + show(t));
                 previous.push_back(arm);
-                auto& branch = image.fields.emplace_back(self(layoutBranch(arm)));
+                auto& branch = image.fields.emplace_back(self(self, layoutBranch(arm)));
                 arms.push_back(branch.layout);
             }
             image.layout = sumLayout(arms);
@@ -105,7 +105,7 @@ NativeImage Emitter::imageLayout(const Ty& type, const Loc& loc, ImageUse use) {
             reject(loc, "native aggregate size exceeds usize()");
         return image;
     };
-    return plan(type);
+    return plan(plan, type);
 }
 
 llvm::AllocaInst* Emitter::imageSlot(const NativeImage& image, const Loc& loc, ImageUse use) {
@@ -398,16 +398,16 @@ void Emitter::mergeGuarded(Value& value, Block* before, Block* loaded) {
 // for synchronous forwarding. A later iteration never re-reads the host.
 Value Emitter::loopImage(Value value, llvm::PHINode* address) {
     llvm::IRBuilder<> builder(head, head->getFirstInsertionPt());
-    auto enter = [&](this auto&& self, Value& item) -> void {
+    auto enter = [&](auto&& self, Value& item) -> void {
         if (item.data && !llvm::isa<llvm::Constant>(item.data)) {
             auto* phi = builder.CreatePHI(item.data->getType(), 2, "image.field");
             phi->addIncoming(item.data, address->getIncomingBlock(0));
             item.data = phi;
         }
         for (auto& field : item.fields)
-            self(field);
+            self(self, field);
     };
-    enter(value);
+    enter(enter, value);
     value.physical = address;
     return value;
 }
@@ -422,7 +422,7 @@ void Emitter::completeLoopImage(const Value& input, const NativeImage& image, co
         // storage. Decode it before the jump without adding any CFG edges.
         auto next = readImage(image, address->getIncomingValue(edge), b.getTrue(), loc,
                               ImageSource::Prepared);
-        auto connect = [&](this auto&& self, const Value& old, const Value& incoming) -> void {
+        auto connect = [&](auto&& self, const Value& old, const Value& incoming) -> void {
             if (old.kind != incoming.kind || old.fields.size() != incoming.fields.size())
                 reject(loc, "inconsistent aggregate loop input");
             if (old.data != incoming.data) {
@@ -433,9 +433,9 @@ void Emitter::completeLoopImage(const Value& input, const NativeImage& image, co
                 phi->addIncoming(incoming.data, block);
             }
             for (size_t i = 0; i < old.fields.size(); ++i)
-                self(old.fields[i], incoming.fields[i]);
+                self(self, old.fields[i], incoming.fields[i]);
         };
-        connect(input, next);
+        connect(connect, input, next);
     }
 }
 } // namespace ebi::aot

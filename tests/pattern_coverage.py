@@ -158,9 +158,32 @@ def guarded_pairs():
                  warning="uncovered input")
 
 
+def anonymous_clauses():
+    source = """-spec dispatch(fun((boolean()) -> u8()), boolean()) -> u8().
+dispatch(G,X) -> G(X).
+-spec run(boolean(),boolean()) -> u8().
+run(X,B) -> dispatch(fun BODY end,B).
+"""
+    # X can be the parameter in one guard and an independent capture
+    # in another. Reordering the roles preserves the two input columns.
+    for body in ("(true) when X -> 1; (X) when X -> 2; (false) -> 3",
+                 "(X) when X -> 1; (false) when X -> 2; (false) when not X -> 3",
+                 "(true) when X -> 1; (true) when not X -> 2; (X) when not X -> 3"):
+        check(source.replace("BODY", body))
+    check(source.replace("BODY", "(X) when X -> 1; (false) when X -> 2"),
+          warning="coverage not proved")
+    check(source.replace("BODY", "(true) -> 1; (X) when X -> 2; (_) -> 3"),
+          error="guard cannot match")
+    check(source.replace("BODY", "(true) when Z -> 1; (Z) -> 2"), error="unbound variable Z")
+    pair = source.replace("fun((boolean())", "fun((boolean(),boolean())").replace("G(X)", "G(X,X)")
+    check(pair.replace("BODY", "(X,X) -> 1; (true,false) when X -> 2; (_,_) -> 3"))
+    check(pair.replace("BODY", "(X,X) -> 1; (X,X) -> 2; (_,_) -> 3"), error="unreachable clause")
+
+
 ebi = Path(sys.argv[1]).resolve()
 with TemporaryDirectory(prefix="ebi-coverage-") as tmp:
     root = Path(tmp)
     basic()
     guarded_pairs()
+    anonymous_clauses()
 print("Ordered coverage, equality, correlated guards and match failure checks passed.")

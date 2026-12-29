@@ -4,7 +4,8 @@
 
 namespace ebi::coverage {
 bool trackable(const Ty& type);
-std::set<std::string> captures(const Clauses& clauses, const Env& outer, const Node& subject);
+std::set<std::string> captures(const Clauses& clauses, const Env& outer, const Node& subject,
+                               bool anonymous);
 Ty projectInputs(const Ty& remaining, const Ty& domain);
 bool singleton(const Ty& type);
 // Empty if the residual failure value can cross an exception boundary.

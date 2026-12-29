@@ -54,6 +54,12 @@ In [`layers.ebi`](../tests/llvm_layers/layers.ebi), `outer/2` calls `child/2` th
 | `work_budget` | Maximum number of compiler-defined work units reserved at once. A value of 0 disables native stack grants. |
 | `reserve` | Extra physical stack space to keep in reserve, at least 64 KiB. |
 
+## A final call that borrows an owner
+
+In [`exits:last/1`](../tests/permissions/exits.ebi), the final `read(C)` needs the cell until the read completes. The caller holds the cleanup obligation. It makes the same ordinary call as `V = read(C), V`, releases the cell on both success and failure, and reports `tail: false` in the ABI operations. A resolved `fun read/1` uses the same rule.
+
+The compiler checks the loan, the result lifetime and the absence of suspension. Before optimization it also checks the full call graph for a path from the callee back to the caller, including ordinary calls inside resolved callbacks. Such a cycle would retain another owner and return point on every turn. The compiler rejects it. A call with no outstanding cleanup still qualifies for a [bounded tail transfer](../spec/06-regions.md#bounded-tail-calls) when its arguments and result meet the transfer rules.
+
 ## Yields, waits, and errors
 
 An expression such as `self() ! ready` sends a literal atom to the active process. It does not create a suspension point. An adjacent receive can still suspend. A direct reference to a known, capture-free callback can be specialized before planning the wait. The [self-send tests](../tests/llvm_self_send.py) cover immediate delivery, remote delivery with local completion, and repeated callback applications in both scheduling modes. The [process driver](../spec/11-runtime-interop.md#cooperative-process-groups) also supports sending literal atoms to PIDs in the same group. Other message payloads require a broader ABI.

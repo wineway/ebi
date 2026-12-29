@@ -1,0 +1,25 @@
+-module(typed).
+-export([run/2]).
+-type outcome(A) :: {ok, {u8(), A}} | {error, A}.
+-type cell() :: ebi_heap:cell(outcome(u32())).
+-record(r, {item :: cell(), hint :: u32()}).
+
+-spec make(outcome(u32())) -> {ok, cell()} | {error, atom()}.
+make(V) -> heap:new(V).
+
+-spec run(boolean(), u32()) -> u32().
+run(B, N) ->
+    {ok, C} = make({ok, {8, N}}),
+    {ok, D} = make({error, 17}),
+    R = case B of
+        true -> #r{item = C, hint = N};
+        false -> #r{item = D, hint = N}
+    end,
+    Old = R,
+    R := R#r{item = transform:refresh(R#r.item)},
+    N = Old#r.hint,
+    case transform:finish(R#r.item) of
+        {ok, {8, X}} -> X;
+        {error, E} -> E;
+        _ -> 0
+    end.

@@ -37,21 +37,17 @@ def reject_joins():
 -layout(right,native).
 -spec test(boolean(), u32()) -> boolean().
 test(B,A) -> """
-    for reason, body in (
-            ("incompatible scalar selection",
-             "X=case B of true -> A; false -> false end, is_integer(X)"),
-            ("selection retains a branch-local resource",
-             "C=case B of true -> {ok,T}=ebi_heap:alloc(A), T; "
-             "false -> {ok,U}=ebi_heap:alloc(A), U end, ebi_heap:take(C) =:= A"),
-            ("selection requires scalar values or a single native record layout",
-             "{ok,C}=ebi_heap:alloc(A), {ok,D}=ebi_heap:alloc(A), "
-             "X=case B of true -> C; false -> D end, ebi_heap:take(X) =:= A"),
-            ("selection has different outstanding resource cleanups",
-             "{ok,C}=ebi_heap:alloc(A), X=case B of true -> ebi_heap:take(C); "
-             "false -> ebi_heap:load(C) end, X =:= A")):
+    source.write_text(header + "X=case B of true -> A; false -> false end, is_integer(X).\n")
+    run(EBI, "build", source, "--backend", "llvm", "-o", root / "unsupported",
+        reject="E_LLVM_UNSUPPORTED: llvm/linux-x86_64 incompatible scalar selection")
+    # The corresponding positive joins now run under llvm_record_paths.
+    for body in (
+            "{ok,C}=ebi_heap:alloc(A), X=case B of true -> ebi_heap:take(C); "
+            "false -> ebi_heap:load(C) end, ebi_heap:load(C) =:= X",
+            "{ok,C}=ebi_heap:alloc(A), {ok,D}=ebi_heap:alloc(A), "
+            "X=case B of true -> C; false -> D end, ebi_heap:take(X), ebi_heap:load(C) =:= A"):
         source.write_text(header + body + ".\n")
-        run(EBI, "build", source, "--backend", "llvm", "-o", root / "unsupported",
-            reject="E_LLVM_UNSUPPORTED: llvm/linux-x86_64 " + reason)
+        run(EBI, "build", source, "-o", root / "invalid", reject="E_USE_AFTER_MOVE")
 
     # Distinct tags can be projected after a join. They cannot be
     # substituted for one another in a cell of a single record type.
@@ -224,6 +220,23 @@ def tamper(level):
     print(opt, "modified descriptor, site identity and ELF rejected")
 
 
+def tamper_expansion():
+    source = ROOT / "tests" / "record_moves" / "payload.ebi"
+    batch = root / "expansion"
+    run(PROBE, source, batch, "-O2")
+    path = batch / "payload.before.ll"
+    ir = path.read_text()
+    run(PROBE, source, path, "-O2", "--verify-cell-ir")
+    sites = re.findall(r"(!ebi\.cell !\d+), (!ebi\.cell\.path !\d+)", ir)
+    op, first = sites[0]
+    other = next(trace for operation, trace in sites if operation == op and trace != first)
+    # Identical operation, source value ID and layout. The second site
+    # belongs to a different checked invocation.
+    for edited in (ir.replace(", " + first, "", 1), ir.replace(first, other, 1)):
+        path.write_text(edited)
+        run(PROBE, source, path, "-O2", "--verify-cell-ir", reject="E_CELL_ARTIFACT:")
+
+
 def tamper_cleanup(level):
     source = CASES / "typed_native.ebi"
     batch = root / f"cleanup-{level}"
@@ -321,6 +334,7 @@ def execute(level):
 with TemporaryDirectory(prefix="ebi-cells-") as tmp:
     root = Path(tmp)
     reject_joins()
+    tamper_expansion()
     for level in range(4):
         execute(level)
         tamper(level)

@@ -110,7 +110,8 @@ def negative():
         ("initial(count) + 1", "initial(text) + 1", "14:11", "type mismatch"),
         ("initial(count) + 1", "initial(unknown) + 1", "14:19", "type mismatch"),
         ("initial(text) -> <<>>;", "", "11:1", "E_COVERAGE"),
-        # The front end checks coverage of the ordinary atom domain before translation.
+        # The selector itself has a closed, non-dependent input. Its hole
+        # is diagnosed by the pattern checker before emitting a proof.
         ("payload(text) -> ebi:binary();", "", "7:1",
          "E_NON_EXHAUSTIVE: non-exhaustive patterns in payload:payload/1, uncovered input {text}"),
         ("initial(count) + 1", "12 div initial(count)", "14:14", "E_DIV_ZERO"),

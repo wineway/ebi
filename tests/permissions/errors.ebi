@@ -1,0 +1,34 @@
+-module(errors).
+-export([run/1, success/1, failure/1]).
+-type cell() :: ebi_heap:cell(u32()).
+-type input() :: error_result:result(cell()).
+-type output() :: error_result:result(u32()).
+
+-spec get(cell()) -> output().
+get(C) -> {ok,ebi_heap:load(C)}.
+-spec all(unique(input())) -> output().
+all(In) -> error_result:bind(In,fun get/1).
+
+-spec run(u32()) -> u32().
+run(N) ->
+    {ok,C} = heap:new(N),
+    case all(case N of 0 -> {error,C}; _ -> {ok,C} end) of
+        {ok,V} -> V;
+        {error,X} -> ebi_heap:take(X)
+    end.
+
+-spec success(u32()) -> u32().
+success(N) ->
+    {ok,C} = heap:new(N),
+    case all(error_result:pure(C)) of
+        {ok,V} -> V;
+        {error,X} -> ebi_heap:take(X)
+    end.
+
+-spec failure(u32()) -> u32().
+failure(N) ->
+    {ok,C} = heap:new(N),
+    case all({error,C}) of
+        {ok,V} -> V;
+        {error,X} -> ebi_heap:take(X)
+    end.

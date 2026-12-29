@@ -3,6 +3,7 @@
 #include "ebi/generic_resources.hpp"
 #include "ebi/heap.hpp"
 #include "ebi/layout.hpp"
+#include "permissions.hpp"
 #include "ebi/specialize.hpp"
 
 #include <algorithm>
@@ -34,7 +35,7 @@ struct ConstructorSubstitution {
     std::map<const Type*, Ty> cache;
 
     Ty apply(const Ty& t) {
-        if (heads.empty() || (t->args.empty() && !t->application))
+        if (heads.empty() || (t->args.empty() && !t->origins))
             return t;
         if (auto it = cache.find(t.get()); it != cache.end())
             return it->second;
@@ -45,13 +46,17 @@ struct ConstructorSubstitution {
         Ty result;
         if (t->kind == K::Hkt && t->module.empty() && it != heads.end()) {
             auto& head = it->second;
+            if (head->kind == K::Var)
+                return head; // An opaque result in declaredCallType, never a selected constructor.
             result = head->module.empty() ? ty(K::Hkt, head->name, args, {}, t->loc)
                                           : applyConstructor(program, head, args.at(0));
         } else {
             result = withArgs(t, std::move(args));
         }
-        if (t->application)
-            result = withApplication(result, apply(t->application));
+        if (t->origins)
+            result = withOrigins(result, t->origins.map([&](const Ty& app) {
+                return constructorApplication(apply(app));
+            }));
         cache.emplace(t.get(), result);
         return result;
     }
@@ -207,9 +212,9 @@ bool signaturesAgree(const Signature& expected, const Signature& actual) {
     std::function<bool(const Ty&, const Ty&)> same = [&](const Ty& a, const Ty& b) {
         if (a->kind != b->kind || a->args.size() != b->args.size())
             return false;
-        if (a->application && b->application &&
-            (a->application->name != b->application->name ||
-             a->application->module != b->application->module))
+        if (a->origins.selected && b->origins.selected &&
+            (a->origins.selected->name != b->origins.selected->name ||
+             a->origins.selected->module != b->origins.selected->module))
             return false;
         if (a->kind == K::Var || a->kind == K::Value) {
             auto [it, inserted] = names.emplace(a->name, b->name);
@@ -261,9 +266,10 @@ void validateApplications(Program& p, const Ty& t, Category expected,
                           CheckedApplications& checked) {
     if (!checked.emplace(t.get(), expected).second)
         return;
-    if (t->application)
-        for (auto& arg : t->application->args)
-            validateApplications(p, arg, Category::Type, checked);
+    if (t->origins.selected)
+        validateApplications(p, t->origins.selected, Category::Type, checked);
+    for (auto& app : t->origins.possible)
+        validateApplications(p, app, Category::Type, checked);
     if (t->kind == K::App) {
         auto target = p.lookup(t->module, {t->name, static_cast<int>(t->args.size())});
         if (!target || !target->sig)
@@ -331,7 +337,9 @@ void validateApplications(Program& p, const Signature& sig, bool proof) {
         validateApplications(p, bound, Category::Type, checked);
 }
 
-void checkImplementation(Program& p, const Module& m, const Behaviour& impl) {
+using OnceObligations = std::map<Function*, std::set<size_t>>;
+void checkImplementation(Program& p, const Module& m, const Behaviour& impl,
+                         OnceObligations& obligations) {
     auto it = p.modules.find(impl.name);
     if (!impl.constructor && it == p.modules.end())
         return; // an external behaviour without a local interface
@@ -351,7 +359,7 @@ void checkImplementation(Program& p, const Module& m, const Behaviour& impl) {
             fail(impl.loc, "E_BEHAVIOUR: " + label(key) + " must be declared in " + m.name);
         auto& decl = m.aliases.at(key);
         auto head = ty(K::Hkt, key.first, {}, m.name, decl.loc);
-        if (!applyConstructor(p, head, ty(K::Var, "$Element"))->application)
+        if (!applyConstructor(p, head, ty(K::Var, "$Element"))->origins.selected)
             fail(impl.loc, "E_KIND: expected Type -> Type for " + label(key) + " declared at " +
                                decl.loc.str() + ", got a value-indexed constructor");
         heads.emplace(iface.kinds.begin()->first, head);
@@ -365,7 +373,20 @@ void checkImplementation(Program& p, const Module& m, const Behaviour& impl) {
                  "E_BEHAVIOUR_CALLBACK: missing implementation with an exported -spec for " +
                      label(key) + " declared at " + callback.loc.str());
         auto expected = instantiateSignature(p, callback, heads);
-        if (!signaturesAgree(expected, *f->sig))
+        auto offered = *f->sig;
+        // A Behaviour's call bound is an obligation on the implementation.
+        // Preserve the implementation's complete callable type (including
+        // its parameter modes) when comparing an omitted outer once.
+        for (size_t i = 0; i < expected.inputs.size() && i < offered.inputs.size(); ++i) {
+            auto& want = expected.inputs[i];
+            auto& got = offered.inputs[i];
+            if (want->kind == K::Name && want->module == "ebi" && want->name == "once" &&
+                got->kind == K::Fun) {
+                got = withArgs(want, {got});
+                obligations[f].insert(i);
+            }
+        }
+        if (!signaturesAgree(expected, offered))
             fail(f->sig->loc, "E_BEHAVIOUR_TYPE: " + f->name() + " does not implement " +
                                   impl.name + ":" + label(key) + " at " + callback.loc.str() +
                                   ", expected (" + display(expected.inputs) + ") -> " +
@@ -374,6 +395,30 @@ void checkImplementation(Program& p, const Module& m, const Behaviour& impl) {
     }
 }
 } // namespace
+
+void requireMonadFail(Program& p, const Ty& head, const Loc& loc, const std::string& missing) {
+    auto f = p.lookup(head->module, {"fail", 1});
+    Signature expected{loc, {ty(K::Atom)}, applyConstructor(p, head, ty(K::Var, "$Failure"))};
+    if (!f || !f->sig || f->external || f->erased() || (!f->exported && !f->checkedExport) ||
+        !f->sig->output->origins.selected || !signaturesAgree(expected, *f->sig))
+        fail(loc, "E_MONAD_FAIL: " + missing + ", " + constructorName(head) +
+                      " requires a checked fail(atom()) -> M(A)");
+}
+
+bool monadInterface(std::string_view name) {
+    return name == "monad" || name == "monad_fail";
+}
+
+bool registeredMonad(const Program& program, const Ty& application) {
+    if (!application || application->kind != K::Hkt || application->args.size() != 1 ||
+        application->module.empty())
+        return false;
+    auto owner = program.modules.find(application->module);
+    return owner != program.modules.end() &&
+           std::ranges::any_of(owner->second.behaviours, [&](const Behaviour& b) {
+               return monadInterface(b.name) && b.constructor == Key{application->name, 1};
+           });
+}
 
 bool owningApplicative(const Program& program) {
     auto source = program.modules.find("applicative");
@@ -542,6 +587,7 @@ void resolveOperation(Program& p, Function& f, const Node& e) {
 }
 
 void validateBehaviours(Program& p) {
+    OnceObligations obligations;
     for (auto& [_, m] : p.modules) {
         std::map<std::pair<std::string, Key>, Loc> seen;
         for (auto& impl : m.behaviours) {
@@ -550,7 +596,7 @@ void validateBehaviours(Program& p) {
             if (!it.second)
                 fail(impl.loc, "E_BEHAVIOUR_CONFLICT: duplicate implementation of " + impl.name +
                                    " first declared at " + it.first->second.str());
-            checkImplementation(p, m, impl);
+            checkImplementation(p, m, impl, obligations);
         }
         for (auto& [_, sig] : m.callbacks)
             validateApplications(p, sig, false);
@@ -563,6 +609,13 @@ void validateBehaviours(Program& p) {
                                      " requires -export_ebi or a concrete wrapper");
         }
     }
+    // Check each body even when no client selected it. The callback
+    // analysis computes uses from the clauses, never from this promise.
+    for (auto& [f, slots] : obligations)
+        for (auto i : slots) {
+            auto& input = f->sig->inputs.at(i);
+            input = ty(K::Name, "once", {input}, "ebi", input->loc);
+        }
 }
 
 std::string dumpGenerics(const Function& f) {
@@ -623,21 +676,21 @@ struct Selector {
         if (!formal || !actual)
             return;
         if (formal->kind == K::Hkt) {
-            if (actual->kind == K::Union && !actual->application) {
-                for (auto& alternative : actual->args)
-                    type(formal, alternative, loc);
-                return;
-            }
-            auto head = actual->application      ? actual->application
-                        : actual->kind == K::Hkt ? actual
-                                                 : Ty{};
-            if (head && head->kind == K::Union) {
-                auto& a = head->args.at(0);
-                auto& b = head->args.at(1);
+            if (!actual->origins.possible.empty()) {
+                if (actual->origins.possible.size() == 1)
+                    return;
+                auto& a = actual->origins.possible[0];
+                auto& b = actual->origins.possible[1];
                 fail(loc, "E_HKT_MISMATCH: " + formal->name + " has alternatives " +
                               constructorName(a) + " at " + a->loc.str() + " and " +
                               constructorName(b) + " at " + b->loc.str());
             }
+            if (actual->kind == K::Union && !actual->origins.selected) {
+                for (auto& alternative : actual->args)
+                    type(formal, alternative, loc);
+                return;
+            }
+            auto head = constructorApplication(actual);
             if (!head || head->args.size() != 1)
                 return;
             auto name = ty(K::Hkt, head->name, {}, head->module, head->loc);
@@ -666,22 +719,7 @@ struct Selector {
             break;
         case Op::Call:
         case Op::Ref:
-            if (auto sig = e->abstractCall               ? e->abstractCall.get()
-                           : e->target && e->target->sig ? &*e->target->sig
-                                                         : nullptr) {
-                Ty result = e->op == Op::Call ? sig->output : function(sig->inputs, sig->output);
-                if (e->op == Op::Call && !sig->constructors.empty()) {
-                    Selector inner{env};
-                    for (size_t i = 0; i < e->args.size(); ++i)
-                        inner.expression(sig->inputs.at(i), e->args[i]);
-                    if (result->kind == K::Hkt && inner.heads.contains(result->name)) {
-                        auto& chosen = inner.heads.at(result->name);
-                        result = withArgs(chosen, result->args);
-                    } else if (contains(result, K::Hkt))
-                        return;
-                }
-                type(formal, result, e->loc);
-            }
+            type(formal, declaredCallType(e, env), e->loc);
             break;
         case Op::Tuple:
             if (formal->kind == K::Product && formal->args.size() == e->args.size())
@@ -751,7 +789,13 @@ struct InstanceKey {
             item += "U";
             token(item, std::to_string(static_cast<int>(t->usageLimit)));
         }
-        token(item, std::to_string(reference(t->application)));
+        token(item, std::to_string(reference(t->origins.selected)));
+        if (!t->origins.possible.empty()) {
+            item += "P";
+            token(item, std::to_string(t->origins.possible.size()));
+            for (auto& app : t->origins.possible)
+                token(item, std::to_string(reference(app)));
+        }
         for (auto& arg : t->args)
             token(item, std::to_string(reference(arg)));
         auto [it, inserted] = structural.try_emplace(item, structural.size() + 1);
@@ -896,6 +940,45 @@ Ty Checker::moduleCall(const Node& e, Env& env, const Ty& hint) {
     return inferNode(e, env, hint);
 }
 
+Ty declaredCallType(const Node& call, const Env& env, const Types& arguments, Program* program,
+                    const Subst& pending) {
+    auto sig = call->abstractCall                  ? call->abstractCall.get()
+               : call->target && call->target->sig ? &*call->target->sig
+                                                   : nullptr;
+    if (!sig)
+        return {};
+    if (call->op == Op::Ref)
+        return function(sig->inputs, sig->output);
+    auto& result = sig->output;
+    if (sig->constructors.empty() || !contains(result, K::Hkt))
+        return result;
+    // A free constructor in a callee is not the caller's variable of the
+    // same spelling. Only return a higher-kinded result after selection.
+    Selector inner{env};
+    for (size_t i = 0; i < call->args.size(); ++i) {
+        if (arguments.empty())
+            inner.expression(sig->inputs.at(i), call->args[i]);
+        else
+            inner.type(sig->inputs.at(i), arguments.at(i), call->args[i]->loc);
+    }
+    for (auto& [name, variable] : pending)
+        inner.heads.try_emplace(name, variable);
+    if (program && !inner.heads.empty()) {
+        // An unresolved variable belongs to the callee. Avoid exposing
+        // it even under a projection of a returned tuple or callback.
+        bool known = true;
+        inspect(result, [&](const Ty& t) {
+            if (t->kind == K::Hkt && t->module.empty() && !inner.heads.contains(t->name))
+                known = false;
+        });
+        if (known)
+            return instantiateType(*program, result, inner.heads);
+    }
+    if (result->kind == K::Hkt && inner.heads.contains(result->name))
+        return withArgs(inner.heads.at(result->name), result->args);
+    return {};
+}
+
 void checkSelectedHeads(const Node& call, const Subst& heads, const Types& arguments) {
     // Generic producers may reveal nested named applications only after
     // their own argument types are known. Recheck identities before cloning.
@@ -917,8 +1000,21 @@ Ty Checker::genericCall(const Node& e, Env& env, const Ty& hint) {
     } else {
         for (size_t i = 0; i < e->args.size(); ++i)
             selection.expression(original.inputs.at(i), e->args[i]);
+        // A projected call can have an argument whose constructor is
+        // visible only after inferring a data function or callback.
+        if (maybe && maybe->declaredInputs.contains(e)) {
+            const auto& inputs = maybe->declaredInputs.at(e);
+            for (size_t i = 0; i < inputs.size(); ++i)
+                selection.type(original.inputs.at(i), inputs[i], e->args[i]->loc);
+        }
         if (hint)
             selection.type(original.output, hint, e->loc);
+        // A step may project just one application from an aggregate. Supply
+        // that constructor only, leaving payload and sibling types open.
+        if (maybe && maybe->producers.contains(e))
+            if (auto selected = maybeStepHint(e))
+                for (auto& name : maybe->producers.at(e))
+                    selection.type(ty(K::Hkt, name, {ty(K::Any)}), selected, e->loc);
     }
     auto& heads = selection.heads;
     bool concrete = true;
@@ -948,6 +1044,13 @@ Ty Checker::genericCall(const Node& e, Env& env, const Ty& hint) {
         if (!registered)
             fail(e->loc, "E_BEHAVIOUR: " + constructorName(head) + " does not implement " +
                              required + " required at " + decl.str());
+    }
+    for (auto& [name, evidence] : e->target->failureRequirements) {
+        auto& head = heads.at(name);
+        if (head->module.empty())
+            current->failureRequirements.try_emplace(head->name, evidence);
+        else
+            requireMonadFail(program, head, evidence.first, evidence.second);
     }
     auto sig = instantiateSignature(program, original, heads);
     if (e->op == Op::Ref) {
@@ -983,6 +1086,15 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
         heapLayout(payload, layoutAbi(program.wordBits, program.layoutAbiName), e->loc);
     }
     auto identity = keyFor(heads, actual);
+    auto inputs = sig.inputs;
+    for (auto& t : inputs)
+        t = substitute(t, actual);
+    auto modes = callbackModes(e, sig, inputs);
+    if (!modes.empty()) {
+        identity += "modes" + keyFor({}, modes);
+        for (auto& [index, type] : modes)
+            inputs.at(std::stoul(index)) = type;
+    }
     auto& functions = program.modules.at(source->module).functions;
     auto select = [&](Function& f) {
         e->target = &f;
@@ -1044,8 +1156,7 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
     f.callbacks.reset();
     f.contract.reset();
     f.sig = sig;
-    for (auto& t : f.sig->inputs)
-        t = substitute(t, actual);
+    f.sig->inputs = std::move(inputs);
     f.sig->output = substitute(f.sig->output, actual);
     for (auto it = f.sig->constraints.begin(); it != f.sig->constraints.end();) {
         if (actual.contains(it->first))
@@ -1069,10 +1180,19 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
     auto savedResults = std::move(originalResults);
     auto savedJoins = std::move(joinedTerms);
     auto guardDepth = inGuard, proofDepth = inProof;
+    auto callerMaybe = std::exchange(maybe, nullptr);
+    auto callerLimit = std::exchange(captureLimit, 0u);
     inGuard = inProof = 0;
     instanceStack.push_back(source);
     check(f);
+    auto parameters = inferPayloadModes(f.clauses, f.sig->inputs, f.sig->output, &sig.inputs);
+    if (!parameters.empty())
+        payloadParameters.emplace(&f, std::move(parameters));
+    captureLimit = callerLimit;
+    maybe = callerMaybe;
     instanceStack.pop_back();
+    if (instanceStack.empty())
+        propagatePayloadModes(payloadParameters);
     inGuard = guardDepth;
     inProof = proofDepth;
     normalizations = std::move(savedCache);

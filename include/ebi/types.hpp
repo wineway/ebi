@@ -25,6 +25,24 @@ enum class UsageLimit { None, NoSend, NoCopyOrSend };
 using Ty = std::shared_ptr<const Type>;
 using Types = std::vector<Ty>;
 using Subst = std::map<std::string, Ty>;
+// Only a unanimous application is evidence for static dispatch. Otherwise
+// keep every possible named origin. A single possibility means some paths
+// were unnamed. The structural domain is independent of this information.
+struct ConstructorOrigins {
+    Ty selected;
+    Types possible;
+    explicit operator bool() const { return selected || !possible.empty(); }
+    bool operator==(const ConstructorOrigins&) const = default;
+
+    ConstructorOrigins map(auto rewrite) const {
+        if (selected) return {rewrite(selected)};
+        Types heads;
+        for (auto& app : possible)
+            if (auto head=rewrite(app)) heads.push_back(std::move(head));
+        return {{},std::move(heads)};
+    }
+};
+
 struct Type {
     K kind;
     std::string name;
@@ -32,10 +50,7 @@ struct Type {
     std::string module;
     Loc loc;
     std::shared_ptr<const LayoutSpec> layout;
-    // Expanded aliases retain the declaration that supplied a constructor.
-    // A union of heads records incompatible origins at a control-flow join.
-    // Structural subtyping still compares their actual value domains.
-    Ty application;
+    ConstructorOrigins origins;
     // Narrowing may produce an anonymous interval or a singleton. The
     // original machine format still determines how this value compares.
     Ty numericFormat;
@@ -44,7 +59,9 @@ struct Type {
 Ty ty(K kind, std::string name = {}, Types args = {}, std::string module = {}, Loc loc = {});
 Ty withArgs(const Ty& type, Types args);
 Ty withLayout(const Ty& type, std::shared_ptr<const LayoutSpec> layout);
-Ty withApplication(const Ty& type, const Ty& application);
+Ty withOrigins(const Ty& type, ConstructorOrigins origins);
+// Includes unexpanded constructor parameters, e.g. M(A).
+Ty constructorApplication(const Ty& type);
 Ty restrictUsage(const Ty& type, UsageLimit limit);
 Ty numericFormat(const Ty& type);
 Ty preserveNumericFormat(const Ty& source, const Ty& refined);
@@ -63,6 +80,9 @@ Ty base(const Ty& t);
 Ty itemType(const Ty& t);
 Ty lengthOf(const Ty& t);
 Ty unionOf(Types items, Loc loc = {});
+// Keep the chosen domain and representation, combining only dispatch
+// evidence from a value already known to be covered by that domain.
+Ty mergeConstructorEvidence(const Ty& domain, const Ty& source);
 Ty meet(const Ty& a, const Ty& b);
 Ty subtract(const Ty& a, const Ty& b);
 bool subtype(const Ty& a, const Ty& b);

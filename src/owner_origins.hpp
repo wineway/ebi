@@ -34,5 +34,7 @@ struct OwnerFlow {
 };
 
 using OwnerFlows = std::map<const Function*, OwnerFlow>;
+std::string ownerPosition(const Path& path);
 void inferOwnerOrigins(OwnerFlows& flows);
+void checkCallbackResults(const Function& f, const LocalResults& locals);
 } // namespace ebi

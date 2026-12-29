@@ -1,3 +1,5 @@
+#include "ebi/contracts.hpp"
+#include "ebi/heap.hpp"
 #include "emitter.hpp"
 
 #include <algorithm>
@@ -272,7 +274,7 @@ std::optional<VariantShape> Emitter::columnShape(const Ty& type, const Loc& loc)
     };
     if (!declared(type))
         return {};
-    VariantShape shape{{}, type->application};
+    VariantShape shape{{}, type->origins};
     for (const auto& arm : type->args) {
         auto alt = taggedAlternative(arm);
         if (!alt)
@@ -295,6 +297,14 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
     result.logical = type;
 
     auto zero = [&](auto&& self, const Ty& field) -> Value {
+        if (field->kind == K::Name && resourceHandle(base(field))) {
+            auto raw = base(field);
+            Value v{heapCell(raw) ? Value::Cell : Value::Buffer, b.getInt64(0), false, nullptr,
+                    raw};
+            v.writableBytes = true;
+            v.inactiveHandle = true;
+            return v;
+        }
         if (field->kind == K::Fun)
             return {Value::Callback, nullptr, false, nullptr, field};
         // A preceding literal pattern can split one integer domain into
@@ -312,7 +322,7 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
             return self(self, field->args.front());
         if (booleanType(field))
             return {Value::Bool, b.getFalse()};
-        if (tupleScope && field->kind == K::Binary) {
+        if (specialization.tupleScope && field->kind == K::Binary) {
             Value bytes{Value::Bytes, llvm::Constant::getNullValue(b.getPtrTy()), false,
                         b.getInt64(0), field};
             bytes.literalBytes = true;

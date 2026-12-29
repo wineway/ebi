@@ -1,0 +1,427 @@
+-module(captures).
+-export([reader/1, writer/1, mixed/2, keep_take/1, borrowed/1, unused/1,
+         conditional/2, ignored/1, deferred/1, unwind/1, nested/1, temporary/1,
+         before_entry/1, make_late/1, chain/1, delayed_run/1, fields/1,
+         factories/1, factory_read/1, factory_take/1, factory_borrow/1,
+         selected/2, skipped/2, read_or_write/2, delivery/2, selected_owner/2,
+         joined/2, alternative/2, published/2, named/1, argument/1, repeated/1,
+         inside/2, paired/2, exposed/2, scoped/1, pending/1, recovered/1,
+         shadow/2, guarded/2]).
+-type cell() :: ebi_heap:cell(u32()).
+-type cb() :: fun(() -> u32()).
+
+-spec run(cb()) -> u32().
+run(F) -> F().
+-spec relay(cb()) -> u32().
+relay(F) -> run(F).
+-spec keep(cb()) -> {saved,cb()}.
+keep(F) -> {saved,F}.
+-spec defer(cb()) -> cb().
+defer(F) -> fun() -> F() end.
+-spec optional(boolean(), cb()) -> u32().
+optional(true, F) -> F();
+optional(false, _) -> 0.
+-spec discard(cb()) -> ok.
+discard(_) -> ok.
+-spec later(cb(), u32()) -> u32().
+later(F, _) -> F().
+
+-spec make_reader(unique(cell())) -> cb().
+make_reader(C) -> fun() -> ebi_heap:load(C) end.
+-spec make_writer(unique(cell())) -> fun((u32()) -> ok).
+make_writer(C) -> fun(V) -> ebi_heap:store(C,V) end.
+
+-spec reader(u32()) -> u32().
+reader(N) ->
+    {ok,C} = heap:new(N),
+    F = make_reader(C),
+    A = relay(F),
+    {saved,G} = keep(F),
+    A = G(),
+    A.
+
+-spec writer(u32()) -> u32().
+writer(N) ->
+    {ok,C} = heap:new(N),
+    F = make_writer(C),
+    ok = F(1),
+    ok = F(N),
+    N.
+
+-spec borrowed(u32()) -> u32().
+borrowed(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> ebi_heap:load(C) end,
+    N = relay(F),
+    N = F(),
+    ebi_heap:take(C).
+
+-spec mixed(boolean(), u32()) -> u32().
+mixed(Flag,N) ->
+    {ok,A} = heap:new(N),
+    {ok,B} = heap:new(N),
+    {ok,C} = heap:new(N),
+    F = fun() ->
+        V = ebi_heap:load(A),
+        ok = ebi_heap:store(B,V),
+        ebi_heap:take(C)
+    end,
+    X = optional(Flag,F),
+    N = ebi_heap:take(B),
+    N = ebi_heap:take(A),
+    X.
+
+-spec keep_take(u32()) -> u32().
+keep_take(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> ebi_heap:take(C) end,
+    {saved,G} = keep(F),
+    relay(G).
+
+-spec conditional(boolean(), u32()) -> u32().
+conditional(Flag,N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> case Flag of true -> ebi_heap:take(C); false -> ebi_heap:load(C) end end,
+    run(F).
+
+-spec unused(u32()) -> u32().
+unused(N) ->
+    {ok,C} = heap:new(N),
+    _F = make_reader(C),
+    N.
+
+-spec ignored(u32()) -> u32().
+ignored(N) ->
+    {ok,C} = heap:new(N),
+    discard(fun() -> ebi_heap:take(C) end),
+    {ok,D} = heap:new(N),
+    ebi_heap:take(D).
+
+-spec deferred(u32()) -> u32().
+deferred(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> ebi_heap:take(C) end,
+    G = defer(F),
+    G().
+
+-spec unwind(u32()) -> u32().
+unwind(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> 1 div N, ebi_heap:take(C) end,
+    run(F).
+
+-spec nested(u32()) -> u32().
+nested(N) ->
+    {ok,C} = heap:new(N),
+    F = fun() -> ebi_heap:load(C) end,
+    G = fun() -> F() end,
+    G(), G(),
+    ebi_heap:take(C).
+
+-spec temporary(u32()) -> u32().
+temporary(N) ->
+    {ok,C} = heap:new(N),
+    N = relay(make_reader(C)),
+    {ok,D} = heap:new(N),
+    N = (make_reader(D))(),
+    {ok,E} = heap:new(N),
+    ebi_heap:take(E).
+
+-spec before_entry(u32()) -> u32().
+before_entry(N) ->
+    {ok,C} = heap:new(N),
+    later(fun() -> ebi_heap:take(C) end, 1 div N).
+
+-spec make_late(u32()) -> u32().
+make_late(N) ->
+    {ok,C} = heap:new(N),
+    F = make_reader(C),
+    1 div N,
+    F().
+
+-spec keep_drop(cb()) -> ok.
+keep_drop(F) -> keep(F), ok.
+-spec bridge(cb()) -> u32().
+bridge(F) -> {saved,G} = keep(F), G().
+-spec route(fun((cb()) -> u32()),cb()) -> u32().
+route(H,F) -> H(F).
+-spec chain(u32()) -> u32().
+chain(N) ->
+    {ok,C} = heap:new(N),
+    F = make_reader(C),
+    keep_drop(F),
+    {ok,D} = heap:new(N),
+    N = bridge(make_reader(D)),
+    {ok,T} = heap:new(N),
+    route(fun run/1,fun() -> ebi_heap:take(T) end).
+-spec delayed(unique(cell())) -> cb().
+delayed(C) ->
+    F = fun() -> ebi_heap:load(C) end,
+    fun() -> F() end.
+-spec delayed_run(u32()) -> u32().
+delayed_run(N) ->
+    {ok,C} = heap:new(N),
+    F = delayed(C),
+    F(), F().
+-record(r, {a :: cell(), b :: cell(), c :: cell()}).
+-spec fields(u32()) -> u32().
+fields(N) ->
+    {ok,A} = heap:new(N),
+    {ok,B} = heap:new(N),
+    {ok,C} = heap:new(N),
+    R = #r{a=A,b=B,c=C},
+    F = fun() ->
+        X = ebi_heap:load(R#r.a),
+        ok = ebi_heap:store(R#r.b,X),
+        ebi_heap:take(R#r.c)
+    end,
+    N = run(F),
+    N = ebi_heap:take(B),
+    ebi_heap:take(A).
+
+-spec apply_to(A,fun((A) -> B)) -> B.
+apply_to(X,K) -> K(X).
+
+-spec make_take(unique(cell())) -> cb().
+make_take(X) -> fun() -> ebi_heap:take(X) end.
+
+-spec factories(u32()) -> u32().
+factories(N) ->
+    {ok,A} = heap:new(N),
+    {ok,B} = heap:new(N),
+    F = apply_to(A, fun make_take/1),
+    G = apply_to(B, fun make_take/1),
+    N = F(),
+    G().
+
+-spec factory_read(u32()) -> u32().
+factory_read(N) ->
+    {ok,A} = heap:new(N),
+    F = apply_to(A,fun(X) -> fun() -> ebi_heap:load(X) end end),
+    N = F(),
+    F().
+
+-spec factory_take(u32()) -> u32().
+factory_take(N) ->
+    {ok,A} = heap:new(N),
+    F = fun() -> fun() -> ebi_heap:take(A) end end,
+    G = F(),
+    G().
+
+-spec factory_borrow(u32()) -> u32().
+factory_borrow(N) ->
+    {ok,A} = heap:new(N),
+    F = fun() -> fun() -> ebi_heap:load(A) end end,
+    G = F(),
+    N = G(),
+    ebi_heap:take(A).
+
+-spec other() -> u32().
+other() -> 17.
+
+-spec selected(boolean(), u32()) -> u32().
+selected(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    F = case B of
+        true -> fun() -> ebi_heap:take(C) end;
+        false -> fun() -> ebi_heap:take(D) end
+    end,
+    relay(F).
+
+-spec skipped(boolean(), u32()) -> u32().
+skipped(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    F = case B of
+        true -> fun() -> ebi_heap:take(C) end;
+        false -> fun() -> ebi_heap:take(D) end
+    end,
+    optional(false,F),
+    N.
+
+-spec read_or_write(boolean(), u32()) -> u32().
+read_or_write(B,N) ->
+    {ok,C} = heap:new(N),
+    F = case B of
+        true -> fun() -> ebi_heap:load(C) end;
+        false -> fun() -> ok = ebi_heap:store(C,17), ebi_heap:load(C) end
+    end,
+    G = fun() -> F() end,
+    G(),
+    relay(G),
+    ebi_heap:take(C).
+
+-spec delivery(boolean(), u32()) -> u32().
+delivery(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    F = case B of
+        true -> fun() -> C end;
+        false -> fun() -> D end
+    end,
+    X = F(),
+    ebi_heap:take(X).
+
+-spec selected_owner(boolean(), u32()) -> u32().
+selected_owner(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    F = case B of
+        true -> fun() -> ebi_heap:take(C) end;
+        false -> make_reader(D)
+    end,
+    G = fun() -> F() end,
+    G().
+
+-spec joined(boolean(),u32()) -> u32().
+joined(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    {F,X} = case B of
+        true -> {fun() -> ebi_heap:take(C) end,D};
+        false -> {fun() -> ebi_heap:load(C) end,C}
+    end,
+    F(),
+    ebi_heap:take(X).
+
+-spec alternative(boolean(),u32()) -> u32().
+alternative(B,N) ->
+    {ok,C} = heap:new(N),
+    F = case B of
+        true -> fun() -> ebi_heap:take(C) end;
+        false -> fun() -> ebi_heap:load(C) end
+    end,
+    relay(F).
+
+-spec published(boolean(),u32()) -> u32().
+published(B,N) ->
+    {ok,C} = heap:new(N),
+    {ok,D} = heap:new(other()),
+    case B of
+        true -> F = fun() -> ebi_heap:take(C) end, ok;
+        false -> F = fun() -> ebi_heap:take(D) end, ok
+    end,
+    F().
+
+-spec second() -> u32().
+second() -> 21.
+
+-spec named(u32()) -> u32().
+named(N) ->
+    {ok,C} = heap:new(N),
+    F = case N of
+        0 -> fun other/0;
+        1 -> fun second/0;
+        42 -> fun() -> ebi_heap:take(C) end;
+        _ -> fun other/0
+    end,
+    relay(F).
+
+-spec identity(u32()) -> u32().
+identity(X) -> X.
+
+-spec compare(u32()) -> fun((u32()) -> u32()).
+compare(N) -> fun(V) -> N = V, other() end.
+
+-spec argument(u32()) -> u32().
+argument(N) ->
+    {ok,C} = heap:new(N),
+    F = case N of
+        0 -> fun identity/1;
+        _ -> compare(N)
+    end,
+    F(ebi_heap:take(C)).
+
+-spec drain(unique({ok,cell()})) -> u32().
+drain({ok,C}) -> ebi_heap:take(C).
+
+-spec drain_alt(unique({ok,cell()})) -> u32().
+drain_alt({ok,C}) -> N = ebi_heap:load(C), N = ebi_heap:take(C), N.
+
+-spec repeated(u32()) -> u32().
+repeated(N) ->
+    {ok,C} = heap:new(N),
+    F = case N of
+        0 -> fun drain/1;
+        1 -> fun drain/1;
+        _ -> fun drain_alt/1
+    end,
+    F({ok,C}).
+
+%% Only owners whose lifetime would end at the branch need to move.
+-spec inside(boolean(),u32()) -> u32().
+inside(B,N) ->
+    {ok,E} = heap:new(N),
+    F = case B of
+        true ->
+            {ok,C} = heap:new(N),
+            H = fun() -> ebi_heap:load(C) end,
+            fun() -> N = ebi_heap:load(E), H() end;
+        false ->
+            {ok,D} = heap:new(other()),
+            fun() -> ok = ebi_heap:store(D,N), ebi_heap:load(D) end
+    end,
+    N = F(),
+    N = relay(F),
+    ebi_heap:take(E).
+
+-spec paired(boolean(),u32()) -> u32().
+paired(B,N) ->
+    {F,X} = case B of
+        true -> {ok,C} = heap:new(N), {fun() -> ebi_heap:load(C) end, C};
+        false -> {ok,D} = heap:new(other()), {fun() -> ebi_heap:load(D) end, D}
+    end,
+    V = F(),
+    V = ebi_heap:take(X).
+
+-spec exposed(boolean(),u32()) -> u32().
+exposed(B,N) ->
+    case B of
+        true -> {ok,C} = heap:new(N), F = fun() -> ebi_heap:load(C) end, ok;
+        false -> {ok,D} = heap:new(other()), F = fun() -> ebi_heap:load(D) end, ok
+    end,
+    relay(F).
+
+-spec scoped(u32()) -> u32().
+scoped(N) ->
+    F = maybe {ok,C} = heap:new(N), fun() -> ebi_heap:load(C) end end,
+    N = F(),
+    F().
+
+-spec pending(u32()) -> u32().
+pending(N) ->
+    F = try
+        {ok,C} = heap:new(N),
+        {ok,D} = heap:new(N),
+        fun() -> N = ebi_heap:load(D), ebi_heap:load(C) end
+    after 1 div N end,
+    N = F(),
+    F().
+
+-spec recovered(u32()) -> u32().
+recovered(N) ->
+    F = try
+        {ok,C} = heap:new(N),
+        1 div N,
+        fun() -> ebi_heap:load(C) end
+    catch error:badarith ->
+        {ok,D} = heap:new(other()),
+        fun() -> ebi_heap:load(D) end
+    after 1 div (N - 1) end,
+    F().
+
+-spec shadow(boolean(), u32()) -> u32().
+shadow(B, N) ->
+    {ok, C} = heap:new(N),
+    F = fun() -> ebi_heap:take(C) end,
+    G = fun(true) -> F(); (F) -> 7 end,
+    G(B).
+
+-spec decide(fun((boolean()) -> u32()), boolean()) -> u32().
+decide(G, B) -> G(B).
+
+-spec guarded(boolean(), u32()) -> u32().
+guarded(B, N) ->
+    X = N > 0,
+    decide(fun(true) when X -> 1; (X) when X -> 2; (false) -> 3 end, B).

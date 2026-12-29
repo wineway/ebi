@@ -7,7 +7,7 @@ namespace ebi::aot {
 // A fixed stack result uses the inline payload. The pointer and length pair
 // used when borrowing that payload is not part of the slot.
 T* Emitter::arrayStorage(const Ty& physical, const Loc& loc) {
-    const bool bytes = buffer(physical);
+    const bool bytes = resourceBuffer(physical);
     if ((!bytes && (!view(physical) || physical->name != "array")) ||
         physical->args.size() != (bytes ? 1u : 2u) || physical->args.front()->kind != K::Integer)
         reject(loc, "stack storage requires a fixed array length or buffer capacity");
@@ -38,7 +38,7 @@ Value Emitter::stackArray(const RuntimeNode& node, const Values& evaluated) {
     auto* cell = layout->getElementType();
     const auto count = layout->getNumElements();
     auto* length = b.getInt64(count);
-    const bool bytes = buffer(physical);
+    const bool bytes = resourceBuffer(physical);
     const bool tuple = node->module == "ebi_array" && node->text == "from_tuple";
     const bool fill = node->module == "ebi_array" && node->text == "fill";
     if (!node->stack || !runtimeContext || inGuard ||

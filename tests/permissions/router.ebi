@@ -1,0 +1,80 @@
+-module(router).
+-export_ebi([apply_one/2, optional/2, repeat/1, skip/1, route/3, together/3, relay/4, dispatch/1,
+              choose/1, forward/1, inspect/1, dispatch_data/3]).
+-type action(A) :: {left, fun((A) -> u32())} | {right, fun((A) -> u32())}.
+
+-spec apply_one(A, action(A)) -> u32().
+apply_one(X, {left, F}) -> F(X);
+apply_one(X, {right, G}) -> G(X).
+
+-spec optional(A, none | {some, fun((A) -> u32())}) -> u32().
+optional(X, {some, F}) -> F(X);
+optional(_, none) -> 9.
+
+-type callback() :: {one, once(fun(() -> u32()))} | {two, fun(() -> u32())}.
+
+-spec repeat(callback()) -> u32().
+repeat({one, F}) -> F();
+repeat({two, G}) -> G(), G().
+
+-spec skip(callback()) -> u32().
+skip({one, F}) -> F();
+skip({two, _}) -> 3.
+
+-type choice(A) :: {read, A} | {take, A}.
+
+-spec route(choice(A), fun((A) -> u32()), fun((A) -> u32())) -> u32().
+route({read, X}, F, _) -> F(X);
+route({take, Y}, _, G) -> G(Y).
+
+-spec relay(choice(A), fun((A) -> u32()), fun((A) -> u32()), boolean()) -> u32().
+relay(X, F, G, true) -> relay(X, F, G, false);
+relay(X, F, G, false) -> route(X, F, G).
+
+-spec together({A,A}, fun((A) -> u32()), fun((A) -> u32())) -> u32().
+together({X,Y}, F, G) ->
+    {Second, First} = {Y, X},
+    _ = G(Second),
+    F(First).
+
+-type reader() :: fun(() -> u32()).
+
+-spec visit({use, borrow(reader())} | unique({give, reader()})) -> u32().
+visit({use, F}) -> F();
+visit({give, G}) -> G().
+
+-spec dispatch({give, reader()} | {use, reader()}) -> u32().
+dispatch(X) -> visit(X).
+
+-type pair(A) :: {normal,A} | {reverse,A}.
+-type mode() :: {read,reader()} | {pass,reader()}.
+-spec choose({normal, {read,borrow(reader())} | {pass,unique(reader())}} |
+             {reverse, {read,unique(reader())} | {pass,borrow(reader())}}) -> u32().
+choose({normal,{read,F}}) -> F();
+choose({normal,{pass,F}}) -> F();
+choose({reverse,{read,F}}) -> F();
+choose({reverse,{pass,F}}) -> F().
+
+-spec forward(pair(mode())) -> u32().
+forward(X) -> again(X).
+
+-spec again(pair(mode())) -> u32().
+again(X) -> last(X).
+
+-spec last(pair(mode())) -> u32().
+last(X) -> choose(X).
+
+-spec inspect({watch | peek, borrow(reader())} | unique({give, reader()})) -> u32().
+inspect({watch, F}) -> F();
+inspect({peek, F}) -> F();
+inspect({give, F}) -> F().
+
+-type route(A) :: {peek,A} | {watch,A} | {give,A}.
+
+-spec dispatch_data(route(A), fun((A) -> u32()), fun((A) -> u32())) -> u32().
+dispatch_data(X, R, G) -> visit_data(X, R, G).
+
+-spec visit_data(route(A), fun((A) -> u32()), fun((A) -> u32())) -> u32().
+visit_data({peek,C}, R, _) -> R(C);
+visit_data({watch,C}, R, _) -> R(C);
+visit_data({give,C}, _, G) -> G(C).

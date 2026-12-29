@@ -4,6 +4,7 @@
 #include "integer_domain.hpp"
 #include "lower.hpp"
 #include "native_image.hpp"
+#include "resource_specialization.hpp"
 #include "sequence_plan.hpp"
 #include "variant_abi.hpp"
 #include "variant_audit.hpp"
@@ -12,16 +13,18 @@
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/IR/IRBuilder.h>
 
+#include <algorithm>
+
 namespace ebi::aot {
 using V = llvm::Value;
 using T = llvm::Type;
 using Block = llvm::BasicBlock;
 using KeyedFunction = std::pair<std::string, Key>;
-bool inlineCallbackBody(const RuntimeFunction& function);
 bool listLookupBody(const std::string& module, const RuntimeFunction& function);
 bool indexedVector(const Ty& type);
 std::optional<uint64_t> vectorExtent(const Ty& type, const Loc& loc);
-bool supportsPendingBuffer(const FunctionContract& contract, bool tagged);
+bool supportsPendingOwners(const RuntimeFunction& function, bool handle = false,
+                           bool tagged = false);
 struct LocalClosure;
 
 struct Value {
@@ -60,6 +63,11 @@ struct Value {
     Ty type;
     std::vector<Value> fields;
     V* offset{};
+    // A finite choice of local targets has an SSA index in data and
+    // static environments in fields. No code pointer is materialized.
+    bool callbackChoice() const { return kind == Callback && data; }
+    bool resourceCallback() const;
+    bool consumingCallback() const;
     const TargetFunction* callback{};
     Ty logical;
     // An unchanged private variant may reuse its original bits. For
@@ -81,6 +89,9 @@ struct Value {
     // type or an unchecked host declaration does not establish membership.
     Ty integerFacts;
     Ty imageType;
+    // A handle column synthesized for a missing alternative has no
+    // acquisition. Only the tag check can make this column unreachable.
+    bool inactiveHandle{};
     static Value bufferView(V* handle, V* start, V* size, bool writable) {
         Value result{BufferView, handle, false, size, {}, {}, start};
         result.writableBytes = writable;
@@ -114,6 +125,8 @@ struct JoinEdges {
     JoinEdges(const std::vector<Block*>& from) : blocks(from) {}
     explicit JoinEdges(llvm::ArrayRef<V*> selected) : predicates(selected) {}
     size_t size() const { return blocks.size() + predicates.size(); }
+    V* merge(llvm::IRBuilder<>& builder, T* format, const char* name,
+             llvm::function_ref<V*(size_t)> incoming) const;
 };
 
 struct Env {
@@ -129,6 +142,11 @@ using OnSuccess = llvm::function_ref<void(const Value&, Env&)>;
 struct LocalClosure {
     RuntimeNode source;
     std::map<unsigned, Value> captures;
+    const FunctionContract* contract{};
+    bool resources{}, consuming{};
+    // Bindings and projections into the static environment. Only the
+    // owned handle values participate in transfer and cleanup.
+    std::vector<std::pair<unsigned, std::vector<size_t>>> owned;
 };
 
 struct Definition {
@@ -155,6 +173,13 @@ struct Owner {
     V* acquired;
     V* slot{};
     size_t afterDepth{};
+    unsigned origin{};
+    // A join can give one incoming handle a second SSA name on only
+    // some edges. Each such holder has a disjoint acquisition predicate.
+    std::vector<V*> aliases;
+    bool names(V* value) const {
+        return identity == value || std::ranges::contains(aliases, value);
+    }
     bool operator==(const Owner&) const = default;
 };
 
@@ -164,6 +189,31 @@ struct NormalJoin {
     std::vector<Owner> owners;
     std::vector<Block*> exits;
     Values results;
+    std::vector<std::vector<Owner>> closurePaths;
+};
+
+// Cleanup prevents a jump but preserves the source tail position. Only
+// an actual value use in an enclosing application breaks that path.
+enum class ReturnPath { Value, Direct, Cleanup };
+
+// Exception paths can be emitted deep inside a specialized callback.
+// Its caller's handler or after clause still belongs to the expansion
+// that established it, including its lexical transfer contract.
+struct ExpansionContext {
+    bool tupleScope{};
+    ReturnPath returns{ReturnPath::Direct};
+    ReturnPath through(const RuntimeNode& node, bool cleanup = false) const {
+        if (!node->tail || returns == ReturnPath::Value)
+            return ReturnPath::Value;
+        return cleanup ? ReturnPath::Cleanup : returns;
+    }
+    const FunctionContract* contract{};
+    RuntimeNode site;
+    std::vector<unsigned> path;
+    // Nested continuations may share a concrete bind/2. Re-entering the
+    // same checked site with the same target closes a static cycle.
+    std::set<std::pair<KeyedFunction, unsigned>> expanding;
+    std::set<const RuntimeExpr*> applying;
 };
 
 // While the body runs, cleanup and its lexical bindings are active. While
@@ -185,6 +235,7 @@ struct AfterScope {
     RuntimeNode source;
     bool discarded{};
     std::optional<NormalJoin> join;
+    ExpansionContext context;
 };
 
 struct Reduction {
@@ -210,17 +261,48 @@ class Emitter {
     llvm::json::Array processCalls;
     V* runtimeContext{};
     std::vector<Owner> owners;
+    // A transient SSA use ties a transfer to the precise input, checked
+    // recipient and operand. All witnesses are erased before optimization.
+    struct Handoff {
+        llvm::FreezeInst* marker;
+        V* input;
+        Loc loc;
+        std::string target;
+        unsigned operand;
+        llvm::PHINode* loop;
+    };
+    struct Acquisition {
+        Loc loc;
+        unsigned valueId;
+    };
+    std::vector<Acquisition> acquisitions;
+    std::vector<Handoff> handoffs;
+    llvm::json::Array handoffReport;
+    void noteHandoff(const Owner& owner, const Loc& loc, unsigned valueId, std::string_view kind,
+                     std::string_view target, unsigned operand, const std::string& path = {});
+    void checkBinding(const RuntimeNode& pat, const Value& input, const Value& bound,
+                      const std::string& path = {});
+    void eraseHandoffs();
     std::vector<ResultRead> resultReads;
+    std::vector<llvm::Instruction*> localChoices;
+    void finishLocalChoices();
     std::vector<AfterScope> afterScopes;
     std::map<KeyedFunction, Definition> definitions;
     std::map<KeyedFunction, const RuntimeFunction*> inlineBodies;
     std::set<KeyedFunction> tupleBodies;
-    bool tupleScope{};
-    std::set<KeyedFunction> expanding;
-    std::set<const RuntimeExpr*> applying;
-    bool specialized() const { return !expanding.empty() || !applying.empty(); }
-    bool callbackTail{true};
-    RuntimeNode specializationSite;
+    ExpansionContext specialization;
+    bool specialized() const {
+        return !specialization.expanding.empty() || !specialization.applying.empty();
+    }
+    const FunctionContract* activeContract() const {
+        return specialization.contract ? specialization.contract : current->source.contract.get();
+    }
+    void specializeHandoff(const Value& value, const RuntimeNode& site, const std::string& target,
+                           unsigned argument, size_t first = 0, const std::string& path = {},
+                           V* condition = nullptr);
+    bool specializeArgument(const Value& input, const Ty& formal, const RuntimeNode& call,
+                            const std::string& target, size_t index,
+                            const FunctionContract* contract, ArgumentPaths& supplied);
     unsigned retainedInstances{}, specializedCalls{}, variantPacks{}, variantUnpacks{};
     llvm::json::Array binds;
     struct TailEdge {
@@ -228,6 +310,7 @@ class Emitter {
         Loc loc;
         llvm::CallInst* transfer{};
         size_t operation{};
+        bool retainsOwners{};
     };
     std::map<llvm::Function*, std::vector<TailEdge>> tailEdges;
     StackPlans stackPlans;
@@ -249,6 +332,7 @@ class Emitter {
     Definition* current{};
     Block* head{};
     bool inGuard{};
+    bool matchingOnlyClause{};
     std::vector<llvm::PHINode*> loopArgs;
     llvm::json::Array reports;
     llvm::json::Array operations;
@@ -266,13 +350,14 @@ class Emitter {
     void propagate(V* status, bool tagged, bool runtimeOnly = false);
     void failBlock(Block* failure, V* status);
     void release(const Owner& owner);
+    void releaseLocals(size_t first, const Value& result);
     void unwind();
     void stop(V* status);
     void discard(const RuntimeNode& node, const Value& result);
-    void acquire(const Value& value, V* acquired, V* slot = nullptr);
-    void transfer(const Value& value, const Loc& loc);
-    static bool buffer(const Ty& type);
-    static bool handle(const Ty& type);
+    void acquire(const Value& value, V* acquired, V* slot = nullptr,
+                 const RuntimeExpr* site = nullptr);
+    V* transfer(const Value& value, const Loc& loc, V* physical, std::string target,
+                unsigned operand, unsigned valueId = 0, llvm::PHINode* loop = nullptr);
     static bool takes(const Ty& raw);
     V* runtimeCall(llvm::StringRef name, llvm::ArrayRef<V*> args);
     V* processError(V* status);
@@ -348,8 +433,6 @@ class Emitter {
 
     static bool view(const Ty& type);
     static bool booleanType(const Ty& type);
-    static bool statusUnion(const Ty& type);
-    static bool record(const Ty& type);
     struct NumericLayout {
         llvm::StructType* slot;
         T* integer;
@@ -420,7 +503,11 @@ class Emitter {
     Value tupleArgument(Value value, const Ty& type, const Loc& loc);
     Normal selectClauses(const RuntimeClauses& clauses, const Values& inputs, Env& env,
                          const std::vector<BindingMerge>& merges, const Ty& type, const Loc& loc,
-                         Status miss = FunctionClause);
+                         Status miss = FunctionClause, std::optional<size_t> before = {},
+                         unsigned control = 0);
+    void joinOwners(const std::vector<Owner>& incoming,
+                    const std::vector<std::vector<Owner>>& paths, const std::vector<Block*>& exits,
+                    const Value& result, const Loc& loc);
     bool emitStatement(const RuntimeNode& node, Env& env);
     Normal blockValue(const RuntimeNodes& body, Env& env);
     void sequence(const RuntimeNodes& body, Env& env);
@@ -456,7 +543,13 @@ class Emitter {
     Normal listLookup(const RuntimeNode& node, Env& env);
     std::optional<Value> emitCallback(const RuntimeNode& node, Env& env, bool terminal);
     Normal callback(const RuntimeNode& node, Env& env) { return emitCallback(node, env, false); }
-    Normal applyClosure(const LocalClosure& closure, const RuntimeNode& node, Env& env, bool tail);
+    void closureFields(Value& value);
+    void captureFields(LocalClosure& closure);
+    Value joinClosures(const Values& values, JoinEdges exits, const Loc& loc);
+    Normal applyChoice(const Value& receiver, const RuntimeNode& node, const Values& inputs,
+                       bool tail, bool terminal);
+    Normal applyClosure(const Value& receiver, const RuntimeNode& node, const Values& inputs,
+                        bool tail, bool terminal);
     void prepareCallback(const Values& inputs, bool tail, const Loc& loc);
     // An empty result means the call has already transferred control.
     std::optional<Value> directCall(const RuntimeNode& node, const Definition& callee, Env& env,
@@ -466,8 +559,13 @@ class Emitter {
     bool compatibleTail(const Definition& callee);
     bool forwardTail(const RuntimeNode& node, const Definition& callee, std::vector<V*>& args,
                      V* dest);
-    std::optional<std::vector<V*>> arguments(const RuntimeNode& node, const Definition& target,
-                                             Env& env, V** resultSlot = nullptr);
+    enum class CallSite { Loop, Ordinary, Terminal, Waiting };
+    struct PreparedCall {
+        std::vector<V*> values;
+        V* resultSlot{};
+    };
+    std::optional<PreparedCall> arguments(const RuntimeNode& node, const Definition& target,
+                                          Env& env, CallSite site);
     void reportOperation(const RuntimeNode& node, bool tail);
     const Definition& target(const RuntimeNode& node, bool resumable = false) const;
     void finish(const Value& value, const Loc& loc);

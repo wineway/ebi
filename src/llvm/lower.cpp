@@ -4,6 +4,7 @@
 #include "ebi/layout.hpp"
 #include "ebi/updates.hpp"
 #include "continuation.hpp"
+#include "resource_specialization.hpp"
 #include "wait_callbacks.hpp"
 
 #include <llvm/ADT/StringExtras.h>
@@ -21,7 +22,7 @@ bool Emitter::booleanType(const Ty& type) {
 
 // Preserve the established status ABI for Result and commands. Other
 // closed unions use the private scalar representation when available.
-bool Emitter::statusUnion(const Ty& type) {
+bool statusUnion(const Ty& type) {
     if (type->kind != K::Union)
         return false;
     unsigned successes{};
@@ -127,14 +128,14 @@ bool Emitter::view(const Ty& type) {
                                    (type->name == "slice" || type->name == "array"));
 }
 
-bool Emitter::record(const Ty& type) {
+bool record(const Ty& type) {
     return type->kind == K::Product && type->name.starts_with('#');
 }
 
 T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
     if (processes && type->kind == K::Pid)
         return b.getInt64Ty();
-    if (contextual && handle(type))
+    if (contextual && resourceHandle(type))
         return b.getInt64Ty();
     if (contextual && type->kind == K::Binary)
         return llvm::StructType::get(context, {b.getPtrTy(), b.getInt64Ty()});
@@ -223,7 +224,7 @@ Value Emitter::unpack(const Ty& type, V* scalar, V* length, const Loc& loc) {
         return {Value::Bool, b.CreateTrunc(scalar, b.getInt1Ty())};
     if (type->kind == K::Literal || type->kind == K::Atom)
         return {Value::Atom, scalar};
-    if (contextual && handle(type))
+    if (contextual && resourceHandle(type))
         return {heapCell(type) ? Value::Cell : Value::Buffer, scalar, false, nullptr, type};
     if (view(type) || (contextual && type->kind == K::Binary)) {
         if (!length) {
@@ -280,7 +281,7 @@ V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
         return value.data;
     if (value.kind == Value::Cell && heapCell(type) && equal(value.type, type))
         return value.data;
-    if (value.kind == Value::Buffer && buffer(type))
+    if (value.kind == Value::Buffer && resourceBuffer(type))
         return value.data;
     if ((value.kind == Value::View && view(type)) ||
         (value.kind == Value::Bytes && type->kind == K::Binary)) {
@@ -430,7 +431,7 @@ llvm::json::Object Emitter::describe(const Ty& input, const Loc& loc) {
     } else if (type->kind == K::Binary) {
         info["passing"] = "byte pointer and count";
         info["stride"] = 1;
-    } else if (handle(type)) {
+    } else if (resourceHandle(type)) {
         if (heapCell(type))
             info["cell"] = describeImage(imageLayout(type->args.front(), loc, ImageUse::Cell), loc);
         info["passing"] = "opaque handle";
@@ -508,13 +509,26 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
                                    {"origin", event.source},
                                    {"evidence", "checked source event"}});
         }
-        if (!c.argumentCleanups.empty() || !c.boundCleanups.empty() ||
-            (!c.pendingCleanups.empty() &&
-             (callerSlot || !buffer(payload) || !supportsPendingBuffer(c, tagged))))
+        // An unnamed handle returned by an inner call is already held in
+        // owners. Every failure in a later operand or entry check unwinds
+        // it, and arguments() commits the handoff immediately before entry.
+        bool unsupportedOperand = std::ranges::any_of(c.argumentCleanups, [](const auto& entry) {
+            // A tagged or tuple argument can carry several owners.
+            // Each has an SSA handle and its own acquisition condition.
+            return std::ranges::any_of(entry.second, [](const Cleanup& plan) {
+                return !plan.existing.empty() || !plan.forwarded.empty() || !plan.binding.empty();
+            });
+        });
+        bool handle = !callerSlot && resourceHandle(payload);
+        if (unsupportedOperand || !supportsPublishedOwners(function) ||
+            !supportsPendingOwners(function, handle, tagged))
             reject(loc, "nested resource scopes need pending-cleanup support");
+        // Named selections retain their acquisitions in the scope's
+        // conditional owner list. An immediate discard would also drop
+        // the existing alternative unless it can exclude that edge.
         for (const auto& [_, plans] : c.cleanups)
             for (const auto& plan : plans)
-                if (!plan.existing.empty())
+                if (plan.immediate && !plan.existing.empty())
                     reject(loc, "conditional ownership requires an alias-aware cleanup");
         if (function.exported &&
             (resourceType(function.output) || std::ranges::any_of(function.inputs, resourceType)))
@@ -554,7 +568,7 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
         bool local = !stackPlans.empty() && !boundary && raw->kind == K::Name &&
                      raw->name == "local" && (type->kind == K::Product || view(type));
         if (raw->kind == K::Name && raw != type && raw->name != "borrow" && !local &&
-            !(contextual && handle(type) && (takes(raw) || raw->name == "borrow_mut")))
+            !(contextual && resourceHandle(type) && (takes(raw) || raw->name == "borrow_mut")))
             reject(loc, "cannot honor " + show(raw) + " in the prototype");
         auto& layout = argumentLayouts.emplace_back();
         if (internal && !local && !modeType(raw))
@@ -598,8 +612,8 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
     if (function.contract && function.contract->directForward) {
         // Keep a distinct machine-code body to audit, including private
         // functions which the optimizer would otherwise specialize away.
-        if (function.exported || !handle(payload) ||
-            !std::ranges::all_of(function.inputs, [](auto& t) { return handle(base(t)); }))
+        if (function.exported || !resourceHandle(payload) ||
+            !std::ranges::all_of(function.inputs, [](auto& t) { return resourceHandle(base(t)); }))
             reject(loc, "direct handoff verification requires checked handle parameters");
     }
     if (function.contract &&
@@ -626,7 +640,7 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
     resultInfo["passing"] = "caller-owned result slot";
     if (callerSlot)
         resultInfo["region"] = "caller stack";
-    else if (handle(payload))
+    else if (resourceHandle(payload))
         resultInfo["ownership"] = "transferred";
     if (payload->kind == K::Binary)
         resultInfo["release"] = "ebi_rt_v1_release_binary";
@@ -796,7 +810,7 @@ void Emitter::loop(const Reduction* proof, const Values& initial) {
         if (active && active->index == inputs.size() && data->getType()->getIntegerBitWidth() > 64)
             data = b.CreateTrunc(data, b.getInt64Ty());
         inputs.push_back(unpack(type, data, length, fn.loc));
-        if (buffer(type) && modeType(arg) && (arg->name == "borrow_mut" || takes(arg)))
+        if (resourceBuffer(type) && modeType(arg) && (arg->name == "borrow_mut" || takes(arg)))
             inputs.back().writableBytes = true;
     }
     owners.clear();
@@ -834,8 +848,10 @@ llvm::json::Object Emitter::generate() {
         if (bytes)
             function->addFnAttr(llvm::Attribute::NoInline);
     finalizeTailCalls();
+    eraseHandoffs();
     for (const auto& read : resultReads)
         auditResultRead(read);
+    finishLocalChoices();
     llvm::json::Object reasons;
     for (const auto& [atom, number] : atoms)
         reasons[atom] = number;
@@ -863,6 +879,7 @@ llvm::json::Object Emitter::generate() {
         {"process_calls", std::move(processCalls)},
         {"operations", std::move(operations)},
         {"ownership", std::move(ownership)},
+        {"handoffs", std::move(handoffReport)},
         {"cells", std::move(cells)},
         {"stack_sites", std::move(stackSites)},
         {"receives", std::move(waits)},

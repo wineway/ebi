@@ -29,9 +29,10 @@ bool alternative(const Ty& t, std::string_view tag) {
 // Check the resolved arms as well as the constructor recorded on the alias.
 enum class Carrier { Option, Result };
 Carrier carrier(const Alias& alias, const Ty& t, const Ty& value) {
-    if (!t || !t->application || t->application->module != alias.module ||
-        t->application->name != alias.key.first || t->application->args.size() != 1 ||
-        !equal(t->application->args.front(), value) || t->kind != K::Union || t->args.size() != 2)
+    if (!t || !t->origins.selected || t->origins.selected->module != alias.module ||
+        t->origins.selected->name != alias.key.first || t->origins.selected->args.size() != 1 ||
+        !equal(t->origins.selected->args.front(), value) || t->kind != K::Union ||
+        t->args.size() != 2)
         invalid(alias.loc, "expected the selected unary constructor " + label(alias.key));
     auto ok = t->args[0], other = t->args[1];
     if (!alternative(ok, "ok"))
@@ -96,9 +97,9 @@ struct Implementation {
         };
         auto fn = bind.sig->inputs[1];
         if (fn->kind != K::Fun || fn->args.size() != 2 || fn->args[0]->kind != K::Var ||
-            !fn->args[1]->application || fn->args[1]->application->args.size() != 1)
+            !fn->args[1]->origins.selected || fn->args[1]->origins.selected->args.size() != 1)
             invalid(bind.loc, "expected a unary generic callback");
-        auto a = fn->args[0], b = fn->args[1]->application->args[0];
+        auto a = fn->args[0], b = fn->args[1]->origins.selected->args[0];
         if (b->kind != K::Var || equal(a, b) || !application(bind.sig->inputs[0], a) ||
             !application(fn->args[1], b) || !application(bind.sig->output, b))
             invalid(bind.loc, "expected bind(M(A), fun((A) -> M(B))) -> M(B)");

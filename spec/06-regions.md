@@ -139,6 +139,8 @@ A chain of true tail calls must have a bound on native stack space, process stac
 
 Tail position passes through the final expression of a block and the selected bodies of a terminal `case`, `if` or `receive`. In a terminal `andalso` or `orelse`, the selected right operand supplies the result directly. The left operand must return for the short-circuit decision. In a terminal `try` without `after`, a selected `of` body or a selected handler runs outside its own catch scope. It can transfer directly when it has no other pending continuation. An argument, a guard, a protected call with an active handler and a call whose result is still needed for cleanup retain their continuations.
 
+When a final call such as `read(C)` borrows a cell or buffer that the caller owns, keep that owner alive through the call. A checked synchronous call can return for cleanup just as in `V = read(C), V` if the borrow cannot escape and the call edge lies outside every recursive cycle. This includes checking paths back through ordinary calls and resolved callbacks. On success, a returned error or an exception, discharge each outstanding obligation once in the same order as for the explicit binding. This rule grants no extension of region or result slot lifetimes.
+
 Evaluate the arguments once in source order. On a loop backedge the new parameters take effect together. In `f(N-1, R, flip(L))`, reusing storage for the next tuple must preserve the old values of both `L` and `R` through argument evaluation and transfer.
 
 For example, the recursive calls below reuse the same result destination. A failed argument evaluation must unwind the current call without entering the next one.

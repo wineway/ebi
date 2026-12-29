@@ -34,8 +34,8 @@ bool localHere(Ty t) {
 bool supports(const Ty& t, std::string_view capability, bool* inherited = nullptr);
 
 // Permissions are selected at the formal parameter, including nested fields.
-// The allocation expression may be unique, but an unannotated A still means
-// a read-only argument. An explicit function type has its own fixed contract.
+// The caller's mode alone cannot set the payload's access requirement.
+// Infer that requirement from use, preserving explicit callback contracts.
 Ty dataType(const Ty& t) {
     if (t->kind == K::Fun || t->kind == K::Pi)
         return t;
@@ -58,7 +58,7 @@ Ty dataType(const Ty& t) {
     // A borrowed buffer and an owned buffer contribute distinct restrictions
     // at the call. Once these are checked, both supply the same data type to
     // the instance. Preserve named layouts and proof-bearing alternatives.
-    if (t->kind == K::Union && !t->application && !t->layout && !dependent(t))
+    if (t->kind == K::Union && !t->origins && !t->layout && !dependent(t))
         return unionOf(std::move(fields), t->loc);
     return withArgs(t, std::move(fields));
 }

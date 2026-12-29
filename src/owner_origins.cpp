@@ -1,4 +1,5 @@
 #include "owner_origins.hpp"
+#include "projections.hpp"
 
 #include "contract_types.hpp"
 
@@ -6,31 +7,31 @@
 #include <deque>
 
 namespace ebi {
-namespace {
-// The actual argument may have a more precise tag than the declaration.
-bool overlaps(const Path& left, const Path& right) {
-    return std::ranges::equal(left, right, [](const Projection& a, const Projection& b) {
-        return a.field == b.field && a.arity == b.arity && (!a.tag || !b.tag || a.tag == b.tag);
-    });
-}
-
-std::string position(const Path& path) {
+std::string ownerPosition(const Path& path) {
     std::string text;
     for (const auto& step : path) {
         text += "." + std::to_string(step.field + 1) + "/" + std::to_string(step.arity);
-        if (step.tag)
-            text += "[" + contractAtom(*step.tag) + "]";
+        if (!step.tags.empty()) {
+            text += "[";
+            for (auto it = step.tags.begin(); it != step.tags.end(); ++it) {
+                if (it != step.tags.begin())
+                    text += "|";
+                text += contractAtom(*it);
+            }
+            text += "]";
+        }
     }
     return text;
 }
 
+namespace {
 bool propagate(OwnerFlow& caller, const OwnerFlow::Call& call, const OwnerFlow& callee) {
     bool changed = false;
     for (const auto& result : call.results) {
         auto& into = caller.sources[result.identity];
         const auto before = into.size();
         for (const auto& returned : callee.results) {
-            if (!overlaps(result.path, returned.path))
+            if (!compatiblePaths(result.path, returned.path))
                 continue;
             auto sources = callee.sources.find(returned.identity);
             if (sources == callee.sources.end())
@@ -42,7 +43,7 @@ bool propagate(OwnerFlow& caller, const OwnerFlow::Call& call, const OwnerFlow& 
                 }
                 for (const auto& actual : call.arguments) {
                     if (actual.parameter != source.parameter ||
-                        !overlaps(actual.field.path, source.path))
+                        !compatiblePaths(actual.field.path, source.path))
                         continue;
                     auto found = caller.sources.find(actual.field.identity);
                     if (found != caller.sources.end() && &found->second != &into)
@@ -95,9 +96,9 @@ void inferOwnerOrigins(OwnerFlows& flows) {
                 continue;
             for (const auto& source : found->second) {
                 auto origin = source.parameter ? "argument " + std::to_string(source.parameter) +
-                                                     position(source.path)
+                                                     ownerPosition(source.path)
                                                : source.operation;
-                flow.contract->ownerOrigins.insert("result" + position(result.path) + " from " +
+                flow.contract->ownerOrigins.insert("result" + ownerPosition(result.path) + " from " +
                                                    origin);
             }
         }

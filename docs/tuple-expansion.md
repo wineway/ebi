@@ -46,8 +46,9 @@ For example, if the expected result is `option:option({})`, an empty input calls
 Without context, `sequence:sequence({})` triggers `E_TUPLE_HEAD`.
 If the only type information is `tuple()`, the checker cannot determine the field count and reports `E_TUPLE_SHAPE`.
 
-Ordinary Applicative inputs are read-only by default. To take ownership of the fields, use `applicative.ebi`
-to declare permissions explicitly for the argument of `pure/1`, both arguments of `ap/2`, and the inner callback.
+[Permission inference](../spec/07-functions-effects.md#permission-inference) checks how an implementation uses generic inputs.
+To require ownership at the interface, declare it explicitly in `applicative.ebi` for the argument of `pure/1`,
+both arguments of `ap/2` and the inner callback.
 
 ```erlang
 -module(applicative).

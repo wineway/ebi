@@ -13,9 +13,10 @@ add_test(NAME frontend COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/test.py" frontend "$<TARGET_FILE:ebi>")
 set_tests_properties(frontend PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 foreach(suite backend drops heap_updates maybe_names update_contracts initialization interfaces memory_replay
-        callbacks effects effect_resources effect_purity effect_interfaces origins tuples
+        callbacks callback_forwarding payload_permissions closure_permissions
+        effects effect_resources effect_purity effect_interfaces origins tuples
         frontend_contracts contracts module_contracts interface_encoding
-        aggregate_types llvm_aggregate_types records numbers
+        aggregate_types llvm_aggregate_types records record_partial_move monad_maybe numbers
         numeric_comparisons llvm_numeric_comparisons
         numeric_division llvm_numeric_division llvm_integer_division llvm_guards pattern_coverage llvm_patterns
         arrays slice_loans slice_intervals mutable_slices
@@ -40,6 +41,30 @@ if(EBI_ENABLE_RUNTIME)
         "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(llvm_module_contracts llvm_module_contracts.py "${CMAKE_CXX_COMPILER}"
         "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_record_partial_move llvm_record_partial_move.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_record_flow llvm_record_flow.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_record_paths llvm_record_paths.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_captures llvm_captures.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "$<TARGET_FILE:test_llvm_probe>"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_payload_permissions llvm_payload_permissions.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${EBI_OBJDUMP}"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_retry_field llvm_retry_field.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${EBI_OBJDUMP}"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_callback_timing llvm_callback_timing.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "${EBI_OBJDUMP}"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_monad_maybe llvm_monad_maybe.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${EBI_OBJDUMP}"
+        "${CMAKE_EXE_LINKER_FLAGS}")
+    ebi_test(llvm_handoffs llvm_handoffs.py "${CMAKE_CXX_COMPILER}"
+        "$<TARGET_FILE:ebi_runtime_faults>" "${EBI_SANITIZE}" "$<TARGET_FILE:test_llvm_probe>"
+        "${CMAKE_EXE_LINKER_FLAGS}")
     ebi_test(transfers transfers.py "$<TARGET_FILE:ebi_runtime>" "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
 endif()
 ebi_test(target_publication target_publication.py ${publication_probe})

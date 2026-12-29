@@ -3,6 +3,7 @@
 #include <llvm/Analysis/ValueTracking.h>
 
 #include <algorithm>
+#include <functional>
 #include <ranges>
 
 namespace ebi::aot {
@@ -38,6 +39,14 @@ bool Emitter::refinedResult(const Definition& callee) {
                subtype(from.members, to.members);
     };
     const auto& loc = callee.source.loc;
+    auto sameNumericCarrier = [&](const Ty& from, const Ty& to) {
+        if (!numericUnion(from) || !numericUnion(to) || !subtype(from, to))
+            return false;
+        const auto a = numericLayout(from, loc);
+        const auto target = numericLayout(to, loc);
+        return a.slot == target.slot && a.formats == target.formats &&
+               (!a.integers || (target.integers && sameCarrier(*a.integers, *target.integers)));
+    };
     auto fields = [&](this auto&& self, const Ty& from, const Ty& to) -> bool {
         if (from->usageLimit != UsageLimit::None || to->usageLimit != UsageLimit::None)
             return false;
@@ -49,14 +58,8 @@ bool Emitter::refinedResult(const Definition& callee) {
         }
         if (from->kind != to->kind)
             return false;
-        if (numericUnion(from) || numericUnion(to)) {
-            if (!numericUnion(from) || !numericUnion(to) || !subtype(from, to))
-                return false;
-            const auto a = numericLayout(from, loc);
-            const auto target = numericLayout(to, loc);
-            return a.slot == target.slot && a.formats == target.formats &&
-                   (!a.integers || (target.integers && sameCarrier(*a.integers, *target.integers)));
-        }
+        if (numericUnion(from) || numericUnion(to))
+            return sameNumericCarrier(from, to);
         if (from->kind == K::Literal || from->kind == K::Float || from->kind == K::Adt)
             return sameNativeType(from, to);
         // Compare declaration identity and the ordered children. A
@@ -135,10 +138,12 @@ bool Emitter::compatibleTail(const Definition& callee) {
 }
 
 void Emitter::loopBack(const RuntimeNode& tail, Env& env) {
-    auto prepared = arguments(tail, *current, env);
+    auto prepared = arguments(tail, *current, env, CallSite::Loop);
     if (!prepared)
         return;
-    auto& args = *prepared;
+    if (!owners.empty())
+        reject(tail->loc, "recursive tail call retains a borrowed native owner");
+    auto& args = prepared->values;
     if (args.size() != loopArgs.size())
         reject(tail->loc, "tail-call ABI mismatch");
     for (size_t i = 0; i < args.size(); ++i)
@@ -215,40 +220,44 @@ bool Emitter::forwardTail(const RuntimeNode& node, const Definition& callee, std
     return true;
 }
 
-// Returning adapters are legal off cycles. Compute the components once,
-// without a recursive compiler walk or a reachability search per adapter.
-void Emitter::finalizeTailCalls() {
-    using Function = llvm::Function*;
-    std::map<Function, std::vector<Function>> reverse;
-    for (const auto& [caller, edges] : tailEdges)
-        for (const auto& edge : edges)
-            reverse[edge.callee].push_back(caller);
+namespace {
+using NativeFunction = llvm::Function*;
+using Components = std::map<NativeFunction, NativeFunction>;
 
-    std::vector<Function> order;
-    std::set<Function> seen;
-    for (const auto& [root, _] : tailEdges) {
+// Both graphs need the same cycle test. Bound compiler stack use even for
+// deep call chains and avoid doing a reachability search for every adapter.
+template <class Graph, class Target>
+Components components(const Graph& graph, Target target) {
+    std::map<NativeFunction, std::vector<NativeFunction>> reverse;
+    for (const auto& [caller, edges] : graph)
+        for (const auto& edge : edges)
+            reverse[target(edge)].push_back(caller);
+
+    std::vector<NativeFunction> order;
+    std::set<NativeFunction> seen;
+    for (const auto& [root, _] : graph) {
         if (!seen.insert(root).second)
             continue;
-        std::vector<std::pair<Function, size_t>> pending{{root, 0}};
+        std::vector<std::pair<NativeFunction, size_t>> pending{{root, 0}};
         while (!pending.empty()) {
             auto& [fn, index] = pending.back();
-            auto it = tailEdges.find(fn);
-            if (it == tailEdges.end() || index == it->second.size()) {
+            auto it = graph.find(fn);
+            if (it == graph.end() || index == it->second.size()) {
                 order.push_back(fn);
                 pending.pop_back();
                 continue;
             }
-            auto callee = it->second[index++].callee;
+            auto callee = target(it->second[index++]);
             if (seen.insert(callee).second)
                 pending.emplace_back(callee, 0);
         }
     }
 
-    std::map<Function, Function> component;
+    Components component;
     for (auto root : std::views::reverse(order)) {
         if (!component.emplace(root, root).second)
             continue;
-        std::vector<Function> pending{root};
+        std::vector<NativeFunction> pending{root};
         while (!pending.empty()) {
             auto fn = pending.back();
             pending.pop_back();
@@ -258,6 +267,39 @@ void Emitter::finalizeTailCalls() {
         }
     }
 
+    return component;
+}
+
+// The full graph includes ordinary calls in resolved callbacks and expanded
+// bodies. A path back through one of them can retain a fresh owner per turn
+// even when the tail-only graph is acyclic.
+Components callComponents(llvm::Module& module) {
+    std::map<NativeFunction, std::vector<NativeFunction>> calls;
+    for (auto& caller : module)
+        for (auto& block : caller)
+            for (auto& instruction : block)
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+                    if (auto* callee = call->getCalledFunction();
+                        callee && !callee->isDeclaration())
+                        calls[&caller].push_back(callee);
+    return components(calls, std::identity{});
+}
+} // namespace
+
+void Emitter::finalizeTailCalls() {
+    // Diagnose retained loans first. Otherwise an unrelated ABI mismatch
+    // on the return path could hide the reason a tail jump is impossible.
+    std::optional<Components> calls;
+    for (const auto& [caller, edges] : tailEdges)
+        for (const auto& edge : edges)
+            if (edge.retainsOwners) {
+                if (!calls)
+                    calls = callComponents(output);
+                if (calls->at(caller) == calls->at(edge.callee))
+                    reject(edge.loc, "recursive tail call retains a borrowed native owner");
+            }
+
+    const auto component = components(tailEdges, [](const TailEdge& edge) { return edge.callee; });
     for (const auto& [caller, edges] : tailEdges) {
         for (const auto& edge : edges) {
             const bool recursive = component.at(caller) == component.at(edge.callee);

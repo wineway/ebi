@@ -37,6 +37,24 @@ void domains() {
            "overlapping payloads selected by order");
     const auto open = tuple({ty(K::Var, "A")});
     expect(variantAlternative(open) && !variantShape(open), "open template became a closed shape");
+    // A named and an unnamed producer are indistinguishable at run time.
+    // Substitution and erasure must retain the name without selecting it.
+    const auto head = ty(K::Hkt, "entry", {open->args[1]}, "left");
+    const auto named = withOrigins(open, {head});
+    const auto other = ty(K::Hkt, "entry", {binary->args[1]}, "right");
+    for (const auto& input : {unionOf({open, named}), unionOf({named, open})}) {
+        const auto mixed = substitute(input, {{"A", binary->args[1]}});
+        const auto view = variantShape(mixed);
+        expect(view && !view->origins.selected && view->origins.possible.size() == 1 &&
+                   equal(view->origins.possible.front(), withArgs(head, {binary->args[1]})) &&
+                   equal(mixed, binary),
+               "a partial constructor origin changed the domain or became a receiver");
+        const auto joined = variantShape(unionOf({mixed, withOrigins(binary, {other}), mixed}));
+        expect(joined && !joined->origins.selected && joined->origins.possible.size() == 2 &&
+                   joined->origins.possible[0]->module == "left" &&
+                   joined->origins.possible[1]->module == "right",
+               "a later join forgot or duplicated an origin");
+    }
     auto native = withLayout(binary, std::make_shared<const LayoutSpec>());
     auto record = ty(K::Product, "#item", binary->args);
     for (auto invalid : {ty(K::Any), ty(K::Atom), ty(K::Product, {}, {ty(K::Atom)}),
@@ -89,15 +107,16 @@ void aliases(const fs::path& dir) {
     expect(equal(first.output, second.output), "fixture constructors should be structurally equal");
     const auto& l = annotation(first.clauses[0].body[0], VariantOp::Construct);
     const auto& r = annotation(second.clauses[0].body[0], VariantOp::Construct);
-    expect(l.shape.application && r.shape.application &&
-               l.shape.application->module == "shape_left" &&
-               r.shape.application->module == "shape_right" && l.alternative == 1 &&
+    expect(l.shape.origins.selected && r.shape.origins.selected &&
+               l.shape.origins.selected->module == "shape_left" &&
+               r.shape.origins.selected->module == "shape_right" && l.alternative == 1 &&
                r.alternative == 1 && l.shape.alternatives.size() == 2 &&
                r.shape.alternatives.size() == 2,
            "producer lost the consumer's constructor identity");
     const auto& nested = lookup(runtime, "nested").clauses[0].body[0];
     const auto& payload = annotation(nested->args[1], VariantOp::Construct);
-    expect(payload.shape.application && equal(payload.shape.application, l.shape.application) &&
+    expect(payload.shape.origins.selected &&
+               equal(payload.shape.origins.selected, l.shape.origins.selected) &&
                payload.shape.alternatives.size() == 2,
            "nested constructor lost the enclosing arm's field domain");
     std::set<std::string> selected;
@@ -106,8 +125,8 @@ void aliases(const fs::path& dir) {
         for (const auto& f : module.functions) {
             if (f.requested) {
                 ++requests;
-                expect(f.instance &&
-                           annotation(f.clauses[0].body[0], VariantOp::Construct).shape.application,
+                expect(f.instance && annotation(f.clauses[0].body[0], VariantOp::Construct)
+                                         .shape.origins.selected,
                        "explicit specialization lost its constructor");
             }
             if (f.constructorBindings.contains("M")) {
@@ -123,16 +142,16 @@ void aliases(const fs::path& dir) {
     expect(selected == std::set<std::string>{"shape_left", "shape_right"},
            "same-layout Behaviour instances coalesced");
     const auto& joined = lookup(runtime, "joined").clauses[0].body[1];
-    const auto& heads = annotation(joined, VariantOp::Switch).shape.application;
-    expect(heads && heads->kind == K::Union && heads->args.size() == 2 &&
-               equal(heads->args[0], l.shape.application) &&
-               equal(heads->args[1], r.shape.application),
+    const auto& heads = annotation(joined, VariantOp::Switch).shape.origins;
+    expect(!heads.selected && heads.possible.size() == 2 &&
+               equal(heads.possible[0], l.shape.origins.selected) &&
+               equal(heads.possible[1], r.shape.origins.selected),
            "a join selected one of two different applications");
     const auto& producer = lookup(runtime, "alias").clauses[0].body[0]->args[1];
     for (const auto& branch : producer->clauses) {
         const auto& construct = annotation(branch.body[0], VariantOp::Construct);
-        expect(construct.shape.application &&
-                   equal(construct.shape.application, l.shape.application),
+        expect(construct.shape.origins.selected &&
+                   equal(construct.shape.origins.selected, l.shape.origins.selected),
                "consumer identity lost across an alias and a join");
     }
     const auto& result = lookup(runtime, "result");
@@ -179,7 +198,7 @@ void aliases(const fs::path& dir) {
            "pre-bound payload mismatch was treated as a complete success arm");
     for (const auto name : {"left_first", "right_first"}) {
         const auto& value = lookup(runtime, name).clauses[0].body[0]->args[1];
-        expect(!annotation(value, VariantOp::Construct).shape.application,
+        expect(!annotation(value, VariantOp::Construct).shape.origins.selected,
                "conflicting consumers selected a constructor by visit order");
     }
 }

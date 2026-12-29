@@ -333,6 +333,21 @@ go(Which) ->
         nested = re.sub(r"\{(\w+:pure\(1\))\}", r"{option:pure(\1)}", nested)
         reject("nested projected constructor ambiguity", nested, "E_HKT_MISMATCH",
                mentions=("option:option/1", "other:option/1"))
+    for result_type, call, error in (
+        ("integer()", "generic:keep(Pair)", "E_HKT_MISMATCH"),
+        ("{integer()}", "sequence({Pair})", "E_TUPLE_HEAD"),
+    ):
+        reject("anonymous path must not hide conflicting constructors", f"""-module(mixed_join).
+-spec sequence(ebi:tuple_map(M, Ts)) -> M(Ts) when M :: applicative().
+sequence(Xs) -> ebi:tuple_sequence(Xs).
+-spec go(a | b | c, none | {{some,integer()}}) -> option:option({result_type}).
+go(K,P) ->
+    Pair = case K of
+        a -> option:pure(1);
+        _ -> case K of b -> P; c -> other:pure(2) end
+    end,
+    {call}.
+""", error, mentions=("option:option/1", "other:option/1"))
     reject("tuple sequence preserves branch identity", """-module(joined_sequence).
 -spec sequence(ebi:tuple_map(M, Ts)) -> M(Ts) when M :: applicative().
 sequence(Xs) -> ebi:tuple_sequence(Xs).

@@ -1,0 +1,12 @@
+-module(journal).
+-behaviour(monad, [entry/1]).
+-export_ebi([pure/1, bind/2]).
+-export_type([entry/1]).
+-type entry(A) :: {note, u32(), A}.
+-spec pure(A) -> entry(A).
+pure(X) -> marks:event(6), {note, 8, X}.
+-spec bind(entry(A), fun((A) -> entry(B))) -> entry(B).
+bind({note,I,X},K) ->
+    marks:event(5),
+    {note,J,Y} = K(X),
+    {note,I div 2 + J div 2,Y}.

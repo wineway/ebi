@@ -28,11 +28,11 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
             reject(loc, "a waiting scalar result exceeds the continuation ABI");
     }
 
-    V* slot{};
-    auto prepared = arguments(call, callee, env, &slot);
+    auto prepared = arguments(call, callee, env, CallSite::Waiting);
     if (!prepared)
         return;
-    auto& args = *prepared;
+    auto& args = prepared->values;
+    auto* slot = prepared->resultSlot;
     auto* out = current->function->getArg(0);
     bool tail = call->tail && !match && rest.empty() && afterScopes.empty() && !current->tagged &&
                 callee.callerSlot() == current->callerSlot() &&

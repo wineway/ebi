@@ -71,6 +71,8 @@ Remove the final `write` in `assemble/0` and the compiler reports the gap `[2, 3
 
 ### Types and layout
 
+A library can [publish a checked template](../spec/04-numbers-layout.md) using `-export_ebi`. For example, the [typed cell helper](../tests/record_moves/transform.ebi) needs no concrete sample in its own module. The interface retains the source and storage constraints of the reachable private helpers. A [client](../tests/record_moves/typed.ebi) supplies the concrete payload. Every instantiation checks the layout, ownership and proof obligations again before native emission.
+
 The compiler can infer `T` from an explicit result type such as `{ok, ebi_heap:cell(u8())} | {error, atom()}` or from an initial value that already has a machine representation. On its own, `heap:new(41)` leaves the width unspecified. A concrete payload can contain machine integers through 128 bits, machine floats, tuples, [native records](../tests/heap_updates/typed_sample.ebi), finite tagged alternatives, and fixed-length machine arrays. Generic aliases and functions retain storage constraints until specialization. A bare integer, a dynamic slice, a closure, a resource, or an unresolved parameter cannot supply a concrete cell layout.
 
 The compiler and runtime use a single [native layout](../spec/04-numbers-layout.md#cell-layout) for each instance. For example, declare a record with `-layout(sample, native).`. With `tag :: u8()` and `count :: u32()` at offsets 0 and 4, the record costs 8 bytes against the quota. Reads and writes transfer only the meaningful fields, and value comparisons ignore padding. The same rules apply recursively. A tagged sum stores an ordinal and the active fields of its constructor. A fixed array stores its elements inline. Loading or taking an array yields a snapshot independent of the original backing storage. Rebuild the provider and its consumers together after any change to the layout contract.
@@ -88,7 +90,9 @@ The [checked interface](interfaces.md#comparing-a-contract-across-modules) recor
 
 The [suspension examples](../tests/placement/cell_waits.ebi) exercise both owners and snapshots. In `embedded/2`, the process keeps the handle and its cleanup flag while waiting. In `snapshots/2`, the original object has already been consumed when the process yields. Its two independent 20-byte snapshots occupy offsets 16 and 36 of a 64-byte process frame on Linux x86-64. In `tagged/2`, two alternatives start their first array at the same offset. A single snapshot and its discriminator survive the yield. The `snapshot_images` entries in the ABI report identify the defining reads, slots and array offsets. The runtime writes each snapshot directly to its slot and resumes using the same frame. Aliases share the image, and waiting adds no copy or heap charge. Cell images and sequence temporaries remain subject to the shared scratch space bound.
 
-When allocating or writing a native record, every reachable branch must use the same declaration. A record with the same name from another module or a hand-written tuple cannot stand in for it, even if field order, widths, and tags match. A read can project fields structurally, but reading a value does not give it a record identity. To [select a value before allocating](../tests/heap_updates/cell_select.ebi), use `case`, `if`, or conditional matching to compute a scalar or a record with a common layout. LLVM merges fields of the same declared record before performing the outer operation. Distinct record tags can instead form a [tagged union](variants.md#passing-a-tagged-value-to-native-code). A shared projection selects from the active record. Writing the whole union requires a cell declared for that union. The native target rejects the merge if the branches leave different cleanup obligations.
+When allocating or writing a native record, every reachable branch must use the same declaration. A record with the same name from another module or a hand-written tuple cannot stand in for it, even if field order, widths, and tags match. A read can project fields structurally, but reading a value does not give it a record identity. To [select a value before allocating](../tests/heap_updates/cell_select.ebi), use `case`, `if`, or conditional matching to compute a scalar or a record with a common layout. LLVM merges fields of the same declared record before performing the outer operation. Distinct record tags can instead form a [tagged union](variants.md#passing-a-tagged-value-to-native-code). A shared projection selects from the active record. Writing the whole union requires a cell declared for that union. A join can retain distinct live owners on different paths. The native target rejects a join when it cannot determine the selected owner and its cleanup.
+
+A branch can also [select a cell](../tests/record_moves/paths.ebi) from the original record or from its replacement. Both paths must agree on the payload type. Check each operation against [the permissions on every path](../tests/record_partial_move.py). For example, joining an owner with a read-only borrow permits `load`. A `store` requires write access on both paths, and `take` requires ownership on both.
 
 A `cell` and a `buffer` draw on the same per-process quota for manual allocations. Exceeding the single-object limit takes precedence and returns `{error,system_limit}`. An insufficient remaining quota returns `{error,enomem}`. Evaluation of the initial value, including any side effects, precedes the allocation request. Failed initialization publishes no owner. A failure before commit preserves the previous value. An exception after commit leaves earlier writes in place. Implicit destruction counts as a separate `drop` effect.
 
@@ -96,12 +100,55 @@ A `cell` and a `buffer` draw on the same per-process quota for manual allocation
 
 - For an existing variable, `X = V` tests equality. Use `X := V` only in a sequence of statements in a function or a `maybe` block, with at least one statement following it. If the right-hand side throws, the new version never takes effect. You cannot update a binding captured from an outer scope.
 - In `C := replace(C, Next)` the checked call takes ownership of the old value and delivers a new owner. Old aliases become invalid. The compiler rejects `C := ebi_heap:store(C, Next)` because `store` returns `ok` and the original object still requires cleanup.
-- Use `P ?= E` only at the top level of a `maybe` block. On a mismatch, that block immediately returns the entire right-hand value. A successful match in the final position also preserves the entire right-hand value. Statements in the enclosing sequence continue normally. Exceptions propagate as usual. Support for `else` is pending.
+- The [record example](../examples/heap/record_move.ebi) uses `R := R#r{t = update(R#r.t)}` to pass one owned cell to `update/1`. The function takes the cell through a `unique` parameter and returns it after writing `42`. The earlier snapshot still holds `82`. After the call, `Old#r.other` remains readable while `Old#r.t`, `C` and the whole old record are invalid. See the [field and alias rules](../spec/05-ownership.md#updates).
+- A nested call like `R := R#r{t = g(f(R#r.t), late())}` protects the result of `f` until entry to `g`. If `late()` fails, the caller releases that result. Independent sibling cells keep their original owners. For a nested record, bind each intermediate projection before the update and rebuild in reverse order.
+- Use `P ?= E` only at the top level of a `maybe` block. In an ordinary block a mismatch immediately returns the entire right-hand value. A successful match in the final position also preserves the entire right-hand value. Statements in the enclosing sequence continue normally. Exceptions propagate as usual. Support for `else` is pending.
+- A [named Monad](../spec/02-types.md#conditional-match) changes the input to each matching step. `P ?= E` compares outer names, `P <- E` shadows them, and `R := R#r{t <- E}` installs the value delivered by the selected instance. A plain field in that block is installed directly. End the block with a result of the same constructor. A rejected pattern requires `fail/1` if the checker cannot prove success.
 - Repeated occurrences of a variable must have equal values at runtime. Generic parameters can stand for the same value, and a mismatch preserves the original type. When passing generic fields in a map, required constant keys match by name or numeric value. Unrelated fields and key order do not affect inference.
 - [Parentheses and unary signs](../tests/heap_updates/maybe_forms.ebi) can appear in the first item of a block. In `case N of _ -> maybe (N) end`, `maybe` is an ordinary call. In `case N of _ -> maybe (N) + 1 end end`, the inner expression is a block. If several parses are valid, the parser favors the ordinary call or operation at the first point where the parses differ. Whitespace has no effect. Use `'maybe'(N)` for an explicit call. The [message ordering example](../tests/heap_updates/maybe_order.ebi) shows how to distinguish forms that return the same value. The [names](../tests/heap_updates/maybe_names.ebi) in `#r.else`, `R#r.end`, and `m:after()` do not affect how the parser pairs block delimiters.
 - Compare the two forms in [`encode/1` and `encode_case/1`](../tests/heap_updates/bindings.ebi). With zero quota they return `{error,enomem}`. With sufficient quota they can write and freeze one byte. A two-byte input returns `{error,bounds}`, runs the destructor once, and restores the quota.
 
+## Run the record examples
+
+With the native compiler and runtime built above, these two commands build standalone executables. Each prints `42`. Open the corresponding `.before.ll`, `.ll` and `.allocation.json` files in the output directory to inspect the generated code and handoffs.
+
+```sh
+build/native/ebi build examples/heap/record_move.ebi -O2 --standalone \
+    --link-runtime build/native/src/runtime/libebi_runtime.a \
+    --emit-llvm --allocation-report -o build/record-move
+build/record-move/record_move.run
+
+build/native/ebi build examples/heap/record_retry.ebi examples/heap/step_result.ebi \
+    examples/laws/monad.ebi -O2 --standalone \
+    --link-runtime build/native/src/runtime/libebi_runtime.a \
+    --emit-llvm --allocation-report -o build/record-retry
+build/record-retry/record_retry.run
+```
+
+[`record_retry:run/2`](../examples/heap/record_retry.ebi) starts with two independent cells containing the same number. The only Monad input is the result of `attempt/2`, used by the field bind. Its named [`step_result`](../examples/heap/step_result.ebi) type also determines how to handle the earlier Boolean pattern.
+
+```erlang
+maybe
+    true ?= Enabled,
+    R := R#r{t <- attempt(R#r.t, true)},
+    save(R)
+end
+```
+
+| Input | Effect | Result |
+|---|---|---|
+| `false, 82` | `fail/1` runs before `attempt/2`. Both cells are dropped. | `{error, pattern_mismatch}` |
+| `true, 8` | The retry sees `5`. The error skips `save/1` and both cells are dropped. | `{error, exhausted}` |
+| `true, 42` | The first attempt succeeds. | `{ok, {42, 42}}` |
+| `true, 82` | The retry reads `42`. Only the target was written. | `{ok, {82, 42}}` |
+
+The caller retains `other` while `attempt/2` is running. On normal return, the continuation takes `other` at creation because `save/1` takes both cells. If `bind/2` skips the continuation, its stored cell still needs cleanup. On success `save/1` takes each cell exactly once and returns their values. See [closure capture rules](../spec/05-ownership.md#closure-captures) and the [retry test](../tests/llvm_retry_field.py) for call counts, exceptions and cleanup order.
+
+**Migrating an ordinary match.** In a block that only uses `?=`, a registered Monad input now selects its instance. `X ?= fetch()` matches the successful payload. To compare the full returned value, bind it with `=` or use `case`. A plain tuple that happens to contain `ok` has no registration. Use a statement for conditional matching or `t <- E` in a version update. The field spelling `t ?= E` is invalid.
+
 ## Native objects and reports
+
+For a cell or buffer handoff, follow `holder` from `acquired_at` through the `binding` rows to its receiving argument, result or consuming operation in `handoffs`. A path such as `.2` denotes the second tuple element, the first field after the record tag. The four counters in `transfer` cover only the handoff. A replacement allocation or an explicit write in the callee has its own cost. See the [ownership guarantee](../spec/05-ownership.md#ownership-transfer-adds-no-allocation).
 
 Build again in the same output directory to generate a checked interface, LLVM IR before and after optimization, and the accompanying reports.
 

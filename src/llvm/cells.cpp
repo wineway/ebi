@@ -66,7 +66,8 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
     if (!alloc) {
         operands.push_back(args.front().data);
         if (name == "take" || name == "free")
-            transfer(args.front(), loc);
+            operands.back() = transfer(args.front(), loc, operands.back(), "ebi_rt_v1_cell_" + name,
+                                       operands.size() - 1, node->args[0]->valueId);
     }
     operands.push_back(type);
     if (write)
@@ -75,6 +76,13 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
     llvm::cast<llvm::CallInst>(raw)->setMetadata(
         "ebi.cell", llvm::MDNode::get(output.getContext(),
                                       llvm::ConstantAsMetadata::get(b.getInt32(node->valueId))));
+    if (!specialization.path.empty()) {
+        llvm::SmallVector<llvm::Metadata*> path;
+        for (auto callId : specialization.path)
+            path.push_back(llvm::ConstantAsMetadata::get(b.getInt32(callId)));
+        llvm::cast<llvm::CallInst>(raw)->setMetadata("ebi.cell.path",
+                                                     llvm::MDNode::get(output.getContext(), path));
+    }
     auto* status = resourceStatus(raw, alloc);
     cells.push_back(llvm::json::Object{{"function", current->function->getName().str()},
                                        {"value_id", node->valueId},
@@ -89,7 +97,7 @@ Value Emitter::cell(const RuntimeNode& node, const Values& args) {
     if (alloc) {
         auto cellType = ty(K::Name, "cell", {payload}, "ebi_heap", loc);
         auto [result, success] = readPayload(cellType, b.getInt64Ty(), handleSlot, status, loc);
-        acquire(result, success);
+        acquire(result, success, nullptr, node.get());
         return Value::ok(status, result);
     }
     if (!read)

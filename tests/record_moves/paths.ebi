@@ -1,0 +1,204 @@
+-module(paths).
+-export([branch/2, choose/2, consume/2, after_call/1, rebuild/1,
+         direct/1, deliver/1, nested/1, local/1, throw/1, sibling/1,
+         published/2, retained/2, expired/2, argument/2, shadow/2,
+         returning/2, enclosing/2]).
+-type cell() :: ebi_heap:cell(u32()).
+-record(r, {t :: cell(), other :: u32()}).
+
+-spec branch(boolean(), u32()) -> u32().
+branch(B, A) ->
+    C = case B of
+        true -> {ok, T} = heap:new(A), T;
+        false -> {ok, U} = heap:new(A), U
+    end,
+    ebi_heap:take(C).
+
+-spec choose(boolean(), u32()) -> u32().
+choose(B, A) ->
+    {ok, C} = heap:new(A),
+    {ok, D} = heap:new(A),
+    X = case B of true -> C; false -> D end,
+    ebi_heap:take(X).
+
+-spec consume(boolean(), u32()) -> u32().
+consume(B, A) ->
+    {ok, C} = heap:new(A),
+    X = case B of true -> ebi_heap:take(C); false -> ebi_heap:load(C) end,
+    X.
+
+-spec f(unique(cell())) -> cell().
+f(C) ->
+    V = ebi_heap:load(C),
+    ok = ebi_heap:store(C, V div 2 + 1),
+    C.
+
+-spec published(boolean(),u32()) -> u32().
+published(B,A) ->
+    {ok,C} = heap:new(A),
+    {ok,D} = heap:new(A),
+    case B of
+        true -> R = #r{t=C,other=A}, ok;
+        false -> R = #r{t=D,other=A}, ok
+    end,
+    R := R#r{t = f(R#r.t)},
+    ebi_heap:take(R#r.t).
+
+-spec retained(boolean(),u32()) -> u32().
+retained(B,A) ->
+    case B of
+        true -> {ok,X} = heap:new(A), ok;
+        false -> {ok,X} = heap:new(A), ok
+    end,
+    {ok,D} = heap:new(A),
+    ebi_heap:take(D),
+    ebi_heap:take(X).
+
+-spec expired(boolean(),u32()) -> u32().
+expired(B,A) ->
+    case B of
+        true -> {ok,X} = heap:new(A), ok;
+        false -> {ok,X} = heap:new(A), ok
+    end,
+    {ok,D} = heap:new(A),
+    ebi_heap:take(D).
+
+-spec attempt(unique(cell()), u32()) -> cell().
+attempt(C, N) ->
+    try f(C) after 1 div N end.
+
+-spec after_call(u32()) -> u32().
+after_call(N) ->
+    {ok, C} = heap:new(N),
+    R = #r{t = C, other = 7},
+    R := R#r{t = attempt(R#r.t, N)},
+    ebi_heap:take(R#r.t).
+
+-spec rebuild(u32()) -> u32().
+rebuild(N) ->
+    {ok, C} = heap:new(N),
+    R = #r{t = C, other = 7},
+    X = case N of
+        0 -> R;
+        _ -> #r{t = f(R#r.t), other = 7}
+    end,
+    ebi_heap:take(X#r.t).
+
+-spec step(unique(cell())) -> {ok, cell()} | {error, zero}.
+step(C) ->
+    case ebi_heap:load(C) of
+        0 -> {error, zero};
+        N -> ok = ebi_heap:store(C, N div 2 + 1), {ok, C}
+    end.
+
+-spec direct(u32()) -> {ok, u32()} | {error, zero}.
+direct(N) ->
+    {ok, C} = heap:new(N),
+    R0 = #r{t = C, other = 7},
+    maybe
+        #r{t = T0, other = Other} = R0,
+        {ok, T1} ?= step(T0),
+        R1 = #r{t = T1, other = Other},
+        7 = R1#r.other,
+        {ok, ebi_heap:take(R1#r.t)}
+    end.
+
+-spec deliver(u32()) -> {ok, u32()} | {error, zero}.
+deliver(N) ->
+    {ok, C} = heap:new(N),
+    R0 = #r{t = C, other = 7},
+    Answer = maybe
+        #r{t = T0, other = Other} = R0,
+        {ok, T1} ?= step(T0),
+        R1 = #r{t = T1, other = Other},
+        {ok, R1}
+    end,
+    case Answer of
+        {ok, R} -> 7 = R#r.other, {ok, ebi_heap:take(R#r.t)};
+        {error, zero} -> {error, zero}
+    end.
+
+-spec nested(u32()) -> u32().
+nested(N) ->
+    {ok, C} = heap:new(N),
+    maybe
+        Inner = maybe
+            {ok, T} ?= step(C),
+            {ok, ebi_heap:take(T)}
+        end,
+        case Inner of {error, zero} -> 73; {ok, V} -> V end
+    end.
+
+-spec local(u32()) -> u32().
+local(N) ->
+    maybe
+        Inner = maybe
+            {ok, C} = heap:new(N),
+            {ok, T} ?= step(C),
+            {ok, ebi_heap:take(T)}
+        end,
+        case Inner of {error, zero} -> 73; {ok, V} -> V end
+    end.
+
+-spec exceptional(unique(cell())) -> {ok, cell()} | {error, zero}.
+exceptional(C) ->
+    ok = ebi_heap:store(C, 1),
+    1 div (ebi_heap:load(C) - 1),
+    {ok, C}.
+
+-spec throw(u32()) -> {ok, u32()} | {error, zero}.
+throw(N) ->
+    {ok, C} = heap:new(N),
+    maybe {ok, T} ?= exceptional(C), {ok, ebi_heap:take(T)} end.
+
+-spec sibling(u32()) -> u32().
+sibling(N) ->
+    {ok, S} = heap:new(N),
+    {ok, C} = heap:new(N),
+    Inner = maybe
+        {ok, T} ?= step(C),
+        {ok, U} ?= step(T),
+        {ok, ebi_heap:take(U)}
+    end,
+    N = ebi_heap:take(S),
+    case Inner of {error, zero} -> 73; {ok, V} -> V end.
+
+-spec finish(ok, unique(cell())) -> u32().
+finish(ok, Cell) -> ebi_heap:take(Cell).
+
+-spec argument(boolean(), u32()) -> u32().
+argument(B, N) ->
+    finish(case B of
+        true -> {ok, X} = heap:new(N), ok;
+        false -> {ok, X} = heap:new(N), ok
+    end, X).
+
+-spec shadow(boolean(), u32()) -> u32().
+shadow(B, N) ->
+    case B of
+        true -> {ok, X} = heap:new(N), ok;
+        false -> {ok, X} = heap:new(N), ok
+    end,
+    {ok, D} = heap:new(N),
+    F = fun(X) -> X end,
+    F(ebi_heap:take(D)).
+
+-spec returning(boolean(), u32()) -> u32().
+returning(B, N) ->
+    case B of
+        true -> {ok, X} = heap:new(N), ok;
+        false -> {ok, X} = heap:new(N), erlang:error(badarith)
+    end,
+    ebi_heap:take(X).
+
+-spec enclosing(boolean(), u32()) -> u32().
+enclosing(B, N) ->
+    case {case B of
+        true ->
+            if N =:= 0 -> {ok, X} = heap:new(N), ok;
+               true -> {ok, X} = heap:new(N), ok
+            end;
+        false -> {ok, X} = heap:new(N), ok
+    end, ebi_heap:load(X)} of
+        {ok, V} -> N = V, ebi_heap:take(X)
+    end.
