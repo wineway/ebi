@@ -1,5 +1,6 @@
 -module(cell_waits).
--export([park/2, expire/1, twice/2, parent/2, later/1]).
+-export([park/2, expire/1, twice/2, parent/2, later/1, embedded/2,
+         snapshots/2, late_array/2, around_child/2, tagged/2]).
 
 -spec park(u32(), u32()) -> u32().
 park(X, Y) ->
@@ -52,3 +53,74 @@ later(X) ->
     erlang:yield(),
     {ok,C} = ebi_heap:alloc(X),
     ebi_heap:take(C).
+
+-spec embedded(u32(), u32()) -> u32().
+embedded(X, Y) ->
+    {ok,C} = ebi_heap:alloc({X,ebi_array:from_tuple({X,Y})}),
+    erlang:yield(),
+    {Tag,A} = ebi_heap:load(C),
+    Tag = ebi_array:get(A,0),
+    ok = ebi_heap:store(C,{ebi_array:get(A,1),A}),
+    {Result,_} = ebi_heap:take(C),
+    Result.
+
+-spec snapshots(u32(), u32()) -> u32().
+snapshots(X, Y) ->
+    {ok,C} = ebi_heap:alloc({X,ebi_array:from_tuple({X,Y}),ebi_array:from_tuple({Y,X})}),
+    {_,Left,Right} = ebi_heap:load(C),
+    Alias = Left,
+    ok = ebi_heap:store(C,{Y,Right,Left}),
+    {_,Recent,_} = ebi_heap:take(C),
+    erlang:yield(),
+    A = ebi_array:get(Alias,0),
+    A = ebi_array:get(Right,1),
+    A = ebi_array:get(Recent,1),
+    erlang:yield(),
+    B = ebi_array:get(Recent,0),
+    B = ebi_array:get(Left,1),
+    B.
+
+-spec late_array(u32(), u32()) -> u32().
+late_array(X, Y) ->
+    {ok,C} = ebi_heap:alloc(ebi_array:from_tuple({X,Y})),
+    erlang:yield(),
+    Values = ebi_heap:take(C),
+    receive
+        inspect -> ebi_array:get(Values,0)
+    end.
+
+-spec around_child(u32(), u32()) -> u32().
+around_child(X, Y) ->
+    {ok,C} = ebi_heap:alloc(ebi_array:from_tuple({X,Y})),
+    Before = ebi_heap:load(C),
+    Next = child(Y),
+    ok = ebi_heap:store(C,ebi_array:from_tuple({Next,X})),
+    Z = ebi_heap:take(C),
+    X = ebi_array:get(Before,0),
+    X = ebi_array:get(Z,1),
+    ebi_array:get(Z,0).
+
+-type choice() :: none | {some,array(2,u32())} | {pair,array(2,u32()),array(2,u32())}.
+
+-spec fresh() -> {ok,ebi_heap:cell(choice())} | {error,atom()}.
+fresh() -> ebi_heap:alloc(none).
+
+-spec tagged(u32(), u32()) -> u32().
+tagged(X, Y) ->
+    {ok,C} = fresh(),
+    A = ebi_array:from_tuple({X,Y}),
+    ok = case X of
+        0 -> ebi_heap:store(C,none);
+        1 -> ebi_heap:store(C,{some,A});
+        _ -> ebi_heap:store(C,{pair,A,ebi_array:from_tuple({Y,X})})
+    end,
+    V = ebi_heap:take(C),
+    erlang:yield(),
+    case V of
+        none -> 0;
+        {some,B} -> ebi_array:get(B,1);
+        {pair,B,D} ->
+            N = ebi_array:get(B,0),
+            N = ebi_array:get(D,1),
+            N
+    end.

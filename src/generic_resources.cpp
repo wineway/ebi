@@ -396,19 +396,29 @@ void GenericUsage::resolve(Program& program) const {
     }
 }
 
-bool requiresResourceInstance(const Node& call, const Signature& signature, const Subst& types) {
-    if (!call->target || call->abstractCall ||
-        std::ranges::none_of(types, containsRestrictedValue, &Subst::value_type::second))
-        return false;
-    if (call->target->external)
-        fail(call->loc, "E_RESOURCE_ESCAPE: external generic call cannot hide a restricted value"
-                        "\n" +
-                            signature.loc.str() + ": external signature here");
-    for (auto& [key, loc] : inferUsage(*call->target)) {
-        if (auto it = types.find(key.first); it != types.end())
-            requireUsage(call, it->second, ty(K::Name, key.second, {}, "ebi", loc));
+InstanceNeed instanceNeed(const Node& call, const Signature& signature, const Subst& types) {
+    if (!call->target || call->abstractCall)
+        return InstanceNeed::Optional;
+    bool restricted =
+        std::ranges::any_of(types, containsRestrictedValue, &Subst::value_type::second);
+    if (restricted) {
+        if (call->target->external)
+            fail(call->loc,
+                 "E_RESOURCE_ESCAPE: external generic call cannot hide a restricted value"
+                 "\n" +
+                     signature.loc.str() + ": external signature here");
+        for (auto& [key, loc] : inferUsage(*call->target)) {
+            if (auto it = types.find(key.first); it != types.end())
+                requireUsage(call, it->second, ty(K::Name, key.second, {}, "ebi", loc));
+        }
     }
-    return true;
+    // A forwarding call can fix an element format while retaining a
+    // symbolic length. The enclosing template carries that obligation.
+    const auto& cells = call->target->cellConstraints;
+    if (std::ranges::any_of(
+            cells, [&](const Ty& payload) { return heapTemplate(substitute(payload, types)); }))
+        return InstanceNeed::PendingStorage;
+    return restricted || !cells.empty() ? InstanceNeed::Required : InstanceNeed::Optional;
 }
 
 Subst instanceArguments(const Subst& types) {

@@ -11,12 +11,24 @@ def validate_frame(site):
     size = site["frame_bytes"]
     live = site["live_bytes"]
     slots = site["slot_offsets"]
+    images = site.get("snapshot_images", [])
     roots = site.get("byte_root_offsets", [])
     check(site["state_storage"] == "process-stack" and site["saved_bytes"] == 0, site)
     check(type(size) is int and size >= 16 and size % 16 == 0, site)
     check(type(live) is int and 0 <= live <= size - 16, site)
     check(isinstance(slots, list) and all(type(p) is int and 16 <= p < size for p in slots), site)
-    check(bool(slots) == bool(live), site)
+    check(bool(slots or images) == bool(live), site)
+    spans = []
+    for image in images:
+        at, width, align = (image[k] for k in ("offset", "bytes", "alignment"))
+        check(align in (1, 2, 4, 8, 16) and at % align == 0 and at >= 16 and
+              width > 0 and at + width <= site.get("call_offset", size), image)
+        check(all(p < at or at + width <= p for p in slots), site)
+        check(all(end <= at or at + width <= start for start, end in spans), site)
+        spans.append((at, at + width))
+        views = image["views"]
+        check(views and views == sorted(set(views)) and all(0 <= p <= width for p in views), image)
+    check(sum(b - a for a, b in spans) <= live, site)
     if "start" in site:
         link = site["call_offset"]
         check(link == size - 64 and link >= 16 and live <= link - 16 and
@@ -43,16 +55,35 @@ def _check_slots(ir, sites):
     store = re.compile(address + r"store .+?, ptr \1, align (\d+)", re.M)
     writes = Counter()
     reads = {}
+    snapshots = Counter()
+    addresses = {}
+    ids = dict(re.findall(r"^!(\d+) = !\{i32 (\d+)\}$", ir, re.M))
     for fn, body in re.findall(r"^define [^\n]+@([-\w.]+)\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S):
         reads[fn] = [(int(p), ty, int(a)) for _, p, ty, a in load.findall(body) if int(p) >= 16]
         writes.update((_owner(fn), int(p), int(a)) for _, p, a in store.findall(body)
                       if int(p) >= 16)
+        destinations = dict(re.findall(
+            r"(%frame\.snapshot\d*) = getelementptr inbounds i8, ptr %(?:state|process\.frame), "
+            r"i64 (\d+)", body))
+        for ptr, tag in re.findall(r"call i32 @ebi_rt_v1_cell_(?:load|take)\(ptr "
+                                   r"(%frame\.snapshot\d*), .*?\), !ebi\.cell !(\d+)", body):
+            snapshots[_owner(fn), int(ids[tag]), int(destinations.pop(ptr))] += 1
+        check(not destinations, (fn, destinations))
+        addresses[fn] = {int(p) for p in re.findall(
+            r"%frame\.projection\d* = getelementptr inbounds i8, ptr %state, i64 (\d+)", body)}
 
     slots = set()
+    images = set()
     for site in sites:
         callback = site["callback"]
         accesses = reads[callback]
         check([p for p, _, _ in accesses] == site["slot_offsets"], (site, accesses))
+        expected = set()
+        retained = site.get("snapshot_images", [])
+        for image in retained:
+            images.add((_owner(callback), image["value_id"], image["offset"]))
+            expected.update(image["offset"] + p for p in image["views"])
+        check(addresses[callback] == expected, (site, addresses[callback]))
         widths = []
         for offset, ty, alignment in accesses:
             # Round odd integer widths up to their ABI allocation size.
@@ -62,17 +93,30 @@ def _check_slots(ir, sites):
                 width = ((bits + 8 * alignment - 1) // (8 * alignment)) * alignment
             if width is not None:
                 widths.append(width)
+                check(all(offset + width <= image["offset"] or
+                          image["offset"] + image["bytes"] <= offset for image in retained), site)
             check(offset % alignment == 0 and offset + (width or alignment) <= site["frame_bytes"],
                   (site, accesses))
             if offset in site.get("byte_root_offsets", []):
                 check((ty, alignment) == ("i64", 8), (site, accesses))
             slots.add((_owner(callback), offset, alignment))
         if len(widths) == len(accesses):
-            check(sum(widths) == site["live_bytes"], (site, accesses))
+            check(sum(widths) + sum(image["bytes"] for image in retained) == site["live_bytes"],
+                  (site, accesses))
         if "start" in site:
             check(set(reads[site["start"]]) <= set(accesses), site)
     check(writes == Counter(slots), ("resident stores", Counter(slots) - writes,
                                      writes - Counter(slots)))
+    check(snapshots == Counter(images), ("snapshot destinations", snapshots, images))
+
+
+def _array_offsets(layout, start=0):
+    if "stride" in layout:
+        yield start
+    for field in layout.get("fields", []):
+        yield from _array_offsets(field["layout"], start + field["offset"])
+    for arm in layout.get("constructors", []):
+        yield from _array_offsets(arm["layout"], start + layout["payload_offset"])
 
 
 def validate_frames(abi, ir=None):
@@ -82,6 +126,8 @@ def validate_frames(abi, ir=None):
     layouts = {}
     expected = Counter()
     sites = []
+    snapshots = {(_owner(c["function"]), c["value_id"]): c["payload"] for c in abi.get("cells", [])
+                 if c["operation"] in ("load", "take")}
     for kind in names:
         prefix = "ebi_rt_v1_" + kind
         check(prefix not in imports, ("copying wait ABI", prefix))
@@ -95,6 +141,11 @@ def validate_frames(abi, ir=None):
             check(prefix + "_frame" in imports, (site, imports))
             callback = site["callback"]
             owner = _owner(callback)
+            for image in site.get("snapshot_images", []):
+                layout = snapshots[owner, image["value_id"]]
+                check(image["bytes"] == max(1, layout["bytes"]) and
+                      image["alignment"] == layout["alignment"] and
+                      set(image["views"]) <= set(_array_offsets(layout)), (image, layout))
             size = site["frame_bytes"]
             check(layouts.setdefault(owner, size) == size, (owner, layouts[owner], site))
             start = site["start"] if kind == "invoke" else None

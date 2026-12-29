@@ -49,11 +49,12 @@ std::vector<Claim> claims(const RuntimeProgram& program) {
                               "inconsistent cell input");
                 for (auto& t : {owner->args.front(), data}) {
                     checkHeapStorage(t, claim.location());
-                    claim.require(heapIdentity(t) == claim.write.identity &&
-                                      heapWidths(t) == claim.write.widths,
+                    claim.require(heapProofFormat(t) && heapIdentity(t) == claim.write.identity &&
+                                      heapProofWidths(t) == claim.write.widths,
                                   "inconsistent cell declaration");
                 }
                 auto layout = solveLayout(data, layoutAbi(program.wordBits), claim.location());
+                claim.shape = heapShape(data);
                 claim.bytes = layout.size.get_ui();
                 claim.alignment = layout.alignment;
                 if (claim.write.record()) {
@@ -179,7 +180,7 @@ class Path {
             auto slot = value(inst.getArgOperand(3));
             trace.require(allocated && slot == Word{Word::Field} &&
                               std::ranges::find(initialized, false) == initialized.end(),
-                          "uninitialized or substituted field array");
+                          "uninitialized or substituted cell image");
             std::array args{value(inst.getArgOperand(0)), value(inst.getArgOperand(1)),
                             Word{Word::Descriptor}, slot};
             return trace.call(name, args, fields);
@@ -198,10 +199,10 @@ class Path {
         const auto count = trace.claim.offsets.size();
         trace.require(trace.claim.relation.cell && !allocated && alloc.isStaticAlloca() &&
                           !alloc.isArrayAllocation() && alloc.getAddressSpace() == 0 &&
-                          alloc.getAlign() == llvm::Align(4) && array &&
-                          array->getNumElements() == std::max<size_t>(count, 1) &&
-                          array->getElementType()->isIntegerTy(32),
-                      "unverified field array");
+                          alloc.getAlign() == llvm::Align(trace.claim.alignment) && array &&
+                          array->getNumElements() == std::max<uint64_t>(trace.claim.bytes, 1) &&
+                          array->getElementType()->isIntegerTy(8),
+                      "unverified cell image");
         allocated = true;
         fields.resize(count);
         initialized.resize(count);
@@ -215,9 +216,9 @@ class Path {
                       "unverified address");
         auto& layout = fn.getDataLayout();
         llvm::APInt delta(64, 0);
-        // The emitter uses GEP {0, field}. Optimizations may turn this
-        // into a direct byte offset. Reject dynamic and wrapped indices.
-        const uint64_t extent = ptr.kind == Word::Field ? fields.size() * 4 : trace.claim.bytes;
+        // Both pointers use the declared native offsets. Recover the byte
+        // displacement for typed or byte GEPs, rejecting wrapped indices.
+        const uint64_t extent = trace.claim.bytes;
         for (auto& operand : inst.indices()) {
             auto* index = llvm::dyn_cast<llvm::ConstantInt>(operand.get());
             trace.require(index && index->getBitWidth() <= 64 && !index->isNegative() &&
@@ -235,7 +236,8 @@ class Path {
     Word load(const llvm::LoadInst& inst) const {
         auto* type = inst.getType();
         trace.require(inst.isSimple() && inst.getAlign() == llvm::Align(1) &&
-                          (type->isIntegerTy(8) || type->isIntegerTy(32)),
+                          (type->isIntegerTy(8) || type->isIntegerTy(16) || type->isIntegerTy(32) ||
+                           type->isIntegerTy(64)),
                       "unverified record load");
         return trace.load(value(inst.getPointerOperand()), 0, type->getIntegerBitWidth());
     }
@@ -243,14 +245,30 @@ class Path {
     void store(const llvm::StoreInst& inst) {
         auto address = value(inst.getPointerOperand()), data = value(inst.getValueOperand());
         if (address.kind == Word::Field) {
-            auto index = address.value / 4;
-            trace.require(allocated && address.value % 4 == 0 && index < fields.size() &&
-                              !initialized[index] && !trace.wrote && inst.isSimple() &&
-                              inst.getAlign() == llvm::Align(4) &&
-                              inst.getValueOperand()->getType()->isIntegerTy(32),
+            const auto& offsets = trace.claim.offsets;
+            auto pos = std::ranges::lower_bound(offsets, address.value);
+            auto* type = inst.getValueOperand()->getType();
+            trace.require(allocated && pos != offsets.end() && *pos == address.value &&
+                              !trace.wrote && inst.isSimple() && type->isIntegerTy() &&
+                              inst.getAlign().value() <= trace.claim.alignment &&
+                              address.value % inst.getAlign().value() == 0,
                           "changed field initialization");
-            fields[index] = data;
-            initialized[index] = true;
+            const auto bits = type->getIntegerBitWidth();
+            auto index = size_t(pos - offsets.begin());
+            if (data.kind == Word::Packed) {
+                trace.require(data.index == index && data.value == bits, "changed merged fields");
+            } else {
+                trace.require(bits == trace.claim.write.bits(index), "changed field width");
+            }
+            for (unsigned written = 0; written < bits; ++index) {
+                trace.require(index < fields.size() && !initialized[index] &&
+                                  offsets[index] == address.value + written / 8 &&
+                                  trace.claim.write.bits(index) <= bits - written,
+                              "overlapping field or padding in store");
+                fields[index] = data.kind == Word::Packed ? trace.scalar(index) : data;
+                initialized[index] = true;
+                written += trace.claim.write.bits(index);
+            }
             return;
         }
         trace.require(inst.isSimple() && inst.getAlign() == llvm::Align(1) &&

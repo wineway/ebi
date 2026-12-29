@@ -24,7 +24,8 @@ public:
     void add(Function* caller, const Node& call, const Subst& types);
     void resolve(Program& program) const;
 };
-bool requiresResourceInstance(const Node& call, const Signature& signature, const Subst& types);
+enum class InstanceNeed { Optional, Required, PendingStorage };
+InstanceNeed instanceNeed(const Node& call, const Signature& signature, const Subst& types);
 Subst instanceArguments(const Subst& types);
 Node genericReference(const Function& caller, Node value);
 void checkGenericUsage(Program& program);

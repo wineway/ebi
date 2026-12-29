@@ -799,7 +799,7 @@ public:
                 report["abi"] = report.getString("abi")->str() + "+movable-bytes-v1";
             report["optimization"] = plan.level;
             if (!report.getArray("cells")->empty()) {
-                report["abi"] = report.getString("abi")->str() + "+cells-v1";
+                report["abi"] = report.getString("abi")->str() + "+cells-v2";
                 report["cell_validation"] = "checked IR descriptors and reproduced ELF, runtime unbound";
             }
             report["compiler"] = "LLVM " LLVM_VERSION_STRING;

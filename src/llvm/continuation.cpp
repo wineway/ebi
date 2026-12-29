@@ -74,6 +74,11 @@ Emitter::Continuation::Continuation(Emitter& outer, const RuntimeNode& node, con
             reject(loc, "cannot preserve a deferred sequence across " + boundary);
         if (value.kind == Value::BufferView)
             reject(loc, "cannot retain a buffer-backed slice across " + boundary);
+        if (auto* view = outer.resident->projection(value)) {
+            outer.resident->reserveImage(view->image);
+            imageViews[view->image].insert(view->offset);
+            return;
+        }
         if (value.data && value.data != forwarded && value.data->getType()->isPointerTy() &&
             !llvm::isa<llvm::Constant>(value.data)) {
             const auto& held = outer.owners;
@@ -142,6 +147,22 @@ llvm::json::Object Emitter::Continuation::report(llvm::json::Object info) {
         slots.push_back(emitter.resident->offsets.at(value));
         bytes += layout.getTypeAllocSize(value->getType()).getFixedValue();
     }
+    if (!imageViews.empty()) {
+        llvm::json::Array images;
+        for (const auto& [id, views] : imageViews) {
+            const auto& image = emitter.resident->images.at(id);
+            llvm::json::Array positions;
+            for (auto offset : views)
+                positions.push_back(offset);
+            images.push_back(llvm::json::Object{{"value_id", image.source},
+                                                {"offset", image.offset},
+                                                {"bytes", image.bytes},
+                                                {"alignment", image.storage->getAlign().value()},
+                                                {"views", std::move(positions)}});
+            bytes += image.bytes;
+        }
+        info["snapshot_images"] = std::move(images);
+    }
     info["slot_offsets"] = std::move(slots);
     info["live_bytes"] = bytes;
     info["saved_bytes"] = 0;
@@ -208,11 +229,18 @@ void Emitter::Continuation::resume(llvm::Function* fn, const std::function<void(
         release.acquired = get(release.acquired);
         release.slot = nullptr;
     }
+    std::map<V*, V*> addresses;
     auto restore = [&](auto&& self, Value& value) -> void {
         // Only logical fields cross a wait. A private physical operand
         // belongs to the old invocation, even if its layout is unchanged.
         value.physical = nullptr;
-        value.data = get(value.data);
+        if (auto* view = emitter.resident->projection(value)) {
+            auto& address = addresses[value.data];
+            if (!address)
+                address = emitter.resident->project(builder, fn->getArg(2), *view);
+            value.data = address;
+        } else
+            value.data = get(value.data);
         value.length = get(value.length);
         if (value.kind == Value::Aggregate && value.data)
             value = emitter.unpack(value.type, value.data, nullptr, loc);

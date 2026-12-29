@@ -1,4 +1,5 @@
 #include "rocq_payload.hpp"
+#include "rocq_domains.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -36,10 +37,10 @@ struct Domain {
                 labels.push_back(tag->name);
         if (labels.empty() || std::set(labels.begin(), labels.end()).size() != labels.size())
             unsupported(type->loc, "expected distinct atom alternatives");
-        for (const auto& label : std::views::reverse(labels)) {
-            auto leaf = "{atom : positive | atom = " + atomCode(label) + "}";
-            carrier = carrier.empty() ? leaf : "(sum " + leaf + " " + carrier + ")";
-        }
+        std::vector<std::string> alternatives;
+        for (const auto& label : labels)
+            alternatives.push_back(atomSingleton(label));
+        carrier = sumCarrier(alternatives);
     }
 
     std::string inject(const Node& tag, bool pattern) const {

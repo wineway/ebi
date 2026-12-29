@@ -1,4 +1,10 @@
 #include "rocq_families.hpp"
+#include "ebi/contracts.hpp"
+#include "ebi/layout.hpp"
+#include "ebi/variants.hpp"
+#include "rocq_domains.hpp"
+
+#include <algorithm>
 
 namespace ebi::rocq {
 namespace {
@@ -9,6 +15,139 @@ namespace {
 bool familyArgument(const Function& f) {
     return f.sig && f.sig->inputs.size() == 1 && f.sig->inputs[0]->kind == K::Adt;
 }
+
+// Nonrecursive declarations are ordered sums of tagged products. Generate
+// the carrier from all constructors, independently of their use by a client.
+class FiniteFamilies {
+    const VerificationUnit& unit;
+    Document& doc;
+    std::set<const Alias*> visiting;
+    using Parameters = std::map<std::string, std::string>;
+
+    static std::string tagged(const std::string& label, const std::string& value) {
+        return "(prod " + atomSingleton(label) + " " + value + ")";
+    }
+
+    std::string product(const Types& fields, const Parameters& params) {
+        std::string result = "unit";
+        for (const auto& item : std::views::reverse(fields))
+            result = "(prod " + field(item, params) + " " + result + ")";
+        return result;
+    }
+
+    std::string application(const Ty& t, const Parameters& params) {
+        for (const auto* alias : unit.inductives) {
+            if (alias->module != t->module || alias->key.first != t->name ||
+                alias->params.size() != t->args.size())
+                continue;
+            emit(*alias);
+            auto name = familyName(*alias);
+            for (const auto& arg : t->args)
+                name += " " + field(arg, params);
+            return "(" + name + ")";
+        }
+        unsupported(t->loc, "unresolved finite family " + show(t));
+    }
+
+    std::string field(const Ty& t, const Parameters& params) {
+        if (t->usageLimit != UsageLimit::None || modeType(t))
+            unsupported(t->loc, "resource field in a finite family");
+        if (t->kind == K::Var && params.contains(t->name))
+            return params.at(t->name);
+        if (t->kind == K::Literal)
+            return atomSingleton(t->name);
+        if (t->kind == K::Adt)
+            return application(t, params);
+        if (t->kind == K::Product && t->name.empty())
+            return product(t->args, params);
+        if (t->kind == K::Product && t->name.starts_with('#') && t->layout &&
+            t->layout->fieldNames.size() + 1 == t->args.size()) {
+            std::string label = "record";
+            auto append = [&](const std::string& name) {
+                label += std::to_string(name.size()) + ":" + name;
+            };
+            append(t->module);
+            append(t->name.substr(1));
+            for (const auto& name : t->layout->fieldNames)
+                append(name);
+            return tagged(label, product(t->args, params));
+        }
+        if (t->kind == K::Union && !t->args.empty()) {
+            std::set<std::string> tags;
+            std::vector<std::string> alternatives;
+            for (const auto& item : t->args) {
+                auto arm = taggedAlternative(item);
+                if (!arm || !tags.insert(arm->tag).second)
+                    unsupported(t->loc, "expected disjoint tagged fields in a finite family");
+                alternatives.push_back(field(item, params));
+            }
+            return sumCarrier(alternatives);
+        }
+        if (t->kind == K::Name && t->module == "ebi" && t->name == "array" && t->args.size() == 2) {
+            auto length = layoutLength(t->args.front());
+            if (length->kind != K::Integer || *lower(length) < 0)
+                unsupported(t->loc, "expected a fixed array length in a finite family");
+            return "{items : list " + field(t->args.back(), params) +
+                   " | Z.of_nat (List.length items) = " + lower(length)->get_str() + "%Z}";
+        }
+        if (simpleInt(t) && lower(t) && upper(t)) {
+            auto domain =
+                "{z : Z | (" + lower(t)->get_str() + " <= z <= " + upper(t)->get_str() + ")%Z}";
+            return t->module == "ebi" ? tagged(t->name, domain) : domain;
+        }
+        if (t->kind == K::Float && t->module == "ebi" && (t->name == "f32" || t->name == "f64")) {
+            // The all-ones exponent is excluded on both sides of the
+            // sign bit. In particular the two zero encodings remain distinct.
+            const bool single = t->name == "f32";
+            mpz_class sign = mpz_class(1) << (single ? 31 : 63);
+            mpz_class limit = sign - (mpz_class(1) << (single ? 23 : 52));
+            mpz_class negativeLimit = sign + limit;
+            return tagged(t->name, "{bits : Z | ((0 <= bits < " + limit.get_str() + ") \\/ (" +
+                                       sign.get_str() + " <= bits < " + negativeLimit.get_str() +
+                                       "))%Z}");
+        }
+        unsupported(t->loc, "unsupported finite constructor field " + show(t));
+    }
+
+public:
+    FiniteFamilies(const VerificationUnit& u, Document& d) : unit(u), doc(d) {}
+
+    void emit(const Alias& alias) {
+        auto name = familyName(alias);
+        if (!alias.inductive || alias.key.second != int(alias.params.size()) ||
+            alias.indices.size() != alias.params.size() || alias.constructors.empty() ||
+            std::ranges::any_of(alias.indices, [](bool indexed) { return indexed; }))
+            unsupported(alias.loc, "expected a finite non-indexed family " + label(alias.key));
+        if (doc.claims.contains(name))
+            return;
+        if (!visiting.insert(&alias).second)
+            unsupported(alias.loc, "recursive finite family " + label(alias.key));
+        Parameters params;
+        std::string binders;
+        for (const auto& formal : alias.params) {
+            auto binder = "T" + std::to_string(params.size());
+            if (formal->kind != K::Var || formal->name == "_" ||
+                !params.emplace(formal->name, binder).second)
+                unsupported(alias.loc, "expected distinct family type parameters");
+            binders += " (" + binder + " : Type)";
+        }
+        std::set<std::string> tags;
+        std::vector<std::string> alternatives;
+        for (const auto& ctor : alias.constructors) {
+            if (!tags.insert(ctor.tag).second || (!ctor.tuple && !ctor.fields.empty()) ||
+                !std::ranges::equal(ctor.result, alias.params,
+                                    [](const Ty& a, const Ty& b) { return equal(a, b); }))
+                unsupported(ctor.loc, "invalid finite family constructor " + ctor.tag);
+            auto tag = name + '\0' + (ctor.tuple ? 't' : 'a') + ctor.tag;
+            alternatives.push_back(tagged(tag, product(ctor.fields, params)));
+        }
+        doc.claim(name, binders.empty() ? "Type" : "forall" + binders + ", Type", alias.loc,
+                  "E_PROOF");
+        doc.add("Definition " + name + binders + " : Type := " + sumCarrier(alternatives) + ".",
+                alias.loc, "E_PROOF");
+        visiting.erase(&alias);
+    }
+};
 
 // The source decides which parameter is the index. The element parameter
 // must remain unchanged at zero, in the tail and in the successor result.
@@ -314,10 +453,15 @@ bool familyDefinition(const Function& f) {
 }
 
 void emitFamilies(const VerificationUnit& unit, Document& doc) {
-    // In this two-constructor family the list spine determines every tag.
-    // Store the actual outer tag and prove that it agrees with the spine.
-    // The other conjunct relates the stored elements to the declared index.
+    FiniteFamilies finite(unit, doc);
     for (const auto* alias : unit.inductives) {
+        if (std::ranges::none_of(alias->indices, [](bool indexed) { return indexed; })) {
+            finite.emit(*alias);
+            continue;
+        }
+        // In this two-constructor family the list spine determines every tag.
+        // Store the actual outer tag and prove that it agrees with the spine.
+        // The other conjunct relates the stored elements to the declared index.
         Family family(*alias);
         auto name = familyName(*alias);
         std::string params = family.index ? "(T : Type) (n : nat)" : "(n : nat) (T : Type)";

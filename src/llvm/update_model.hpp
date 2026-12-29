@@ -21,6 +21,7 @@ struct Claim {
     uint64_t bytes{};
     unsigned alignment{};
     std::vector<uint64_t> offsets;
+    std::string shape;
     std::string name() const { return symbol(module, fn.key); }
     const Loc& location() const {
         if (relation.steps.size() == 1 && relation.steps.front().valueId == write.write)
@@ -39,7 +40,7 @@ struct Claim {
 std::vector<Claim> claims(const RuntimeProgram& program);
 
 // Keep pointer provenance and the original field index, even for equal
-// widths. Packed denotes adjacent u32 fields in a single machine move.
+// widths. Packed denotes complete adjacent fields in one machine move.
 struct Word {
     enum Kind {
         Unknown,
@@ -110,14 +111,15 @@ struct Trace {
         auto pos = std::ranges::lower_bound(offsets, offset);
         require(pos != offsets.end() && *pos == offset, "reading padding or a partial field");
         auto index = size_t(pos - offsets.begin());
-        if (bits <= 32) {
-            require(bits == claim.write.bits(index), "wrong field width");
+        if (bits == claim.write.bits(index))
             return scalar(index);
+        unsigned covered{};
+        for (auto i = index; covered < bits; ++i) {
+            require(i < offsets.size() && offsets[i] == offset + covered / 8 &&
+                        claim.write.bits(i) <= bits - covered,
+                    "partial field or padding in merged load");
+            covered += claim.write.bits(i);
         }
-        require(bits % 32 == 0 && bits / 32 <= offsets.size() - index, "oversize load");
-        for (size_t i = 0; i < bits / 32; ++i)
-            require(offsets[index + i] == offset + i * 4 && claim.write.bits(index + i) == 32,
-                    "noncontiguous fields in merged load");
         return {Word::Packed, bits, index};
     }
 

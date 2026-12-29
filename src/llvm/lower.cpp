@@ -446,7 +446,7 @@ llvm::json::Object Emitter::describe(const Ty& input, const Loc& loc) {
         info["stride"] = 1;
     } else if (handle(type)) {
         if (heapCell(type))
-            info["cell"] = describe(type->args.front(), loc);
+            info["cell"] = describeCell(type->args.front(), loc);
         info["passing"] = "opaque handle";
         info["ownership"] = takes(input) ? "consumed" : "borrowed";
     } else if (view(type)) {

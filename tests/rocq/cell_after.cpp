@@ -30,8 +30,8 @@ decltype(ebi_rt_v1_drop) __real_ebi_rt_v1_drop;
 
 namespace {
 constexpr Word untouched = 0xa5f13c9d;
-constexpr Layout neighborType{EBI_RT_CELL_V1, 1, 1, "u8", "1"};
-constexpr Word neighborValue = 0x8b;
+constexpr Layout neighborType{EBI_RT_CELL_ABI, 1, 1, "u8", "1"};
+constexpr uint8_t neighborValue = 0x8b;
 enum Condition {
     Normal,
     ShortQuota,
@@ -109,9 +109,9 @@ ebi_rt_cell_stats cells(Context* ctx) {
 void enter(Context* ctx, const Layout* type, unsigned call) {
     check(ctx == trial.ctx && ++trial.calls == call, "wrong operation order");
     check(trial.result == untouched, "premature result");
-    check(type && type->identity && type->widths && type->version == EBI_RT_CELL_V1 &&
+    check(type && type->identity && type->shape && type->version == EBI_RT_CELL_ABI &&
           type->alignment == 4 && type->size == 4 && std::string_view(type->identity) == "u32" &&
-          std::string_view(type->widths) == "4");
+          std::string_view(type->shape) == "4");
 }
 
 void live(Context* ctx, Handle h) {
@@ -130,9 +130,9 @@ void live(Context* ctx, Handle h) {
 } // namespace
 
 extern "C" Status __wrap_ebi_rt_v1_cell_alloc(Handle* out, Context* ctx, const Layout* type,
-                                              const Word* fields) {
+                                              const void* fields) {
     enter(ctx, type, 1);
-    check(fields && *fields == trial.x, "wrong initial cell value");
+    check(fields && *static_cast<const Word*>(fields) == trial.x, "wrong initial cell value");
     trial.allocation = __real_ebi_rt_v1_cell_alloc(out, ctx, type, fields);
     check(trial.result == untouched);
     if (!trial.allocation) {
@@ -142,12 +142,12 @@ extern "C" Status __wrap_ebi_rt_v1_cell_alloc(Handle* out, Context* ctx, const L
     return trial.allocation;
 }
 
-extern "C" Status __wrap_ebi_rt_v1_cell_load(Word* out, Context* ctx, Handle h,
+extern "C" Status __wrap_ebi_rt_v1_cell_load(void* out, Context* ctx, Handle h,
                                              const Layout* type) {
     enter(ctx, type, 2);
     live(ctx, h);
     trial.load = __real_ebi_rt_v1_cell_load(out, ctx, h, type);
-    check(trial.result == untouched && (trial.load || *out == trial.x));
+    check(trial.result == untouched && (trial.load || *static_cast<const Word*>(out) == trial.x));
     return trial.load;
 }
 
@@ -185,7 +185,7 @@ struct Frame {
     }
 
     void inspect() const {
-        Word field{};
+        uint8_t field{};
         check(!__real_ebi_rt_v1_cell_load(&field, ctx, neighbor, &neighborType));
         check(field == neighborValue);
         uint8_t byte{};

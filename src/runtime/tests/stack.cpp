@@ -13,6 +13,8 @@
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <pthread.h>
+
+extern "C" void ebi_test_native_slots(size_t bytes, void (*run)(uint8_t*));
 #define EBI_TEST_PHYSICAL_STACK 1
 #endif
 
@@ -311,10 +313,9 @@ void busy() {
 }
 
 #ifdef EBI_TEST_PHYSICAL_STACK
-void deep() {
+void deep(uint8_t* bytes) {
     Owner p;
     p.configure(32, 4096, 16);
-    alignas(16) uint8_t bytes[32] = {};
     for (size_t i = 0; i < 16; ++i) {
         OK(ebi_rt_v1_sync_enter(p, 256, 1));
         p.push(2, 2, bytes + 2 * i);
@@ -329,7 +330,7 @@ void deep() {
     record("nested_intervals", p);
 }
 
-void nested() {
+void nested(uint8_t* memory) {
     Owner p;
     p.configure(128, 4096, 16);
     OK(ebi_rt_v1_process_enter(p));
@@ -338,7 +339,6 @@ void nested() {
     OK(ebi_rt_v1_sync_enter(p, 2048, 12));
     CHECK(ebi_rt_v1_process_leave(p) == EBI_RT_BADARG);
     CHECK(ebi_rt_v1_stack_pop(p, process) == EBI_RT_BADARG);
-    alignas(64) uint8_t memory[64] = {};
     auto* native = p.push(4, 4, memory);
     CHECK(p.stats().last_native_address == reinterpret_cast<uintptr_t>(memory));
     CHECK(p.stats().used_bytes == 8 && p.stats().native_bytes == 7);
@@ -411,22 +411,23 @@ void physical() {
 }
 #endif
 
-void rollback(bool native) {
+void rollback(uint8_t* native) {
     Owner p;
     p.configure(17);
-    alignas(16) uint8_t bytes[32] = {};
     if (native)
         OK(ebi_rt_v1_sync_enter(p, 4096, 64));
-    auto* outer = p.push(3, 1, native ? bytes : nullptr);
+    auto* outer = p.push(3, 1, native);
     *outer = 19;
-    auto* address = native ? bytes + 16 : nullptr;
-    bytes[16] = 91;
+    auto* address = native ? native + 16 : nullptr;
+    uint8_t marker{};
+    auto& guard = address ? *address : marker;
+    guard = 91;
     void* old = outer;
     CHECK(ebi_rt_v1_stack_push(&old, p, 2, 16, address) == EBI_RT_SYSTEM_LIMIT);
     OK(ebi_rt_test_fail_next(p, EBI_RT_TEST_STACK_PUSH, EBI_RT_ENOMEM));
     CHECK(ebi_rt_v1_stack_push(&old, p, 1, 16, address) == EBI_RT_SYSTEM_LIMIT);
     CHECK(p.stats().used_bytes == 3 && p.stats().limit_failures == 2);
-    CHECK(*outer == 19 && bytes[16] == 91 && old == outer);
+    CHECK(*outer == 19 && guard == 91 && old == outer);
     for (int stage : {1, 2}) {
         auto* result = p.push(1, 16, address);
         try {
@@ -446,15 +447,14 @@ void rollback(bool native) {
     record(native ? "native_rollback" : "process_rollback", p);
 }
 
-void reuse(bool native, unsigned count) {
+void reuse(uint8_t* native, unsigned count) {
     Owner p;
     p.configure(24, 4096, count);
-    alignas(16) uint8_t bytes[24];
     if (native)
         OK(ebi_rt_v1_sync_enter(p, 4096, count));
-    auto* result = p.push(8, 8, native ? bytes : nullptr);
+    auto* result = p.push(8, 8, native);
     for (unsigned i = 0; i < count; ++i) {
-        auto* temp = p.push(8, 16, native ? bytes + 16 : nullptr);
+        auto* temp = p.push(8, 16, native ? native + 16 : nullptr);
         *temp = static_cast<uint8_t>(i);
         *result = *temp;
         p.pop(temp);
@@ -494,17 +494,17 @@ void shortCalls() {
     record("reuse_empty_block_during_turn", p);
 }
 
-void cancellation(bool native, bool protectedEntry) {
+void cancellation(uint8_t* native, bool protectedEntry) {
     Owner p;
     if (protectedEntry)
         OK(ebi_rt_v1_process_enter(p));
     auto* process = p.push(4, 4);
     *process = 12;
-    uint8_t value = 25;
     if (native) {
+        *native = 25;
         p.configure(8);
         OK(ebi_rt_v1_sync_enter(p, 4096, 64));
-        p.push(1, 1, &value);
+        p.push(1, 1, native);
     }
     std::thread cancel([&] { CHECK(ebi_rt_v1_context_exit(p) == EBI_RT_NOT_OWNER); });
     cancel.join();
@@ -513,8 +513,8 @@ void cancellation(bool native, bool protectedEntry) {
     CHECK(ebi_rt_v1_stack_push(&out, p, 1, 1, nullptr) == EBI_RT_CLOSED);
     CHECK(ebi_rt_v1_process_enter(p) == EBI_RT_CLOSED);
     if (native) {
-        CHECK(*process == 12 && value == 25 && p.stats().frames == 2);
-        p.pop(&value);
+        CHECK(*process == 12 && *native == 25 && p.stats().frames == 2);
+        p.pop(native);
         OK(ebi_rt_v1_sync_leave(p));
     }
     if (protectedEntry) {
@@ -529,6 +529,14 @@ void cancellation(bool native, bool protectedEntry) {
                           : (native ? "deferred_exit" : "parked_process_exit"),
            p);
 }
+
+void intervals(uint8_t* slots) {
+    rollback(slots);
+    cancellation(slots, false);
+    cancellation(slots, true);
+    for (unsigned count : {1, 10000, 100000})
+        reuse(slots, count);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -542,20 +550,15 @@ int main(int argc, char** argv) {
     refusal();
     busy();
     shortCalls();
-    rollback(false);
-    cancellation(false, false);
-    cancellation(false, true);
-    for (unsigned count : {1, 10000, 100000})
-        reuse(false, count);
+    intervals(nullptr);
 #ifdef EBI_TEST_PHYSICAL_STACK
-    deep();
-    physical();
-    nested();
-    rollback(true);
-    cancellation(true, false);
-    cancellation(true, true);
-    for (unsigned count : {1, 10000, 100000})
-        reuse(true, count);
+    ebi_test_native_slots(64, [](uint8_t* slots) {
+        CHECK(reinterpret_cast<uintptr_t>(slots) % 64 == 0);
+        deep(slots);
+        physical();
+        nested(slots);
+        intervals(slots);
+    });
 #endif
     events.close();
     CHECK(events);

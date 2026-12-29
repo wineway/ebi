@@ -22,6 +22,10 @@ void exact(const Ty& actual, const Ty& expected) {
 }
 
 void extremes() {
+    for (const auto& domain : {range({}, {}), natural(), range({}, -1)}) {
+        if (contains(domain, K::Value) || dependent(domain))
+            throw std::runtime_error("free index in closed integer domain " + show(domain));
+    }
     for (int width : {8, 16, 32, 64, 128}) {
         mpz_class limit = mpz_class(1) << (width - 1);
         auto signedValues = range(-limit, limit - 1);

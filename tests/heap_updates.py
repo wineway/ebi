@@ -224,8 +224,52 @@ def negative():
         "f(B) -> known(case B of true -> #{data=>42,key=>1}; false -> #{data=>wrong,key=>2} end).",
     ):
         tests.append(("type mismatch", known + source))
-    for storage in ("integer()", "byte()", "u16()", "binary()", "borrow(u8())",
-                    "fun(() -> ok)", "buffer()", cell, "T"):
+    # A previously materialized instance cannot supply the constraint for
+    # a later use, including an application through two local aliases.
+    generic = ("-spec round(T) -> T.\n"
+               "round(X) -> {ok,C}=ebi_heap:alloc(X), ebi_heap:take(C).\n")
+    for call in ("round(Y)", "F=fun round/1, G=F, G(Y)"):
+        tests.append(("E_HEAP_STORAGE", generic + "-spec f(u32(),binary()) -> binary().\n"
+                      "f(X,Y) -> _=round(X), " + call + "."))
+    tests.extend([
+        ("E_HEAP_STORAGE", "-export([round/1]).\n" + generic +
+                           "-spec f(u32()) -> u32().\nf(X) -> round(X)."),
+        ("E_SPECIALIZE: .*E_HEAP_STORAGE", "-specialize(use/1, [{T,u32()}]).\n"
+                                          "-spec use(array(N,T)) -> ok.\n"
+                                          "use(X) -> {ok,C}=ebi_heap:alloc(X), ebi_heap:free(C).\n"
+                                          "-spec f(array(2,u32())) -> ok.\nf(A) -> use(A)."),
+        ("E_HEAP_STORAGE", "-type box(T) :: ebi_heap:cell({T,u32()}).\n"
+                           "-type hidden(U) :: box(U).\n-spec f(hidden(binary())) -> ok.\nf(_) -> ok."),
+        ("E_HEAP_STORAGE", record + "-spec f(borrow_mut(ebi_heap:cell(none|{some,#a{}}))) -> ok.\n"
+                           "f(C) -> ebi_heap:store(C,{some,{a,1}})."),
+        ("E_PERMISSION", "-spec f(ebi_heap:cell(array(2,u32())),array(2,u32())) -> ok.\n"
+                         "f(C,V) -> ebi_heap:store(C,V)."),
+    ])
+    for element in ("array(2,i32())", "array(3,u32())"):
+        tests.append(("type mismatch", "-spec f(borrow_mut(ebi_heap:cell(array(2,u32()))),"
+                      + element + ") -> ok.\nf(C,V) -> ebi_heap:store(C,V)."))
+    tests.append(("type mismatch", """
+        -type next(N,T) :: array(ebi:succ(N),T).
+        -spec open(array(N,T),next(N,T)) -> {ok,ebi_heap:cell(next(N,T))} | {error,atom()}.
+        open(_,B) -> ebi_heap:alloc(B).
+        -spec f(array(2,u32()),array(4,u32())) -> ok.
+        f(A,B) -> {ok,C} = open(A,B), ebi_heap:free(C).
+    """))
+    for op in ("load(C), ok=ebi_heap:free(C)", "take(C)"):
+        tests.append(("E_SLICE_ESCAPE", "-export_ebi([f/1]).\n"
+                      "-spec f(array(2,u32())) -> slice(u32()).\n"
+                      "f(X) -> {ok,C}=ebi_heap:alloc({X,X}), {A,_}=ebi_heap:" + op +
+                      ", ebi_slice:sub(A,0,1)."))
+    for a, b in (("i32()", "u32()"), ("usize()", "u64()"), ("u32()", "f32()"),
+                 ("none | {some,u16()}", "{some,u16()} | none"),
+                 ("{u8(),{u8(),i64()}}", "{u8(),{u8(),u64()}}")):
+        tests.append(("type mismatch", f"-spec take(ebi_heap:cell({a})) -> ok.\ntake(_) -> ok.\n"
+                      f"-spec f(ebi_heap:cell({b})) -> ok.\nf(C) -> take(C)."))
+    for storage in ("integer()", "byte()", "{u16(), binary()}", "binary()", "borrow(u8())",
+                    "fun(() -> ok)", "buffer()", cell, "T", "u8() | f32()",
+                    "array(9223372036854775808,u8())", "array(ebi:mul(4611686018427387904,2),u8())",
+                    "array(ebi:sub(2,3),u8())", "{u32(),{u32(),binary()}}",
+                    "none | {some,binary()}", "{some,u8()} | {some,i8(),u8()}"):
         tests.append(("E_HEAP_STORAGE", f"-spec f(ebi_heap:cell({storage})) -> ok.\nf(_) -> ok."))
     for opts in ([], ["--no-normalization-cache"]):
         for code, source in tests:
@@ -279,7 +323,7 @@ def positive():
         assert obj.read_bytes().startswith(b"\x7fELF") and obj.stat().st_size == abi["object_bytes"]
         assert abi["resource_context"] and abi["module"] == name and abi["stage"] == "relocatable ELF"
         if name.startswith("typed_"):
-            assert abi["abi"].endswith("+cells-v1")
+            assert abi["abi"].endswith("+cells-v2")
             for op in ("alloc", "load", "store", "take"):
                 assert "ebi_rt_v1_cell_" + op in abi["runtime_imports"]
     print("Typed cells and updates retain their checked resource ABI")

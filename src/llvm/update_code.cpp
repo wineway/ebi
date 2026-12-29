@@ -18,8 +18,10 @@ struct Part {
 };
 
 Word truncate(Word w, unsigned bits) {
+    // A zero-extending load can carry several complete fields through a
+    // wider register. Keep the original width as the provenance boundary.
     if (w.kind == Word::Packed)
-        return w.value == bits ? w : Word{};
+        return bits >= w.value ? w : Word{};
     if (bits == 64 || (w.kind == Word::Scalar && bits >= w.value))
         return w;
     if (w.kind != Word::Number || bits > 64)
@@ -42,27 +44,27 @@ class Machine {
         std::string name(names.getName(operand.getReg()));
         if (name.starts_with("XMM") || name.starts_with("YMM") || name.starts_with("ZMM"))
             return {"V" + name.substr(3), name[0] == 'X' ? 128u : name[0] == 'Y' ? 256u : 512u};
-        static constexpr std::array<std::array<const char*, 3>, 16> families{
-            {{"RAX", "EAX", "AL"},
-             {"RBX", "EBX", "BL"},
-             {"RCX", "ECX", "CL"},
-             {"RDX", "EDX", "DL"},
-             {"RSI", "ESI", "SIL"},
-             {"RDI", "EDI", "DIL"},
-             {"RBP", "EBP", "BPL"},
-             {"RSP", "ESP", "SPL"},
-             {"R8", "R8D", "R8B"},
-             {"R9", "R9D", "R9B"},
-             {"R10", "R10D", "R10B"},
-             {"R11", "R11D", "R11B"},
-             {"R12", "R12D", "R12B"},
-             {"R13", "R13D", "R13B"},
-             {"R14", "R14D", "R14B"},
-             {"R15", "R15D", "R15B"}}};
+        static constexpr std::array<std::array<const char*, 4>, 16> families{
+            {{"RAX", "EAX", "AX", "AL"},
+             {"RBX", "EBX", "BX", "BL"},
+             {"RCX", "ECX", "CX", "CL"},
+             {"RDX", "EDX", "DX", "DL"},
+             {"RSI", "ESI", "SI", "SIL"},
+             {"RDI", "EDI", "DI", "DIL"},
+             {"RBP", "EBP", "BP", "BPL"},
+             {"RSP", "ESP", "SP", "SPL"},
+             {"R8", "R8D", "R8W", "R8B"},
+             {"R9", "R9D", "R9W", "R9B"},
+             {"R10", "R10D", "R10W", "R10B"},
+             {"R11", "R11D", "R11W", "R11B"},
+             {"R12", "R12D", "R12W", "R12B"},
+             {"R13", "R13D", "R13W", "R13B"},
+             {"R14", "R14D", "R14W", "R14B"},
+             {"R15", "R15D", "R15W", "R15B"}}};
         for (auto& family : families)
             for (size_t i = 0; i < family.size(); ++i)
                 if (name == family[i])
-                    return {family[0], i == 0 ? 64u : i == 1 ? 32u : 8u};
+                    return {family[0], 64u >> i};
         path.require(false, "unsupported register " + name);
         return {};
     }
@@ -81,7 +83,8 @@ class Machine {
     }
     void spill(int64_t at, Part value) {
         auto bytes = int64_t(value.bits / 8);
-        auto alignment = value.word.kind == Word::Packed ? 4 : bytes;
+        auto alignment =
+            value.word.kind == Word::Packed ? path.claim.write.bits(value.word.index) / 8 : bytes;
         path.require(at >= sp && at <= -bytes && at % alignment == 0, "invalid stack spill");
         auto first = slots.lower_bound(at);
         if (first != slots.begin()) {
@@ -98,10 +101,11 @@ class Machine {
         auto& [start, part] = *--it;
         if (start == at && part.bits == bits)
             return part.word;
-        path.require(part.word.kind == Word::Packed && bits == 32 && (at-start) % 4 == 0 &&
-                         at - start < part.bits / 8,
+        path.require(part.word.kind == Word::Packed && part.bits >= part.word.value &&
+                         uint64_t(at - start) + bits / 8 <= part.word.value / 8,
                      "changed field slot or spill width");
-        return path.scalar(part.word.index + (at-start) / 4);
+        return path.load({Word::Record}, path.claim.offsets.at(part.word.index) + (at - start),
+                         bits);
     }
     void adjust(int64_t amount) {
         path.require(amount >= -INT32_MAX && amount <= INT32_MAX && amount % 8 == 0,
@@ -176,13 +180,16 @@ class Machine {
         std::vector<Word> fields;
         if (target == "ebi_rt_v1_cell_store") {
             count = 4;
-            path.require(actual[3].kind == Word::Field, "untracked field array");
+            path.require(actual[3].kind == Word::Field, "untracked cell image");
             auto at = -int64_t(actual[3].value);
             auto n = path.claim.offsets.size();
-            path.require(at >= sp && at % 4 == 0 && at <= -4 * int64_t(std::max<size_t>(1, n)),
-                         "invalid field array extent");
+            const auto extent = std::max<uint64_t>(1, path.claim.bytes);
+            path.require(at >= sp && at % path.claim.alignment == 0 && at < 0 &&
+                             uint64_t(-at) >= extent,
+                         "invalid cell image extent");
             for (size_t i = 0; i < n; ++i)
-                fields.push_back(reload(at + 4 * int64_t(i), 32));
+                fields.push_back(
+                    reload(at + int64_t(path.claim.offsets[i]), path.claim.write.bits(i)));
         }
         auto result = path.call(target, std::span(actual).first(count), fields);
         std::erase_if(registers, [](const auto& item) { return item.first.starts_with("V"); });
@@ -229,12 +236,13 @@ class Machine {
             write(regAt(0), val(1));
         else if (op == "MOV64rm" || op == "MOV32rm" || op == "MOV64mr" || op == "MOV32mr" ||
                  (path.claim.relation.cell &&
-                  (op == "MOV8mr" || op == "MOV8rm" || op == "MOVZX32rm8" || vectorMove(op)))) {
-            bool load = op.ends_with("rm") || op == "MOVZX32rm8";
+                  (op == "MOV8mr" || op == "MOV8rm" || op == "MOVZX32rm8" || op == "MOV16mr" ||
+                   op == "MOV16rm" || op == "MOVZX32rm16" || vectorMove(op)))) {
+            bool load = op.ends_with("rm") || op == "MOVZX32rm8" || op == "MOVZX32rm16";
             unsigned i = load ? 1 : 0;
             auto address = base(i), data = regAt(load ? 0 : 5);
             auto displacement = imm(i + 3);
-            unsigned bits = op == "MOVZX32rm8" ? 8 : data.bits;
+            unsigned bits = op == "MOVZX32rm8" ? 8 : op == "MOVZX32rm16" ? 16 : data.bits;
             if (address.name == "RSP") {
                 if (load)
                     write(data, reload(sp + displacement, bits));
@@ -288,7 +296,8 @@ class Machine {
                 write(regAt(0), {Word::Descriptor});
             } else {
                 auto at = sp + imm(4);
-                path.require(base(1).name == "RSP" && at >= sp && at <= -4 && at % 4 == 0,
+                path.require(base(1).name == "RSP" && at >= sp && at < 0 &&
+                                 at % path.claim.alignment == 0,
                              "invalid field slot address");
                 write(regAt(0), {Word::Field, uint64_t(-at)});
             }

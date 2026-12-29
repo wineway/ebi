@@ -60,14 +60,14 @@ void Claim::checkReference(const ObjectFile& object, const RelocationRef& reloca
     auto& section = descriptor.section;
     std::string subject = write.record() ? "record" : "scalar";
     static_assert(sizeof(ebi_rt_cell_type) == 32 && offsetof(ebi_rt_cell_type, identity) == 16 &&
-                  offsetof(ebi_rt_cell_type, widths) == 24);
+                  offsetof(ebi_rt_cell_type, shape) == 24);
     auto* data = descriptor.contents.data();
     require(machine::checked(*this, section->getName()) == ".data.rel.ro" &&
                 section->getAlignment() >= Align(8) && descriptor.offset % 8 == 0 &&
-                descriptor.contents.size() >= 32 && read32le(data) == EBI_RT_CELL_V1 &&
+                descriptor.contents.size() >= 32 && read32le(data) == EBI_RT_CELL_ABI &&
                 read32le(data + 4) == alignment && read64le(data + 8) == bytes,
             "changed ELF " + subject + " descriptor");
-    bool identity{}, widths{};
+    bool identity{}, hasShape{};
     for (auto& relocs : object.sections()) {
         if (relocs.relocation_begin() == relocs.relocation_end() ||
             machine::checked(*this, relocs.getRelocatedSection()) != section)
@@ -82,14 +82,15 @@ void Claim::checkReference(const ObjectFile& object, const RelocationRef& reloca
                 continue;
             auto field = start - descriptor.offset;
             require(rel.getType() == ELF::R_X86_64_64 &&
-                        ((field == 16 && !identity) || (field == 24 && !widths)),
+                        ((field == 16 && !identity) || (field == 24 && !hasShape)),
                     "invalid descriptor string reference");
             auto value = resolve(*this, object, rel, false);
-            auto expected = (field == 16 ? write.identity : write.widths) + '\0';
-            require(value.contents.starts_with(expected), "changed ELF " + subject + " identity or widths");
-            (field == 16 ? identity : widths) = true;
+            auto expected = (field == 16 ? write.identity : shape) + '\0';
+            require(value.contents.starts_with(expected),
+                    "changed ELF " + subject + " identity or shape");
+            (field == 16 ? identity : hasShape) = true;
         }
     }
-    require(identity && widths, "missing descriptor string reference");
+    require(identity && hasShape, "missing descriptor string reference");
 }
 } // namespace ebi::aot::update

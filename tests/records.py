@@ -40,8 +40,8 @@ def main_body(module, source):
     return runtime_function(compile_source(module, source), f"{module}:main/0")
 
 
-def layout_fields(module, source, expected):
-    dump = compile_source(module, source)
+def layout_fields(module, source, expected, *, proof=False):
+    dump = compile_source(module, source, proof=proof)
     body = runtime_function(dump, f"{module}:main/0")
     actual = [int(v) for v in re.findall(r"arg\[\d+\] int (\d+) ::", body)]
     assert actual == expected, body
@@ -254,7 +254,11 @@ with TemporaryDirectory(prefix="ebi-records-") as path:
             {ebi:sizeof(maybe(u32())),ebi:alignof(maybe(u32())),ebi:offsetof(maybe(u32()),payload),
              ebi:sizeof(maybe(u64())),ebi:sizeof(compact(u32()))}.
     """
-    compile_source("enums", enum, error="E_ROCQ_UNSUPPORTED", line=3)
+    if proof_enabled():
+        dump = layout_fields("enums", enum, [8, 4, 4, 16, 5], proof=True)
+        assert "verified family enums:maybe/1" in dump
+    compile_source("unsupported", enum.replace("{some,A}", "{some,fun(() -> A)}")
+                   .split("-layout", 1)[0], error="E_ROCQ_UNSUPPORTED", line=3)
     layout_fields("enums", enum.replace("-inductive([maybe/1]).", ""), [8, 4, 4, 16, 5])
 
 print("Record construction, native ABI and layout queries passed")

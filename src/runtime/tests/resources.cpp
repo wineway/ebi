@@ -2,10 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <latch>
+#include <limits>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -454,43 +458,48 @@ void rawFailures() {
 }
 
 void typedCells() {
-    constexpr ebi_rt_cell_type byte{1, 1, 1, "u8", "1"};
-    constexpr ebi_rt_cell_type word{1, 4, 4, "u32", "4"};
-    constexpr ebi_rt_cell_type pair{1, 4, 8, "record.64656d6f.73616d706c65.746167.636f756e74",
-                                    "14"};
-    uint32_t first[]{1, 41}, second[]{255, UINT32_MAX}, bad[]{256, 0};
-    uint32_t saved[]{7, 7}, current[]{8, 8};
+    constexpr ebi_rt_cell_type byte{EBI_RT_CELL_ABI, 1, 1, "u8", "1"};
+    constexpr ebi_rt_cell_type word{EBI_RT_CELL_ABI, 4, 4, "u32", "4"};
+    constexpr ebi_rt_cell_type pair{EBI_RT_CELL_ABI, 4, 8,
+                                    "record.64656d6f.73616d706c65.746167.636f756e74", "(14)"};
+    struct Pair {
+        uint8_t tag;
+        uint32_t count;
+    };
+    static_assert(sizeof(Pair) == 8 && offsetof(Pair, count) == 4);
+    Pair first{1, 41}, second{255, UINT32_MAX};
+    Pair saved{7, 7}, current{8, 8};
     Handle a = 123, b = 456;
     Owner tiny(0, 3), other(32), p(8);
-    CHECK(ebi_rt_v1_cell_alloc(&a, tiny, &word, first) == EBI_RT_SYSTEM_LIMIT);
-    CHECK(ebi_rt_v1_cell_alloc(&a, tiny, &byte, first) == EBI_RT_ENOMEM);
-    CHECK(ebi_rt_v1_cell_alloc(&a, p, &pair, bad) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_cell_alloc(&a, tiny, &word, &first.count) == EBI_RT_SYSTEM_LIMIT);
+    CHECK(ebi_rt_v1_cell_alloc(&a, tiny, &byte, &first.tag) == EBI_RT_ENOMEM);
+    CHECK(ebi_rt_v1_cell_alloc(&a, p, &pair, nullptr) == EBI_RT_BADARG);
     for (auto point : {EBI_RT_TEST_ALLOC, EBI_RT_TEST_CELL_INIT, EBI_RT_TEST_PUBLISH}) {
         OK(ebi_rt_test_fail_next(p, point, EBI_RT_ENOMEM));
-        CHECK(ebi_rt_v1_cell_alloc(&a, p, &pair, first) == EBI_RT_ENOMEM);
+        CHECK(ebi_rt_v1_cell_alloc(&a, p, &pair, &first) == EBI_RT_ENOMEM);
         idle(p);
     }
     CHECK(a == 123);
     auto wrong = pair;
-    wrong.version = 2;
-    CHECK(ebi_rt_v1_cell_alloc(&a, p, &wrong, first) == EBI_RT_ABI_MISMATCH);
+    wrong.version = EBI_RT_CELL_ABI - 1;
+    CHECK(ebi_rt_v1_cell_alloc(&a, p, &wrong, &first) == EBI_RT_ABI_MISMATCH);
     wrong = pair;
     for (auto name : {"u32", "record.demo.sample", "record.67.66.61", "record.67.6.61.62",
                       "record.67.66.61.zz", "record..61.61.62"}) {
         wrong.identity = name;
-        CHECK(ebi_rt_v1_cell_alloc(&a, p, &wrong, first) == EBI_RT_BADARG);
+        CHECK(ebi_rt_v1_cell_alloc(&a, p, &wrong, &first) == EBI_RT_BADARG);
     }
     wrong = word;
     wrong.identity = "u8";
-    CHECK(ebi_rt_v1_cell_alloc(&a, p, &wrong, first) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_cell_alloc(&a, p, &wrong, &first) == EBI_RT_BADARG);
     wrong = pair;
     wrong.size = 5; // Field widths alone omit three padding bytes.
-    CHECK(ebi_rt_v1_cell_alloc(&a, p, &wrong, first) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_cell_alloc(&a, p, &wrong, &first) == EBI_RT_BADARG);
     OK(ebi_rt_v1_alloc(&b, p, 1));
-    CHECK(ebi_rt_v1_cell_alloc(&a, p, &pair, first) == EBI_RT_ENOMEM);
-    CHECK(ebi_rt_v1_cell_load(saved, p, b, &byte) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_cell_alloc(&a, p, &pair, &first) == EBI_RT_ENOMEM);
+    CHECK(ebi_rt_v1_cell_load(&saved, p, b, &byte) == EBI_RT_BADARG);
     OK(ebi_rt_v1_free(p, b));
-    OK(ebi_rt_v1_cell_alloc(&a, p, &pair, first));
+    OK(ebi_rt_v1_cell_alloc(&a, p, &pair, &first));
     CHECK(ebi_rt_v1_require_initialized(p, a) == EBI_RT_BADARG);
     uint8_t outByte = 11;
     CHECK(ebi_rt_v1_check_range(p, a, 0, 1) == EBI_RT_BADARG);
@@ -498,49 +507,49 @@ void typedCells() {
     CHECK(ebi_rt_v1_alloc(&b, p, 1) == EBI_RT_ENOMEM);
     CHECK(stats(p).charged_bytes == 8 && stats(p).active_bytes == 8);
     CHECK(ebi_rt_v1_cell_free(other, a, &pair) == EBI_RT_NOT_OWNER);
-    CHECK(ebi_rt_v1_cell_load(saved, p, a, &word) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_cell_load(&saved, p, a, &word) == EBI_RT_BADARG);
     wrong = pair;
     wrong.identity = "record.64656d6f.6f74686572.746167.636f756e74";
-    CHECK(ebi_rt_v1_cell_take(saved, p, a, &wrong) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_cell_take(&saved, p, a, &wrong) == EBI_RT_BADARG);
     wrong = pair;
-    wrong.widths = "41";
-    CHECK(ebi_rt_v1_cell_store(p, a, &wrong, second) == EBI_RT_BADARG);
+    wrong.shape = "(41)";
+    CHECK(ebi_rt_v1_cell_store(p, a, &wrong, &second) == EBI_RT_BADARG);
     CHECK(ebi_rt_v1_free(p, a) == EBI_RT_BADARG);
     CHECK(ebi_rt_v1_write(p, a, 0, nullptr, 0) == EBI_RT_BADARG);
     ebi_rt_binary result{};
     CHECK(ebi_rt_v1_freeze(&result, p, a) == EBI_RT_BADARG);
     CHECK(ebi_rt_v1_read(&result, p, a, 0, 0) == EBI_RT_BADARG);
     CHECK(ebi_rt_v1_copy(p, a, 0, a, 0, 0) == EBI_RT_BADARG);
-    CHECK(ebi_rt_v1_cell_store(p, a, &pair, bad) == EBI_RT_BADARG);
+    CHECK(ebi_rt_v1_cell_store(p, a, &pair, nullptr) == EBI_RT_BADARG);
     OK(ebi_rt_test_fail_next(p, EBI_RT_TEST_CELL_STORE, EBI_RT_TRAP));
-    CHECK(ebi_rt_v1_cell_store(p, a, &pair, second) == EBI_RT_TRAP);
+    CHECK(ebi_rt_v1_cell_store(p, a, &pair, &second) == EBI_RT_TRAP);
     OK(ebi_rt_test_fail_next(p, EBI_RT_TEST_CELL_LOAD, EBI_RT_TRAP));
-    CHECK(ebi_rt_v1_cell_load(saved, p, a, &pair) == EBI_RT_TRAP);
-    CHECK(saved[0] == 7 && saved[1] == 7);
+    CHECK(ebi_rt_v1_cell_load(&saved, p, a, &pair) == EBI_RT_TRAP);
+    CHECK(saved.tag == 7 && saved.count == 7);
     auto before = stats(p);
-    OK(ebi_rt_v1_cell_load(saved, p, a, &pair));
-    OK(ebi_rt_v1_cell_store(p, a, &pair, second));
+    OK(ebi_rt_v1_cell_load(&saved, p, a, &pair));
+    OK(ebi_rt_v1_cell_store(p, a, &pair, &second));
     CHECK(stats(p).allocations == before.allocations);
-    OK(ebi_rt_v1_cell_take(current, p, a, &pair));
-    CHECK(saved[0] == 1 && saved[1] == 41 && current[0] == 255 && current[1] == UINT32_MAX);
+    OK(ebi_rt_v1_cell_take(&current, p, a, &pair));
+    CHECK(saved.tag == 1 && saved.count == 41 && current.tag == 255 && current.count == UINT32_MAX);
     CHECK(stats(p).copied_bytes - before.copied_bytes == 15);
     idle(p);
-    OK(ebi_rt_v1_cell_alloc(&b, p, &word, first));
-    CHECK(a != b && ebi_rt_v1_cell_load(saved, p, a, &pair) == EBI_RT_CLOSED);
+    OK(ebi_rt_v1_cell_alloc(&b, p, &word, &first.count));
+    CHECK(a != b && ebi_rt_v1_cell_load(&saved, p, a, &pair) == EBI_RT_CLOSED);
     OK(ebi_rt_v1_drop(p, a));
     CHECK(stats(p).charged_bytes == 4);
     OK(ebi_rt_test_fail_next(p, EBI_RT_TEST_CELL_TAKE, EBI_RT_ENOMEM));
-    CHECK(ebi_rt_v1_cell_take(saved, p, b, &word) == EBI_RT_ENOMEM);
-    CHECK(saved[0] == 1);
+    CHECK(ebi_rt_v1_cell_take(&saved, p, b, &word) == EBI_RT_ENOMEM);
+    CHECK(saved.tag == 1);
     CHECK(ebi_rt_v1_cell_free(p, b, &word) == EBI_RT_CLOSED);
     idle(p);
-    OK(ebi_rt_v1_cell_alloc(&a, p, &byte, first));
-    OK(ebi_rt_v1_cell_alloc(&b, p, &word, second));
+    OK(ebi_rt_v1_cell_alloc(&a, p, &byte, &first.tag));
+    OK(ebi_rt_v1_cell_alloc(&b, p, &word, &second.count));
     OK(ebi_rt_v1_cell_free(p, a, &byte));
     OK(ebi_rt_v1_drop(p, b));
     OK(ebi_rt_v1_drop(p, b));
     idle(p);
-    OK(ebi_rt_v1_cell_alloc(&b, p, &pair, first));
+    OK(ebi_rt_v1_cell_alloc(&b, p, &pair, &first));
     OK(ebi_rt_v1_context_exit(p));
     idle(p);
     ebi_rt_cell_stats counts{};
@@ -548,6 +557,148 @@ void typedCells() {
     CHECK(counts.allocations == 5 && counts.takes == 2 && counts.stores == 1 && counts.loads == 1);
     CHECK(counts.drops == 1 && counts.frees == 1 && counts.exit_reclaims == 1);
     record("typed_cells", EBI_RT_OK, p);
+}
+
+// Exercise the byte image directly, independently of the LLVM producer.
+void compositeCells() {
+    // {a, u8, f32, array(2,u16)} | b | {c, f64}
+    constexpr ebi_rt_cell_type sum{EBI_RT_CELL_ABI, 8, 24,
+                                   "sum:t61.24_tuple:2.13_array.2.3_u16:a62.5_tuple:t63.5_tuple",
+                                   "{(1f[2:2])()(d)}"};
+    using Image = std::array<uint8_t, 24>;
+    Image first, saved, next;
+    first.fill(0xcd);
+    first[0] = 0;
+    first[8] = 17;
+    uint32_t pi = 0x40490fdb;
+    std::memcpy(first.data() + 12, &pi, sizeof(pi));
+    uint16_t elements[] = {0x89ab, 0xcdef};
+    std::memcpy(first.data() + 16, elements, sizeof(elements));
+    Image expected{};
+    expected[8] = 17;
+    std::copy_n(first.begin() + 12, 8, expected.begin() + 12);
+
+    Handle cell = 42;
+    Owner over(0, 23), shortByOne(23), p(24);
+    CHECK(ebi_rt_v1_cell_alloc(&cell, over, &sum, first.data()) == EBI_RT_SYSTEM_LIMIT);
+    CHECK(ebi_rt_v1_cell_alloc(&cell, shortByOne, &sum, first.data()) == EBI_RT_ENOMEM);
+    CHECK(cell == 42);
+    idle(over);
+    idle(shortByOne);
+    OK(ebi_rt_v1_cell_alloc(&cell, p, &sum, first.data()));
+    CHECK(stats(p).charged_bytes == 24 && stats(p).copied_bytes == 10);
+    first.fill(0);
+    saved.fill(0xff);
+    OK(ebi_rt_v1_cell_load(saved.data(), p, cell, &sum));
+    CHECK(saved == expected && stats(p).copied_bytes == 20);
+
+    // Invalid input after an earlier changed field cannot partially commit.
+    next = saved;
+    next[8] = 255;
+    for (uint32_t invalid : {0x7fc00000u, 0x7f800000u, 0xff800000u}) {
+        std::memcpy(next.data() + 12, &invalid, sizeof(invalid));
+        CHECK(ebi_rt_v1_cell_store(p, cell, &sum, next.data()) == EBI_RT_BADARG);
+    }
+    next[0] = 3;
+    CHECK(ebi_rt_v1_cell_store(p, cell, &sum, next.data()) == EBI_RT_BADARG);
+    auto other = sum;
+    other.identity = "sum:t61.24_tuple:2.13_array.2.3_i16:a62.5_tuple:t63.5_tuple";
+    other.shape = "{(1f[2:h])()(d)}";
+    CHECK(ebi_rt_v1_cell_take(first.data(), p, cell, &other) == EBI_RT_BADARG);
+    CHECK(stats(p).copied_bytes == 20 && stats(p).charged_bytes == 24);
+    OK(ebi_rt_v1_cell_load(first.data(), p, cell, &sum));
+    CHECK(first == expected);
+
+    // A bare tag ignores every inactive byte, including nonfinite floats.
+    next.fill(0xff);
+    next[0] = 1;
+    OK(ebi_rt_v1_cell_store(p, cell, &sum, next.data()));
+    OK(ebi_rt_v1_cell_load(first.data(), p, cell, &sum));
+    CHECK(first == Image{1} && stats(p).copied_bytes == 32);
+    next[0] = 2;
+    CHECK(ebi_rt_v1_cell_store(p, cell, &sum, next.data()) == EBI_RT_BADARG);
+    uint64_t negativeZero = uint64_t{1} << 63;
+    std::memcpy(next.data() + 8, &negativeZero, sizeof(negativeZero));
+    OK(ebi_rt_v1_cell_store(p, cell, &sum, next.data()));
+    OK(ebi_rt_v1_cell_take(first.data(), p, cell, &sum));
+    Image last{2};
+    std::memcpy(last.data() + 8, &negativeZero, sizeof(negativeZero));
+    CHECK(saved == expected && first == last && stats(p).copied_bytes == 50);
+    idle(p);
+
+    // Reject inconsistent subtrees, repeated tags, malformed framing,
+    // stale shapes, and counts that cannot be represented on the target.
+    for (auto id : {"sum", "sum:t61.5_tuple:a62.5_tuple:t63.5_tuple",
+                    "sum:t61.24_tuple:1.13_array.2.3_u16:a62.5_tuple:t63.5_tuple",
+                    "sum:t61.24_tuple:2.13_array.3.3_u16:a62.5_tuple:t63.5_tuple",
+                    "sum:t61.24_tuple:2.13_array.2.3_i16:a62.5_tuple:t63.5_tuple",
+                    "sum:t61.24_tuple:2.13_array.2.3_u16:a61.5_tuple:t63.5_tuple",
+                    "sum:t61.24_tuple:2.13_array.2.3_u16:a62.5_tuple:a63.5_tuple",
+                    "sum:t61.24_tuple:2.13_array.2.3_u16:a62.5_tuple:t63.6_tuple",
+                    "sum:t61.24_tuple:2.13_array.2.3_u16:a62.5_tuple:t63.5_tuple@"}) {
+        auto invalid = sum;
+        invalid.identity = id;
+        CHECK(ebi_rt_v1_cell_alloc(&cell, p, &invalid, first.data()) == EBI_RT_BADARG);
+    }
+    for (auto shape :
+         {"{(1f[2:2])()(d)}x", "{(1f[2:2])()d}", "!3:{(1f[2:2])()(d)}", "{(1f[2:i])()(d)}",
+          "[9223372036854775808:2]", "[2:()]", "{(1f[02:2])()(d)}", "!32:{(1f[2:2])()(d)}"}) {
+        auto invalid = sum;
+        invalid.shape = shape;
+        CHECK(ebi_rt_v1_cell_alloc(&cell, p, &invalid, first.data()) == EBI_RT_BADARG);
+    }
+    idle(p);
+}
+
+void arrayCells() {
+    constexpr ebi_rt_cell_type floats{EBI_RT_CELL_ABI, 4, 12, "array.3.3_f32", "[3:f]"};
+    std::array<uint32_t, 3> values{0x00000001u, 0x80000000u, 0x7f7fffffu};
+    auto copy = values;
+    Owner p(12);
+    Handle cell{}, second{};
+    OK(ebi_rt_v1_cell_alloc(&cell, p, &floats, values.data()));
+    values[0] = 0;
+    values[2] = 0x7fc00000u;
+    CHECK(ebi_rt_v1_cell_store(p, cell, &floats, values.data()) == EBI_RT_BADARG);
+    OK(ebi_rt_v1_cell_take(values.data(), p, cell, &floats));
+    CHECK(values == copy && stats(p).copied_bytes == 24);
+    idle(p);
+
+    constexpr ebi_rt_cell_type empty{EBI_RT_CELL_ABI, 16, 0, "array.0.4_u128", "[0:Q]"};
+    Owner zero(0, 0);
+    OK(ebi_rt_v1_cell_alloc(&cell, zero, &empty, nullptr));
+    OK(ebi_rt_v1_cell_alloc(&second, zero, &empty, nullptr));
+    CHECK(cell != second && stats(zero).live_handles == 2 && !stats(zero).charged_bytes);
+    OK(ebi_rt_v1_cell_load(nullptr, zero, cell, &empty));
+    OK(ebi_rt_v1_cell_store(zero, cell, &empty, nullptr));
+    OK(ebi_rt_v1_cell_take(nullptr, zero, cell, &empty));
+    OK(ebi_rt_v1_cell_free(zero, second, &empty));
+    CHECK(!stats(zero).copied_bytes);
+    idle(zero);
+}
+
+template <typename Ordinal>
+void cellOrdinals(unsigned count) {
+    std::string shape = "{", identity = "sum";
+    for (unsigned i = 0; i < count; ++i) {
+        shape += "()";
+        // Six decimal digits also form distinct three-byte hex spellings.
+        identity += ":a" + std::to_string(100000 + i) + ".5_tuple";
+    }
+    shape += "}";
+    constexpr unsigned width = sizeof(Ordinal);
+    ebi_rt_cell_type type{EBI_RT_CELL_ABI, width, width, identity.c_str(), shape.c_str()};
+    Owner p(width);
+    Handle cell{};
+    Ordinal last = count - 1, seen{};
+    OK(ebi_rt_v1_cell_alloc(&cell, p, &type, &last));
+    if (count <= std::numeric_limits<Ordinal>::max()) {
+        Ordinal invalid = count;
+        CHECK(ebi_rt_v1_cell_store(p, cell, &type, &invalid) == EBI_RT_BADARG);
+    }
+    OK(ebi_rt_v1_cell_take(&seen, p, cell, &type));
+    CHECK(seen == last && stats(p).copied_bytes == 2 * width);
+    idle(p);
 }
 
 void failures() {
@@ -756,6 +907,12 @@ int main(int argc, char** argv) {
     borrowedBytes();
     rawFailures();
     typedCells();
+    compositeCells();
+    arrayCells();
+    cellOrdinals<uint8_t>(256);
+    cellOrdinals<uint16_t>(257);
+    cellOrdinals<uint16_t>(65536);
+    cellOrdinals<uint32_t>(65537);
     failures();
     inFlight(false);
     inFlight(true);

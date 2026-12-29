@@ -389,7 +389,7 @@ Status closeHandle(Context* ctx, Handle h, Close reason) {
 enum class CellOp { load, store, take, free };
 
 Status accessCell(Context* ctx, Handle h, const ebi_rt_cell_type* type, CellOp op,
-                  uint32_t* out = nullptr, const uint32_t* fields = nullptr) {
+                  void* out = nullptr, const void* value = nullptr) {
     return invoke(ctx, [&]() -> Status {
         Lock operation(ctx->operation);
         Lock table(ctx->table);
@@ -397,7 +397,7 @@ Status accessCell(Context* ctx, Handle h, const ebi_rt_cell_type* type, CellOp o
             return error;
         if (!type)
             return EBI_RT_BADARG;
-        if (type->version != EBI_RT_CELL_V1)
+        if (type->version != EBI_RT_CELL_ABI)
             return EBI_RT_ABI_MISMATCH;
         auto block = ctx->live.at(h).block;
         auto& layout = *block->cell;
@@ -406,14 +406,14 @@ Status accessCell(Context* ctx, Handle h, const ebi_rt_cell_type* type, CellOp o
         if (op == CellOp::free) {
             ctx->retire(h, Close::explicitFree);
         } else if (op == CellOp::store) {
-            if (!layout.fits(layout.widths, fields))
+            if (!layout.fits(value))
                 return EBI_RT_BADARG;
             if (auto error = ctx->fault(EBI_RT_TEST_CELL_STORE))
                 return error;
-            ctx->stats.copied_bytes += layout.store(block->bytes.get(), fields);
+            ctx->stats.copied_bytes += layout.copy(block->bytes.get(), value);
             ++ctx->cells.stores;
         } else {
-            if (!out && !layout.widths.empty())
+            if (!out && type->size)
                 return EBI_RT_BADARG;
             // Keep the storage pinned past the point of ownership transfer.
             bool take = op == CellOp::take;
@@ -421,7 +421,7 @@ Status accessCell(Context* ctx, Handle h, const ebi_rt_cell_type* type, CellOp o
                 ctx->retire(h, Close::take);
             if (auto error = ctx->fault(take ? EBI_RT_TEST_CELL_TAKE : EBI_RT_TEST_CELL_LOAD))
                 return error;
-            ctx->stats.copied_bytes += layout.load(out, block->bytes.get());
+            ctx->stats.copied_bytes += layout.copy(out, block->bytes.get());
             if (!take)
                 ++ctx->cells.loads;
         }
@@ -893,7 +893,7 @@ Status ebi_rt_v1_cell_stats(ebi_rt_cell_stats* out, Context* ctx) {
 }
 
 Status ebi_rt_v1_cell_alloc(Handle* out, Context* ctx, const ebi_rt_cell_type* type,
-                            const uint32_t* fields) {
+                            const void* value) {
     return invoke(ctx, [&]() -> Status {
         Lock operation(ctx->operation);
         Lock table(ctx->table);
@@ -903,22 +903,25 @@ Status ebi_rt_v1_cell_alloc(Handle* out, Context* ctx, const ebi_rt_cell_type* t
             return EBI_RT_CLOSED;
         if (ctx->stack.otherWorker() || ctx->parked())
             return EBI_RT_NOT_OWNER;
-        if (type->version != EBI_RT_CELL_V1)
+        if (type->version != EBI_RT_CELL_ABI)
             return EBI_RT_ABI_MISMATCH;
-        if (!CellLayout::valid(*type) || !CellLayout::fits(type->widths, fields))
-            return EBI_RT_BADARG;
+        // Establish both quota bounds before allocating metadata or
+        // traversing an array. No charge is visible before publication.
         Size size = type->size;
         if (size > ctx->limit)
             return EBI_RT_SYSTEM_LIMIT;
         if (size > ctx->stats.quota - ctx->stats.charged_bytes)
             return EBI_RT_ENOMEM;
+        auto layout = std::make_unique<CellLayout>();
+        if (!layout->initialize(*type) || !layout->fits(value))
+            return EBI_RT_BADARG;
         if (auto error = ctx->fault(EBI_RT_TEST_ALLOC))
             return error;
         auto block = std::make_shared<Storage>(ctx->stats, size);
-        block->cell = std::make_unique<CellLayout>(*type);
+        block->cell = std::move(layout);
         if (auto error = ctx->fault(EBI_RT_TEST_CELL_INIT))
             return error;
-        ctx->stats.copied_bytes += block->cell->store(block->bytes.get(), fields);
+        ctx->stats.copied_bytes += block->cell->copy(block->bytes.get(), value);
         if (auto error = ctx->publish(out, Kind::cell, {block, 0, size}, Initial::typed))
             return error;
         ctx->stats.charged_bytes += size;
@@ -927,16 +930,16 @@ Status ebi_rt_v1_cell_alloc(Handle* out, Context* ctx, const ebi_rt_cell_type* t
     });
 }
 
-Status ebi_rt_v1_cell_load(uint32_t* out, Context* ctx, Handle h, const ebi_rt_cell_type* type) {
+Status ebi_rt_v1_cell_load(void* out, Context* ctx, Handle h, const ebi_rt_cell_type* type) {
     return accessCell(ctx, h, type, CellOp::load, out);
 }
 
 Status ebi_rt_v1_cell_store(Context* ctx, Handle h, const ebi_rt_cell_type* type,
-                            const uint32_t* fields) {
-    return accessCell(ctx, h, type, CellOp::store, nullptr, fields);
+                            const void* value) {
+    return accessCell(ctx, h, type, CellOp::store, nullptr, value);
 }
 
-Status ebi_rt_v1_cell_take(uint32_t* out, Context* ctx, Handle h, const ebi_rt_cell_type* type) {
+Status ebi_rt_v1_cell_take(void* out, Context* ctx, Handle h, const ebi_rt_cell_type* type) {
     return accessCell(ctx, h, type, CellOp::take, out);
 }
 

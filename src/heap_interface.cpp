@@ -17,22 +17,21 @@ class Summary {
     std::ostringstream out;
 
     void payload(const std::string& key, const Ty& type) {
-        if (type->kind == K::Var) {
+        if (heapTemplate(type)) {
             // An exported alias template carries a constraint only. Concrete
             // signatures and operation sites must still supply real layouts.
-            out << "    cell " << std::quoted(key) << " parameter=" << std::quoted(type->name)
-                << " abi=cells-v1\n";
+            out << "    cell " << std::quoted(key) << " parameter=" << std::quoted(show(type))
+                << " abi=cells-v2\n";
             return;
         }
-        checkHeapStorage(type, type->loc);
-        auto layout =
-            solveLayout(type, layoutAbi(program.wordBits, program.layoutAbiName), type->loc);
-        out << "    cell " << std::quoted(key) << " identity=" << heapIdentity(type)
-            << " widths=" << std::quoted(heapWidths(type)) << " bytes=" << layout.size
+        auto [layout, identity, shape] =
+            heapLayout(type, layoutAbi(program.wordBits, program.layoutAbiName), type->loc);
+        out << "    cell " << std::quoted(key) << " identity=" << identity
+            << " shape=" << std::quoted(shape) << " bytes=" << layout.size
             << " align=" << layout.alignment << " offsets=[";
         for (size_t i = 0; i < layout.offsets.size(); i++)
             out << (i ? "," : "") << layout.offsets[i].second;
-        out << "] abi=cells-v1\n";
+        out << "] abi=cells-v2\n";
     }
     void typeAt(const std::string& key, const Ty& type) {
         if (!type)
@@ -56,18 +55,33 @@ class Summary {
         if (!f.sig || !f.contract)
             return;
         signature(key, *f.sig);
+        for (size_t i = 0; i < f.cellConstraints.size(); ++i)
+            payload(key + " constraint " + std::to_string(i + 1), f.cellConstraints[i]);
         if ((f.checkedExport || (f.instanceOf && f.instanceOf->checkedExport)) &&
             !program.packages->legacyBufferInputs.contains(f.module))
             for (size_t i = 0; i < f.sig->inputs.size(); ++i)
                 if (containsByteBuffer(f.sig->inputs[i]))
                     out << "    buffer-input-v1 " << std::quoted(key) << " argument=" << i + 1
                         << '\n';
-        unsigned operation{}, raw{};
+        unsigned operation{}, raw{}, call{}, reference{};
         walk(f.clauses, [&](const Node& e) {
             if (e->op == Op::Call && !e->erased && !e->target && e->module == "ebi_mem" &&
                 e->text == "alloc_uninit")
                 out << "    initialization-v1 " << std::quoted(key) << " operation=" << ++raw
                     << " region=" << (e->args.size() == 1 ? "heap" : "arena") << '\n';
+            // Both direct calls and callback references can select a generic
+            // body with local cells absent from the signature.
+            if ((e->op == Op::Call || e->op == Op::Ref) && !e->erased && e->target &&
+                e->target->instanceOf && !e->target->instanceOf->cellConstraints.empty()) {
+                const auto& source = *e->target->instanceOf;
+                auto position = e->op == Op::Call ? " call " + std::to_string(++call)
+                                                  : " reference " + std::to_string(++reference);
+                auto site = key + position + " " + source.name();
+                for (size_t i = 0; i < source.cellConstraints.size(); ++i)
+                    payload(
+                        site + " constraint " + std::to_string(i + 1),
+                        substitute(source.cellConstraints[i], e->target->specialization.arguments));
+            }
             if (e->op != Op::Call || e->module != "ebi_heap" || e->target || e->erased)
                 return;
             auto t = heapPayload(e->type, e->args.front()->type, e->text == "alloc");

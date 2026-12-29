@@ -79,7 +79,7 @@ llvm::json::Array updateReport(const RuntimeProgram& program) {
                             fields.push_back(Object{{"index", i + 1},
                                                     {"offset", layout.offsets[i]},
                                                     {"bits", write->bits(i)},
-                                                    {"slot_offset", 4 * i}});
+                                                    {"slot_offset", layout.offsets[i]}});
                             total += write->bits(i) / 8;
                         }
                         checked["fields"] = std::move(fields);

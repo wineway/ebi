@@ -193,18 +193,18 @@ int32_t ebi_rt_v1_stack_write(ebi_rt_context* ctx, void* slot, uint64_t offset, 
 int32_t ebi_rt_v1_stack_copy(ebi_rt_context* ctx, const void* source, uint64_t source_offset,
                              void* destination, uint64_t destination_offset, uint64_t size);
 
-/* Typed cell extension. Descriptors and field vectors are trusted C inputs.
- * Identity is u8, u32, or record.<module>.<tag>.<field>... with names in
- * lowercase hexadecimal UTF-8 bytes, including each declared field. Widths
- * is a NUL-terminated sequence of '1' and '4' in declaration order. The caller
- * supplies one uint32_t per logical field. Padding never crosses this ABI. */
-#define EBI_RT_CELL_V1 1u
+/* All cells pass a caller-owned image of type->size bytes at native field
+ * offsets. Input padding and inactive alternatives are ignored. Output
+ * snapshots clear both. A zero-sized image may be null. The shape uses
+ * scalar codes (cell_format.hpp), products (...), sums {(...)(...)},
+ * and arrays [count:element]. Each node uses its natural alignment. */
+#define EBI_RT_CELL_ABI 2u
 typedef struct ebi_rt_cell_type {
     uint32_t version;
     uint32_t alignment;
     uint64_t size;
     const char* identity;
-    const char* widths;
+    const char* shape;
 } ebi_rt_cell_type;
 
 typedef struct ebi_rt_cell_stats {
@@ -219,13 +219,13 @@ typedef struct ebi_rt_cell_stats {
 
 int32_t ebi_rt_v1_cell_stats(ebi_rt_cell_stats* out, ebi_rt_context* ctx);
 int32_t ebi_rt_v1_cell_alloc(ebi_rt_handle* out, ebi_rt_context* ctx, const ebi_rt_cell_type* type,
-                             const uint32_t* fields);
-int32_t ebi_rt_v1_cell_load(uint32_t* out, ebi_rt_context* ctx, ebi_rt_handle cell,
+                             const void* value);
+int32_t ebi_rt_v1_cell_load(void* out, ebi_rt_context* ctx, ebi_rt_handle cell,
                             const ebi_rt_cell_type* type);
 int32_t ebi_rt_v1_cell_store(ebi_rt_context* ctx, ebi_rt_handle cell, const ebi_rt_cell_type* type,
-                             const uint32_t* fields);
+                             const void* value);
 /* A failed snapshot after take accepts the owner still consumes the cell. */
-int32_t ebi_rt_v1_cell_take(uint32_t* out, ebi_rt_context* ctx, ebi_rt_handle cell,
+int32_t ebi_rt_v1_cell_take(void* out, ebi_rt_context* ctx, ebi_rt_handle cell,
                             const ebi_rt_cell_type* type);
 int32_t ebi_rt_v1_cell_free(ebi_rt_context* ctx, ebi_rt_handle cell, const ebi_rt_cell_type* type);
 

@@ -420,6 +420,18 @@ def test_proof_evidence():
     proof_inputs.extend([case("callback_total", source),
                          case("callback_check", source.replace("-total([diff/1,one/0,main/0])",
                                                               "-check({[diff/1,one/0,main/0],[total]})"))])
+    # A real source index in an ordinary callback has a premise at the
+    # argument. Preserve that premise even when it reduces to reflexivity.
+    proof_inputs.append(case("indexed_callback", """
+        -export([run/1]).
+        -check({[inspect/1, run/1], [pure]}).
+        -spec inspect(ebi:nat(N)) -> u32().
+        inspect(_) -> 3.
+        -spec run(ebi:nat(N)) -> u32().
+        run(A) ->
+            F = fun inspect/1,
+            F(A).
+    """))
     # Preserve the diagnostic comparison for an unsupported callback arity.
     diagnostics = []
     for attr in ("-total([diff/1]).", "-check({diff/1,[total]})."):
@@ -638,6 +650,14 @@ def test_source_calls():
     """
     unsupported(case("extent_sub_generic", vector), "value type T")
     proof_inputs.append(case("extent_sub", vector.replace("ebi:vec(Z,T)", "ebi:vec(Z,integer())")))
+    proof_inputs.append(case("cell_extent", """
+        -export([round/1]).
+        -spec round(array(ebi:sub(5,2),u16())) -> u16().
+        round(Values) ->
+            {ok,C} = ebi_heap:alloc(Values),
+            Snapshot = ebi_heap:take(C),
+            ebi_array:get(Snapshot,2).
+    """))
     path = case("extent_opaque", header + """
         -spec g(ebi:nat(N),ebi:vec(N,map())) -> ebi:nat().
         g(X,Xs) -> same(length(Xs),X,ebi:auto()).
@@ -1038,7 +1058,17 @@ def check_proofs():
         require("0 = ebi:sub(value#" in goals(name) and "unknown" not in goals(name), goals(name))
         symbol = name.replace("_", "_5f")
         require(f"(ef_{symbol}__diff__1 (fun (_ : unit) => ef_{symbol}__one__0))" in code, code)
+    premise = goals("indexed_callback")
+    site = re.search(r"goal #(\d+) .* indexed_callback:run/1 .* N = N value=\d+ binding=\d+", premise)
+    require(site and f"Definition ebi_goal_{site[1]} (k_N : nat) : (k_N = k_N)" in code, premise)
+    require(core.count("indexed_callback:inspect/1 evidence pure invoked at") == 1, core)
     require("ebi:add(X, 0) = X" in goals("actual_right"), goals("actual_right"))
+    # The native argument has a constant extent. Its source subtraction
+    # still has a distinct goal and a corresponding kernel-checked witness.
+    extent = goals("cell_extent")
+    witness = re.search(r"goal #(\d+) .* cell_extent:round/1 indexSub premise 2 <= 5$", extent)
+    require(witness and f"Definition ebi_goal_{witness[1]} : (2 <= 5)" in code, extent)
+    require("function cell_extent:round/1 (ebi:array(3, ebi:u16())) -> ebi:u16()" in runtime, runtime)
     require("__guarded__2 k_N (eq_refl : (k_N = k_N))" in code, code)
     require("ebi:length(" in goals("extent_ordinary_auto") and
             "List.length (proj1_sig " in code, goals("extent_ordinary_auto"))

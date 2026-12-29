@@ -110,7 +110,9 @@ def negative():
         ("initial(count) + 1", "initial(text) + 1", "14:11", "type mismatch"),
         ("initial(count) + 1", "initial(unknown) + 1", "14:19", "type mismatch"),
         ("initial(text) -> <<>>;", "", "11:1", "E_COVERAGE"),
-        ("payload(text) -> ebi:binary();", "", "7:1", "E_COVERAGE"),
+        # The front end checks coverage of the ordinary atom domain before translation.
+        ("payload(text) -> ebi:binary();", "", "7:1",
+         "E_NON_EXHAUSTIVE: non-exhaustive patterns in payload:payload/1, uncovered input {text}"),
         ("initial(count) + 1", "12 div initial(count)", "14:14", "E_DIV_ZERO"),
         ("initial(count) -> 0", "initial(count) -> 0 - 1", "11:21", "E_NAT_SUB"),
         ("initial(text) -> <<>>", "initial(text) -> <<255:4>>", "10:20", "E_ROCQ_UNSUPPORTED"),

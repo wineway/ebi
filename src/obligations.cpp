@@ -79,7 +79,7 @@ void quantify(const Ty& t,Subst& binders,const Subst& declared) {
     if (!t) return;
     if (t->kind==K::Val && t->args[0]->kind==K::Value)
         binders.insert_or_assign(t->args[0]->name,t->args[1]);
-    if (t->kind==K::Value && t->name!="-inf" && t->name!="+inf" && !binders.contains(t->name)) {
+    if (t->kind==K::Value && !binders.contains(t->name)) {
         auto domain=declared.contains(t->name)?declared.at(t->name):natural();
         binders.emplace(t->name,domain);
         // A vector's carrier can introduce further indices which do not
@@ -190,6 +190,9 @@ Nodes retainedStatements(const Nodes& body) {
     Nodes result;
     for (size_t i=0;i<body.size();++i) {
         auto& e=body[i];
+        // The checker proved every use of this capture-free binding was
+        // resolved statically. No argument or match test remains to run.
+        if (i+1<body.size() && e->op==Op::Match && e->erased) continue;
         if (i+1<body.size() && e->erased && e->op==Op::Call && e->target &&
             e->target->mode==Mode::Proof) {
             for (auto& arg : e->args)

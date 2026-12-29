@@ -1,6 +1,8 @@
 #include "ebi/generics.hpp"
 #include "ebi/checker.hpp"
 #include "ebi/generic_resources.hpp"
+#include "ebi/heap.hpp"
+#include "ebi/layout.hpp"
 #include "ebi/specialize.hpp"
 
 #include <algorithm>
@@ -962,6 +964,7 @@ Ty Checker::genericCall(const Node& e, Env& env, const Ty& hint) {
                 require(e, subst.at(name), substitute(bound, subst), env);
         }
         auto result = substitute(t, instanceArguments(subst));
+        constrainHeapUse(*current, e, subst);
         if (concrete)
             bindInstance(e, sig, subst, heads);
         return result;
@@ -975,6 +978,10 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
     if (!source || source->instanceOf)
         return;
     auto actual = instanceArguments(types);
+    for (const auto& constraint : source->cellConstraints) {
+        auto payload = substitute(constraint, actual);
+        heapLayout(payload, layoutAbi(program.wordBits, program.layoutAbiName), e->loc);
+    }
     auto identity = keyFor(heads, actual);
     auto& functions = program.modules.at(source->module).functions;
     auto select = [&](Function& f) {
@@ -1027,6 +1034,7 @@ void Checker::bindInstance(const Node& e, const Signature& sig, const Subst& typ
     auto& f = functions.emplace(key, *source).first->second;
     f.key = key;
     f.instanceOf = source;
+    f.cellConstraints.clear();
     f.instanceKey = std::move(identity);
     f.constructorBindings = heads;
     f.specialization = Specialization{actual};

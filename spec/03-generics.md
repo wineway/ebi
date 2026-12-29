@@ -143,7 +143,13 @@ All versions preserve the original function body, clause order, arity, input dom
 
 Check a concrete instance against the same requirements as its fully substituted source signature. Reusing an instance must preserve map field requirements, numeric formats, layout identities, callback permissions and the origins of returned resources. A partial instance keeps the constraints on its unresolved parameters. Enabling or disabling partial specialization and loading the definition through a checked package must preserve the call's type, permissions, effects and cleanup obligations.
 
+When [typed storage](04-numbers-layout.md#cell-layout) requires a concrete instance, resolve each statically known application of a generic function reference independently. Use the same substitution and checks as for a direct call, including when the only parameter is an array length. A capture-free name used only to select such calls needs no runtime closure. Preserve every evaluated operand, binding test, capture and observable use. Reject a remaining runtime use with unresolved storage constraints. An ordinary export must provide an entry for its entire declared input domain. A private instance used within the module cannot satisfy that requirement.
+
+A value index alone does not select a storage specialization. The referenced definition must require a concrete payload. Preserve each ordinary callback application and its evidence at the source invocation, including an immediately applied function reference. [Unbounded integer domains](04-numbers-layout.md#value-domains-and-formats) introduce no free parameter.
+
 Each checked instance determines the payload of a [typed heap object](10-library.md#heap) and must satisfy the [fixed storage constraints](04-numbers-layout.md#cell-layout). The compiler cannot generate an access while a type parameter remains unresolved or when only the size is known. Expanding a type alias preserves the original declaration identity, layout, and permissions. The type `cell(T)` is invariant in `T`. Permission to copy `T` grants no permission to copy its owner.
+
+A forwarding definition that fixes the element type of `array(N,T)` must still carry the storage obligation on `N`. Check the available type and usage requirements at each use. A pending storage obligation belongs to the enclosing template until substitution determines the complete payload. Recheck the call when instantiating the template. Optional specialization cannot produce a storage instance with an unresolved length.
 
 [Conditional matching](01-syntax.md#versions) branches directly on values. Explicit calls to `M:bind/2` still dispatch according to the declared behavior and its concrete implementation.
 

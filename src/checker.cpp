@@ -1,4 +1,5 @@
 #include "ebi/checker.hpp"
+#include "ebi/heap.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/numbers.hpp"
 #include "ebi/contracts.hpp"
@@ -715,6 +716,10 @@ void Checker::unify(const Ty& formal,const Ty& actual,const Node& e,Subst& subst
         unify(formal->args[0],modeType(a)?a->args[0]:a,e,subst,env,callbackInputs);
         return;
     }
+    if (heapCell(formal) && heapCell(base(a))) {
+        unify(formal->args.front(),base(a)->args.front(),e,subst,env,callbackInputs);
+        return;
+    }
     if (formal->kind==K::Var) {
         auto [it,first]=subst.emplace(formal->name,a);
         // Equal value domains can retain different machine formats after
@@ -948,6 +953,7 @@ Ty Checker::apply(const Node& e,const Signature& sig,const Nodes& args,Env& env,
                       (e->module.empty() || e->module=="erlang"));
         require(args[i],actual[i],t,env,ordinary);
     }
+    constrainHeapUse(*current,e,subst);
     genericUsage.add(current,e,subst);
     if (heads && !heads->empty()) {
         checkSelectedHeads(e,*heads,actual);
@@ -957,8 +963,9 @@ Ty Checker::apply(const Node& e,const Signature& sig,const Nodes& args,Env& env,
     // even when some element types are already concrete. Its enclosing
     // specialization rechecks this call with the selected implementation.
     else if (e->target && e->target->sig->constructors.empty()) {
-        if (requiresResourceInstance(e,sig,subst)) bindInstance(e,sig,subst,{});
-        else if (!subst.empty())
+        auto need=instanceNeed(e,sig,subst);
+        if (need==InstanceNeed::Required) bindInstance(e,sig,subst,{});
+        else if (need==InstanceNeed::Optional && !subst.empty())
             automaticInstance(e, sig, subst, env);
     }
     auto source=substitute(sig.output,subst);
@@ -1628,8 +1635,9 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
                 if (usageConstraint(bound)) requireUsage(e,sub.at(name),bound);
                 else require(e,sub.at(name),substitute(bound,sub),env);
             }
+            constrainHeapUse(*current,e,sub);
             genericUsage.add(current,e,sub);
-            if (requiresResourceInstance(e,sig,sub)) bindInstance(e,sig,sub,{});
+            if (instanceNeed(e,sig,sub)==InstanceNeed::Required) bindInstance(e,sig,sub,{});
             t=substitute(t,instanceArguments(sub));
         }
         return t;
@@ -1640,11 +1648,12 @@ Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {
             return apply(e,Signature{e->loc,{f->args[0]},f->args[1]},Nodes(xs.begin()+1,xs.end()),env,hint);
         if (f->kind!=K::Fun || f->args.size()!=xs.size())
             fail(e->loc,"expected a function of arity "+std::to_string(xs.size()-1)+", got "+show(f));
-        if (contains(f,K::Var)) {
-            // A statically bound generic fun may have distinct instances
-            // at each use. Keep the original binding and specialize only
-            // the application, preserving all argument evaluations.
-            if (auto ref=genericReference(*current,xs.front())) {
+        const bool typeGeneric=contains(f,K::Var);
+        if (typeGeneric || contains(f,K::Value)) {
+            // A cell may need a distinct instance for each array length.
+            // Other value indices belong to the checked callback application.
+            if (auto ref=genericReference(*current,xs.front());
+                ref && (typeGeneric || !ref->target->cellConstraints.empty())) {
                 e->op=Op::Call;
                 e->text=ref->text;
                 e->module=ref->module;
@@ -1817,6 +1826,7 @@ void Checker::run() {
         aggregateJoins.clear();
         checkedAggregates.clear();
     }
+    checkHeapInstances(program);
     genericUsage.resolve(program);
     sortInstances(program);
     nameVersions();

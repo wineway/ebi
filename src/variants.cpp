@@ -6,19 +6,27 @@
 #include <sstream>
 
 namespace ebi {
-std::optional<VariantAlternative> variantAlternative(const Ty& type) {
-    if (!type || type->layout)
+std::optional<VariantAlternative> taggedAlternative(const Ty& type) {
+    if (!type)
         return {};
     if (type->kind == K::Literal)
         return VariantAlternative{type->name, false, {}};
-    // Record types and map fields can also use Product internally. They
-    // must retain their own declaration and representation constraints.
-    if (type->kind != K::Product || !type->name.empty() || type->args.empty())
+    if (type->kind != K::Product || type->args.empty() ||
+        (!type->name.empty() && !type->name.starts_with('#')))
         return {};
     const auto& tag = type->args.front();
-    if (!tag || tag->kind != K::Literal || tag->layout)
+    if (!tag || tag->kind != K::Literal)
         return {};
     return VariantAlternative{tag->name, true, {type->args.begin() + 1, type->args.end()}};
+}
+
+std::optional<VariantAlternative> variantAlternative(const Ty& type) {
+    // The private ABI must not replace a declared representation.
+    if (!type || type->layout ||
+        (type->kind == K::Product &&
+         (!type->name.empty() || (!type->args.empty() && type->args.front()->layout))))
+        return {};
+    return taggedAlternative(type);
 }
 
 namespace {
@@ -36,9 +44,7 @@ bool closedField(const Ty& type) {
         return true;
     case K::Range:
         return type->args.size() == 2 && std::ranges::all_of(type->args, [](const Ty& bound) {
-                   return bound && (bound->kind == K::Integer ||
-                                    (bound->kind == K::Value &&
-                                     (bound->name == "-inf" || bound->name == "+inf")));
+                   return bound && (bound->kind == K::Integer || bound->kind == K::Unbounded);
                });
     case K::Fun: // A local callable field never receives a storage layout.
     case K::Union:

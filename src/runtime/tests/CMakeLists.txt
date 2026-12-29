@@ -14,14 +14,12 @@ if(EBI_ENABLE_GC)
 endif()
 ebi_runtime_test(native_mailbox mailbox.cpp "${CMAKE_CURRENT_BINARY_DIR}/mailbox-events.json")
 ebi_runtime_test(native_resident resident.cpp "${CMAKE_CURRENT_BINARY_DIR}/resident-events.jsonl")
-ebi_runtime_test(native_stack stack.cpp "${CMAKE_CURRENT_BINARY_DIR}/stack-events.jsonl")
-if(EBI_SANITIZE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    # The native branch intentionally validates pointers against the physical
-    # pthread stack. Keep ASan redzones, but don't move test slots to FakeStack.
-    target_compile_options(test_native_stack PRIVATE -fsanitize-address-use-after-return=never)
-endif()
 
 enable_language(C)
+ebi_runtime_test(native_stack stack.cpp "${CMAKE_CURRENT_BINARY_DIR}/stack-events.jsonl")
+target_sources(test_native_stack PRIVATE native_slots.c)
+target_compile_features(test_native_stack PRIVATE c_std_11)
+
 function(ebi_c_probe target library)
     add_executable(${target} c_abi.c ${ARGN})
     target_compile_features(${target} PRIVATE c_std_11)

@@ -14,7 +14,7 @@
 namespace ebi::aot {
 namespace {
 struct Format {
-    std::string operation, identity, widths;
+    std::string operation, identity, shape;
     uint64_t size{};
     unsigned alignment{};
     auto operator<=>(const Format&) const = default;
@@ -39,7 +39,7 @@ void collect(std::map<unsigned, Site>& sites, const RuntimeClauses& clauses,
             if (!t)
                 fail(e->loc, "E_CELL_ARTIFACT: missing checked payload");
             auto layout = solveLayout(t, layoutAbi(wordBits), e->loc);
-            Format f{e->text, heapIdentity(t), heapWidths(t), layout.size.get_ui(),
+            Format f{e->text, heapIdentity(t), heapShape(t), layout.size.get_ui(),
                      layout.alignment};
             auto& first = e->args.front();
             auto binding = e->text != "alloc" && first->op == Op::Var ? first->binding : 0;
@@ -171,7 +171,7 @@ Format inspect(const llvm::CallBase& call, llvm::StringRef op, const Loc& loc) {
                 bytes.consume_back(llvm::StringRef("\0", 1)) && !bytes.contains('\0'));
         return bytes.str();
     };
-    require(number(0) == EBI_RT_CELL_V1);
+    require(number(0) == EBI_RT_CELL_ABI);
     return {op.str(), text(3), text(4), number(2), static_cast<unsigned>(number(1))};
 }
 } // namespace
@@ -179,7 +179,7 @@ Format inspect(const llvm::CallBase& call, llvm::StringRef op, const Loc& loc) {
 bool update::Claim::matches(const llvm::CallInst& call) const {
     auto format = inspect(call, "store", location());
     return write.write && siteId(call) == write.write && format.identity == write.identity &&
-           format.widths == write.widths && format.size == bytes && format.alignment == alignment;
+           format.shape == shape && format.size == bytes && format.alignment == alignment;
 }
 
 bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized) {

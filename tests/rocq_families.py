@@ -1,7 +1,10 @@
-"""RI4. Check indexed family declarations, recursion and constructor evidence."""
+"""RI4. Check finite and indexed family declarations, recursion and constructor evidence."""
 
+import json
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -150,6 +153,60 @@ def failures(ebi, root):
         "chain(0, A)) | ebi:ctor(other, chain(0, A))"), "5:7")
 
 
+def finite(ebi, root):
+    source = HERE / "rocq" / "finite.ebi"
+    (root / source.name).write_bytes(source.read_bytes())
+    native = sys.argv[2:]
+    action = ["build", "-o", "out", "-O3"] if native else ["check"]
+    core = subprocess.check_output([ebi, *action, source.name, "--dump-core", "--emit-rocq",
+                                    "finite.v"], cwd=root, text=True, timeout=360)
+    model = (root / "finite.v").read_text()
+    evidence(core, model)
+    families = dict(re.findall(r"^  rocq verified family (\S+) by (\w+)$", core, re.M))
+    require(families.keys() == {"finite:packet/2", "finite:color/0", "finite:item/1"}, families)
+    packet, item, color = [families["finite:" + n] for n in ("packet/2", "item/1", "color/0")]
+    definitions = dict(re.findall(r"^Definition (\w+) (.*)$", model, re.M))
+    body = definitions[packet]
+    tags = [positive(packet + "\0" + form + tag) for form, tag in
+            zip("attttt", ("none", "empty", "both", "one", "wrapped", "raw"))]
+    require([body.index(t) for t in tags] == sorted(body.index(t) for t in tags), body)
+    for expected in ("(T0 : Type) (T1 : Type)", "(prod T1 (prod T0 unit))", f"({item} T0)",
+                     f"({color})", "Z.of_nat (List.length items) = 2%Z",
+                     "-32768 <= z <= 32767", "0 <= z <= 4294967295",
+                     positive("record6:finite6:sample5:count5:value")):
+        require(expected in body, (expected, body))
+    for sign, infinity in ((0x80000000, 0x7F800000), (0x8000000000000000, 0x7FF0000000000000)):
+        for start in (0, sign):
+            require(f"{start} <= bits < {start + infinity}" in body, (start, infinity, body))
+    for tag in ("red", "green", "blue"):
+        require(positive(color + "\0a" + tag) in definitions[color], tag)
+    require(not re.search(r"\b(?:Axiom|Admitted|Parameter|admit)\b", model), "open model")
+    if native:
+        cxx, runtime, sanitize, *link = native
+        cells = json.loads((root / "out/finite.abi.json").read_bytes())["cells"]
+        require({(c["shape"], c["logical_bytes"]) for c in cells} ==
+                {("{()()(14)({()(4)})({()()()})((4d)[2:2](hf))}", 40)}, cells)
+        flags = ["-fsanitize=address,undefined"] if sanitize.lower() in {"1", "true", "on"} else []
+        subprocess.run([cxx, "-std=c++20", "-I", HERE.parent / "src/runtime", *flags,
+                        source.with_suffix(".cpp"), "out/finite.o", runtime, "-pthread",
+                        *shlex.split(" ".join(link)), "-o", "host"], cwd=root, check=True, timeout=90)
+        subprocess.run([root / "host"], cwd=root, check=True, timeout=30)
+    # A finite declaration still requires its prover. Unsupported fields
+    # must be rejected even when no client selects their constructor.
+    for text, expected in [
+        (source.read_text(), "E_ROCQ_TOOL"),
+        (source.read_text().replace("{i16(),f32()}", "fun(() -> u32())")
+         .split("-layout(color", 1)[0].replace("-export([round/1]).", ""), "E_ROCQ_UNSUPPORTED"),
+        ("-module(finite).\n-inductive([tree/1]).\n"
+         "-type tree(A) :: {leaf,A} | {branch,tree(A),tree(A)}.\n", "E_ROCQ_UNSUPPORTED"),
+    ]:
+        (root / source.name).write_text(text)
+        p = subprocess.run([ebi, "check", source.name, "--dump-core"], capture_output=True, text=True,
+                           cwd=root, env={**os.environ, "EBI_ROCQ": str(root / "absent")}, timeout=60)
+        require(p.returncode == 1 and expected in p.stderr and "verified family" not in p.stdout,
+                (expected, p.stderr, p.stdout[-300:]))
+
+
 def main(ebi):
     with TemporaryDirectory(prefix="ebi-rocq-families-") as folder:
         root = Path(folder)
@@ -159,6 +216,7 @@ def main(ebi):
         require(core.splitlines()[:1] == ["4"], core[:500])
         audit(core, (root / "family_cases.v").read_text())
         failures(ebi, root)
+        finite(ebi, root)
 
 
 if __name__ == "__main__":

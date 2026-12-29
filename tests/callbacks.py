@@ -159,6 +159,41 @@ ignore(_) -> 42.
     runtime = dump.split("runtime-core entry=", 1)[1]
     assert "call first -> callbacks:first/2" in runtime and "ref one -> callbacks:one/0" in runtime
 
+    # Unbounded endpoints and array indices in ordinary callbacks must
+    # preserve each invocation, including a directly applied reference.
+    for domain in ("integer()", "non_neg_integer()", "neg_integer()"):
+        program = f"""-module(callbacks).
+-export([run/1]).
+-check({{[id/1, run/1], [pure]}}).
+-spec id({domain}) -> {domain}.
+id(X) -> X.
+-spec run({domain}) -> {domain}.
+run(X) ->
+    F = fun id/1,
+    F((fun id/1)(X)).
+"""
+        dump = invoke(f"closed callback domain {domain}", program, "check",
+                      "--dump-core", "--dump-runtime", no_prover=True)
+        core, runtime = dump.split("runtime-core entry=", 1)
+        assert core.count("callbacks:id/1 evidence pure invoked at") == 2, core
+        assert runtime.count(" apply :: ") == 2, runtime
+
+    program = """-module(callbacks).
+-export([run/1]).
+-check({[inspect/1, run/1], [pure]}).
+-spec inspect(array(N,u32())) -> u32().
+inspect(_) -> 3.
+-spec run(array(N,u32())) -> u32().
+run(A) ->
+    F = fun inspect/1,
+    F(A).
+"""
+    dump = invoke("array length without storage constraints", program, "check",
+                  "--dump-core", "--dump-runtime", no_prover=True)
+    core, runtime = dump.split("runtime-core entry=", 1)
+    assert core.count("callbacks:inspect/1 evidence pure invoked at") == 1, core
+    assert runtime.count(" apply :: ") == 1, runtime
+
     pure = """-module(callbacks).
 -check({quot/2, [pure]}).
 -spec quot(integer(), integer()) -> integer().

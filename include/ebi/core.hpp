@@ -147,6 +147,9 @@ struct Function {
     // followed through forwarding definitions and recursive groups.
     std::map<std::pair<std::string, std::string>, Loc> usage;
     std::optional<DerivedFunction> derived;
+    // Payloads whose storage depends on template arguments. Retain these
+    // even when expanding an alias removes a constrained parameter.
+    Types cellConstraints;
     std::string name() const { return module + ":" + label(key); }
     bool pure() const { return mode != Mode::Runtime; }
     bool erased() const;

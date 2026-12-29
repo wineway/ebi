@@ -1,6 +1,8 @@
 #include "../runtime/ebi_runtime.h"
 #include "continuation.hpp"
+#include "ebi/layout.hpp"
 
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Support/MathExtras.h>
 
 #include <cstddef>
@@ -59,19 +61,23 @@ V* Emitter::Resident::base(llvm::Function* segment) const {
     return segment->getArg(2);
 }
 
+uint64_t Emitter::Resident::slot(uint64_t size, llvm::Align align) {
+    const auto offset = llvm::alignTo(extent, align);
+    if (align.value() > alignment || offset > INT64_MAX - alignment ||
+        size > INT64_MAX - alignment - offset)
+        reject(emitter.current->source.loc, "unrepresentable resident frame");
+    extent = offset + size;
+    return offset;
+}
+
 void Emitter::Resident::reserve(V* value) {
     if (offsets.contains(value))
         return;
     const auto& layout = emitter.output.getDataLayout();
     auto* type = value->getType();
     const auto align = layout.getABITypeAlign(type);
-    auto size = layout.getTypeAllocSize(type).getFixedValue();
-    const auto offset = llvm::alignTo(extent, align);
-    if (align.value() > alignment || offset > INT64_MAX - alignment ||
-        size > INT64_MAX - alignment - offset)
-        reject(emitter.current->source.loc, "unrepresentable resident frame");
+    const auto offset = slot(layout.getTypeAllocSize(type).getFixedValue(), align);
     offsets.emplace(value, offset);
-    extent = offset + size;
 
     // Write once when the value becomes available. A PHI belongs to the
     // start of its block, even if liveness was discovered several branches
@@ -102,6 +108,84 @@ V* Emitter::Resident::reload(Builder& builder, V* frame, V* value) {
                                              "frame.value");
     offsets.emplace(loaded, offset);
     return loaded;
+}
+
+void Emitter::Resident::snapshot(llvm::AllocaInst* storage, unsigned source, const Value& result,
+                                 const Loc& loc) {
+    const auto& layout = emitter.output.getDataLayout();
+    const auto bytes = layout.getTypeAllocSize(storage->getAllocatedType()).getFixedValue();
+    const auto index = images.size();
+    auto visit = [&](auto&& self, const Value& value) -> void {
+        if (value.kind == Value::View) {
+            // Only views defined by this snapshot are eligible. In particular,
+            // a caller's array and a derived slice have no such definition.
+            int64_t delta{};
+            auto* root = llvm::GetPointerBaseWithConstantOffset(value.data, delta, layout, false);
+            if (root != storage || delta < 0 || !value.localSequence || !value.type ||
+                !arrayContainer(value.type) || value.type->name != "array" ||
+                !llvm::isa<llvm::ConstantInt>(value.length))
+                reject(loc, "invalid snapshot array definition");
+            auto part = solveLayout(value.type, layoutAbi(emitter.program.wordBits), loc);
+            auto at = static_cast<uint64_t>(delta);
+            if (at > bytes || part.size > bytes - at ||
+                storage->getAlign().value() < part.alignment || at % part.alignment)
+                reject(loc, "array outside its snapshot image");
+            if (images.size() == index)
+                images.push_back({storage, source, bytes});
+            projections.emplace(value.data, Projection{index, at, value.type, value.length});
+        }
+        for (const auto& field : value.fields)
+            self(self, field);
+    };
+    visit(visit, result);
+}
+
+const Emitter::Resident::Projection* Emitter::Resident::projection(const Value& value) const {
+    if (value.kind != Value::View || !value.localSequence)
+        return nullptr;
+    auto it = projections.find(value.data);
+    if (it == projections.end() || value.length != it->second.length ||
+        !equal(value.type, it->second.type))
+        return nullptr;
+    return &it->second;
+}
+
+void Emitter::Resident::reserveImage(size_t index) {
+    auto& image = images.at(index);
+    if (!image.offset)
+        image.offset = slot(image.bytes, image.storage->getAlign());
+}
+
+V* Emitter::Resident::project(Builder& builder, V* frame, const Projection& view) {
+    const auto& image = images.at(view.image);
+    if (!image.offset)
+        reject(emitter.current->source.loc, "missing resident snapshot");
+    auto* address =
+        builder.CreateInBoundsGEP(builder.getInt8Ty(), frame,
+                                  builder.getInt64(image.offset + view.offset), "frame.projection");
+    projections.emplace(address, view);
+    return address;
+}
+
+void Emitter::Resident::placeImages() {
+    // Liveness is complete now. Redirect the original snapshot destination
+    // into its activation so no native pointer or payload copy crosses a wait.
+    for (const auto& image : images) {
+        if (!image.offset)
+            continue;
+        auto* fn = image.storage->getFunction();
+        Builder at(emitter.context);
+        if (fn == entry->getFunction())
+            at.SetInsertPoint(entry->getParent(), std::next(entry->getIterator()));
+        else {
+            auto& block = fn->getEntryBlock();
+            at.SetInsertPoint(&block, block.getFirstInsertionPt());
+        }
+        auto* address = at.CreateInBoundsGEP(at.getInt8Ty(), base(fn), at.getInt64(image.offset),
+                                             "frame.snapshot");
+        image.storage->replaceAllUsesWith(address);
+        image.storage->eraseFromParent();
+    }
 }
 
 void Emitter::returnStatus(V* status, llvm::CallInst* transfer) {
@@ -208,6 +292,7 @@ void Emitter::Resident::finish(const Values& inputs) {
         return;
     emitter.resident = nullptr;
     if (!registrations.empty()) {
+        placeImages();
         extent = llvm::alignTo(extent, alignment);
         for (size_t i = invokes; i < emitter.invokes.size(); ++i)
             if (emitter.invokes[i].getAsObject()->get("start")) {

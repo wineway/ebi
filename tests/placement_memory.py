@@ -48,7 +48,7 @@ def artifacts(out, level):
     check(checks.items() <= abi["status"].items(), abi["status"])
     check(Counter(c["operation"] for c in abi["cells"]) == {"alloc": 2, "take": 2}, abi["cells"])
     for cell in abi["cells"]:
-        check((cell["identity"], cell["widths"], cell["logical_bytes"]) == ("u32", "4", 4), cell)
+        check((cell["identity"], cell["shape"], cell["logical_bytes"]) == ("u32", "4", 4), cell)
 
     sites = allocation_sites()
     expected = Counter()

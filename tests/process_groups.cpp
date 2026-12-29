@@ -338,7 +338,7 @@ ebi_rt_view_root keepView(Context* ctx) {
 Status park(void* out, Context* ctx, const void*) {
     turn(out, ctx);
     ebi_rt_handle buffer{}, cell{};
-    constexpr ebi_rt_cell_type word{EBI_RT_CELL_V1, 4, 4, "u32", "4"};
+    constexpr ebi_rt_cell_type word{EBI_RT_CELL_ABI, 4, 4, "u32", "4"};
     constexpr uint32_t field = 0xdeadbeef;
     ok(ebi_rt_v1_alloc(&buffer, ctx, 4));
     ok(ebi_rt_v1_cell_alloc(&cell, ctx, &word, &field));

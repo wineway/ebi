@@ -102,7 +102,10 @@ Ty range(std::optional<mpz_class> lo, std::optional<mpz_class> hi) {
         if (*lo > *hi) return ty(K::Bottom);
         if (*lo == *hi) return integer(*lo);
     }
-    return ty(K::Range,{}, {lo ? integer(*lo) : value("-inf"),hi ? integer(*hi) : value("+inf")});
+    // Infinite endpoints are closed constants. Only real value indices can
+    // participate in substitution, specialization or proof quantification.
+    return ty(K::Range, {}, {lo ? integer(*lo) : ty(K::Unbounded, "-inf"),
+                             hi ? integer(*hi) : ty(K::Unbounded, "+inf")});
 }
 Ty natural() { return range(0,{}); }
 Ty boolean() { return ty(K::Union,{}, {atom("true"), atom("false")}); }
@@ -788,7 +791,7 @@ std::string TypeText::body(const Ty& t) const {
     case K::Bottom: return "none()";
     case K::Atom: return "atom()";
     case K::Literal: return name(t->name);
-    case K::Integer: case K::Var: case K::Value: case K::Meta: case K::Level:
+    case K::Integer: case K::Unbounded: case K::Var: case K::Value: case K::Meta: case K::Level:
         return t->name;
     case K::Float: return t->module=="ebi" ? "ebi:" + t->name + "()" : "float()";
     case K::Pid: return "pid()";

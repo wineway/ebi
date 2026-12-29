@@ -14,7 +14,7 @@ using Type = ebi_rt_cell_type;
 extern "C" {
 int ebi_12_cell_updates_swap8_2(H*, C*, uint8_t, H);
 int ebi_12_cell_updates_swap32_2(H*, C*, H, uint32_t);
-int __real_ebi_rt_v1_cell_store(C*, H, const Type*, const uint32_t*);
+int __real_ebi_rt_v1_cell_store(C*, H, const Type*, const void*);
 int __real_ebi_rt_v1_drop(C*, H);
 }
 
@@ -75,14 +75,17 @@ void exercise(const Type& type, uint32_t next, int status) {
 }
 } // namespace
 
-extern "C" int __wrap_ebi_rt_v1_cell_store(C* ctx, H h, const Type* type, const uint32_t* fields) {
+extern "C" int __wrap_ebi_rt_v1_cell_store(C* ctx, H h, const Type* type, const void* fields) {
     assert(++event.writes == 1 && !event.drops);
     verify(ctx, h, event.oldValue);
-    assert(type && type->version == EBI_RT_CELL_V1 && type->size == event.type->size &&
+    assert(type && type->version == EBI_RT_CELL_ABI && type->size == event.type->size &&
            type->alignment == event.type->alignment &&
            !std::strcmp(type->identity, event.type->identity) &&
-           !std::strcmp(type->widths, event.type->widths));
-    assert(fields && fields[0] == event.newValue);
+           !std::strcmp(type->shape, event.type->shape));
+    assert(fields);
+    uint32_t actual{};
+    std::memcpy(&actual, fields, type->size);
+    assert(actual == event.newValue);
     // Exercise the two statuses outside the runtime's injection API too.
     int result = event.status > EBI_RT_TRAP ? event.status
                                             : __real_ebi_rt_v1_cell_store(ctx, h, type, fields);
@@ -98,7 +101,7 @@ extern "C" int __wrap_ebi_rt_v1_drop(C* ctx, H h) {
 }
 
 int main() {
-    const Type byte{EBI_RT_CELL_V1, 1, 1, "u8", "1"}, word{EBI_RT_CELL_V1, 4, 4, "u32", "4"};
+    const Type byte{EBI_RT_CELL_ABI, 1, 1, "u8", "1"}, word{EBI_RT_CELL_ABI, 4, 4, "u32", "4"};
     for (uint32_t n = 0; n <= UINT8_MAX; ++n)
         exercise(byte, n, 0);
     for (uint32_t n : {0u, 1u, 255u, 256u, 0x80000000u, UINT32_MAX})

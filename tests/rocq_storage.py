@@ -171,10 +171,11 @@ def protected_sites(case, out, model):
         return
 
     abi = json.loads((work / "out" / f"{module}.abi.json").read_bytes())
-    scalar = {"type": "ebi:u32()", "bytes": 4, "alignment": 4, "passing": "scalar"}
+    scalar = {"type": "ebi:u32()", "bytes": 4, "alignment": 4}
+    parameter = {**scalar, "passing": "scalar"}
     fn, = (row for row in abi["entries"] if row["function"] == name)
     assert fn["visibility"] == ("internal" if case == CELL_AFTER else "external")
-    assert fn["parameters"] == [scalar, scalar] and not fn["tagged"]
+    assert fn["parameters"] == [parameter, parameter] and not fn["tagged"]
     assert fn["payload"] == {**scalar, "passing": "caller-owned result slot"}
     assert not any(u["function"] == name for u in abi["updates"])
     operations = [row for row in abi["operations"] if row["function"] == fn["symbol"]]
@@ -185,7 +186,7 @@ def protected_sites(case, out, model):
     assert {(row["operation"], str(row["value_id"])) for row in operations} == (
         {("ebi_heap:" + op, site) for op, site in sites} | {("div", division), ("try/after", attempt)})
     for row in cells:
-        assert row["identity"] == "u32" and row["logical_bytes"] == 4 and row["widths"] == "4"
+        assert row["identity"] == "u32" and row["logical_bytes"] == 4 and row["shape"] == "4"
         assert row["payload"] == scalar
         assert "ebi_rt_v1_cell_" + row["operation"] in abi["runtime_imports"]
     events = [row for row in abi["ownership"] if row["function"] == name]

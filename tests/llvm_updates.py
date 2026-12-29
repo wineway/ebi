@@ -370,7 +370,7 @@ def cell_mutations(text):
         return entry(text, f"ebi_12_cell_updates_swap{bits}_2")
 
     def change(pattern, replacement, bits=32):
-        return edit_entry(text, helper(bits), pattern, replacement)
+        return f"swap{bits}", edit_entry(text, helper(bits), pattern, replacement)
 
     descriptor = r"(@ebi_rt_v1_cell_store\([^\n]+?)(@cell\.layout(?:\.\d+)?)"
     other = re.search(descriptor, helper(8).group())[2]
@@ -378,7 +378,7 @@ def cell_mutations(text):
     yield "entry", change(r"icmp (eq|ne) ptr %out, null",
                           lambda match: "icmp " + ("eq" if match[1] == "ne" else "ne") + " ptr %out, null")
     yield "new field", change(r"store i32 %\d+,", "store i32 42,")
-    yield "width", change("zext i8", "sext i8", 8)
+    yield "byte source", change(r"store i8 %\d+,", "store i8 42,", 8)
     yield "error status", change("i32 11,", "i32 12,")
     yield "store owner", change(r"(@ebi_rt_v1_cell_store\([^\n]+?i64 )%\d+", r"\g<1>0")
     yield "return owner", change(r"store i64 %\d+, ptr %out", "store i64 0, ptr %out")
@@ -394,22 +394,22 @@ def record_mutations(text):
     mirror = entry(text, "ebi_14_record_updates_reverse_2")
 
     def change(pattern, replacement, count=1):
-        return edit_entry(text, packet, pattern, replacement, count)
+        return "replace", edit_entry(text, packet, pattern, replacement, count)
 
     # Match the values feeding the actual store, including the second unpack
     # in the unoptimized emitter. Altering an unused load may vanish in llc.
-    slots = re.findall(r"store i32 (%\d+), ptr (%\d+),", packet.group())
+    slots = re.findall(r"store i(?:8|32) (%\d+), ptr (%\d+),", packet.group())
     assert len(slots) == 5
     left, right = slots[2][0], slots[3][0]
     yield "swap equal widths", change(rf"store i32 ({left}|{right}),",
                                       lambda m: f"store i32 {right if m[1] == left else left},", 2)
-    yield "duplicate byte", change(f"store i32 {slots[1][0]},", f"store i32 {slots[0][0]},")
+    yield "duplicate byte", change(f"store i8 {slots[1][0]},", f"store i8 {slots[0][0]},")
     yield "partial field", change(rf"{left} = load i32, ptr (%\d+), align 1",
                                   rf"%part = load i8, ptr \1, align 1" + f"\n  {left} = zext i8 %part to i32")
-    mark = re.search(rf"{slots[4][0]} = zext i8 (%\d+) to i32", packet.group())[1]
+    mark = slots[4][0]
     yield "padding", change(rf"{mark} = load i8, ptr %\d+,",
                             f"%gap = getelementptr inbounds i8, ptr %1, i64 2\n  {mark} = load i8, ptr %gap,")
-    yield "sign extension", change("zext i8", "sext i8")
+    yield "missing byte", change(r"store i8 %\d+, ptr %\d+, align \d+", "")
     yield "null input", change(r"icmp ne ptr %1, null", "icmp ne ptr %context, null")
     descriptor = r"(@ebi_rt_v1_cell_store\([^\n]+?)(@cell\.layout(?:\.\d+)?)"
     other = re.search(descriptor, mirror.group())[2]
@@ -440,10 +440,10 @@ def string_relocations(image):
 
 
 def descriptor_edits(image):
-    layout = struct.pack("<IIQ", 1, 4, 4)
+    layout = struct.pack("<IIQ", 2, 4, 4)
     assert image.count(layout) == image.count(b"u32\0") == 1
     yield "identity", image.replace(b"u32\0", b"u31\0")
-    for fields in ((2, 4, 4), (1, 1, 4), (1, 4, 1)):
+    for fields in ((1, 4, 4), (2, 1, 4), (2, 4, 1)):
         yield "descriptor", image.replace(layout, struct.pack("<IIQ", *fields))
     # Redirect each string pointer independently through its RELA addend.
     descriptor = image.index(layout)
@@ -471,7 +471,7 @@ def record_descriptor_edits(image, identities):
     # bytes, field widths or even the set of strings in the object.
     other = refs[identities[1].encode()][1]
     widths = next(offset for pos, offset, _ in string_relocations(image) if pos == field + 8)
-    for dest, src in ((ref, other), (widths, refs[b"4444"][1])):
+    for dest, src in ((ref, other), (widths, refs[b"(4444)"][1])):
         edited = bytearray(image)
         edited[dest + 8:dest + 24] = image[src + 8:src + 24]
         yield "identity", edited
@@ -560,7 +560,7 @@ def record_cells(level):
         assert write["field_bytes"] == sum(map(int, widths))
         assert (write["layout_bytes"], write["alignment"]) == ((16, 4) if fields else (0, 1))
         assert write["fields"] == [
-            {"index": i + 1, "offset": off, "slot_offset": 4 * i, "bits": 8 * int(widths[i])}
+            {"index": i + 1, "offset": off, "slot_offset": off, "bits": 8 * int(widths[i])}
             for i, off in enumerate(offsets)]
         assert write["validation"] == dict.fromkeys(("before_ir", "after_ir", "elf"), "checked")
         assert dump.count(f'checked store v{op["value_id"]} cell={identity} '
@@ -570,6 +570,8 @@ def record_cells(level):
 
 def check_cells(source, level, dest, identities=()):
     module = source.stem
+    sites = {key.split(":")[1].split("/")[0]: row["write"]["source"]
+             for key, row in records(dest, module).items()}
     args = ["-fsanitize=address,undefined"] if SANITIZE else []
     driver = root / (module + "-driver.o")
     exe = dest / "run"
@@ -606,15 +608,16 @@ def check_cells(source, level, dest, identities=()):
         # a different (even equivalent) object produced without IR passes.
         expected = None if object_file.read_bytes() == contents else "E_CELL_ARTIFACT:"
         run(PROBE, source, fake, level, "--verify-only", error=expected)
-        for label, model in mutations(path.read_text()):
+        for label, (function, model) in mutations(path.read_text()):
             edited = fake / "altered.ll"
             edited.write_text(model)
             reason = run(PROBE, source, edited, level, "--verify-update-ir", error="E_UPDATE_ARTIFACT")
-            location = f"{source.name}:" + ("8:10" if label == "width" else site)
+            location = sites[function]
             # Require a concrete dataflow diagnosis for these counterexamples
             # in both representations, even if the instruction mix changes.
             detail = {"duplicate byte": "changed source of field 2", "padding": "reading padding",
-                      "partial field": "wrong field width", "error status": "wrong return status",
+                      "partial field": "partial field or padding in merged load",
+                      "error status": "wrong return status",
                       "missing cleanup": "missing write, result or failure cleanup"}.get(label, "")
             assert location in reason and detail in reason, (label, reason)
             run(LLC, "-filetype=obj", "-relocation-model=pic", "-O=" + level[-1],

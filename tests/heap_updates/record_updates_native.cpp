@@ -7,11 +7,12 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 using C = ebi_rt_context;
 using H = ebi_rt_handle;
 using Type = ebi_rt_cell_type;
-using Fields = std::array<uint32_t, 5>;
+using Image = std::array<uint8_t, 16>;
 
 struct Packet {
     uint8_t tag, mode;
@@ -27,7 +28,7 @@ int ebi_14_record_updates_replace_2(H*, C*, H, const Packet*);
 int ebi_14_record_updates_reverse_2(H*, C*, const Packet*, H);
 int ebi_14_record_updates_packed_2(H*, C*, const Quad*, H);
 int ebi_14_record_updates_empty_2(H*, C*, H, const Empty*);
-int __real_ebi_rt_v1_cell_store(C*, H, const Type*, const uint32_t*);
+int __real_ebi_rt_v1_cell_store(C*, H, const Type*, const void*);
 int __real_ebi_rt_v1_drop(C*, H);
 }
 
@@ -36,14 +37,27 @@ struct Event {
     C* context;
     H owner;
     const Type* type;
-    Fields initial, next;
+    Image initial, next;
     int status;
     uint64_t storage{};
     unsigned stores{}, drops{};
 } event;
 
-void verify(H handle, const Fields& expected) {
-    Fields actual{};
+// Read only live native fields. Host padding is deliberately nonzero.
+Image snapshot(const Type& type, const void* data) {
+    Image image{};
+    if (std::string_view(type.shape) == "(11441)") {
+        auto* src = static_cast<const uint8_t*>(data);
+        std::memcpy(image.data(), src, 2);
+        std::memcpy(image.data() + 4, src + 4, 9);
+    } else if (type.size) {
+        std::memcpy(image.data(), data, type.size);
+    }
+    return image;
+}
+
+void verify(H handle, const Image& expected) {
+    Image actual{};
     assert(!ebi_rt_v1_cell_load(actual.data(), event.context, handle, event.type));
     assert(actual == expected);
     if (handle == event.owner) {
@@ -53,12 +67,14 @@ void verify(H handle, const Fields& expected) {
 }
 
 template <typename Record, typename Call>
-void exercise(const Type& type, const Record& input, Fields next, int status, Call call) {
+void exercise(const Type& type, const Record& input, int status, Call call) {
     C* ctx{};
     assert(!ebi_rt_v1_context_create(&ctx, EBI_RT_ABI_V1, 2 * type.size, type.size));
-    Fields old{};
-    for (size_t i = 0; type.widths[i]; ++i)
-        old[i] = next[i] ^ (type.widths[i] == '1' ? UINT8_MAX : UINT32_MAX);
+    auto next = snapshot(type, &input);
+    auto old = next;
+    for (auto& byte : old)
+        byte ^= UINT8_MAX;
+    old = snapshot(type, old.data());
     // Leave no spare quota. Even two empty records must be distinct owners.
     H owner{}, other{}, out = UINT64_MAX;
     assert(!ebi_rt_v1_cell_alloc(&other, ctx, &type, old.data()));
@@ -97,18 +113,15 @@ void exercise(const Type& type, const Record& input, Fields next, int status, Ca
 }
 } // namespace
 
-extern "C" int __wrap_ebi_rt_v1_cell_store(C* ctx, H h, const Type* type, const uint32_t* fields) {
+extern "C" int __wrap_ebi_rt_v1_cell_store(C* ctx, H h, const Type* type, const void* fields) {
     assert(ctx == event.context && h == event.owner && ++event.stores == 1 && !event.drops);
-    assert(type && type->version == EBI_RT_CELL_V1 && type->size == event.type->size &&
+    assert(type && type->version == EBI_RT_CELL_ABI && type->size == event.type->size &&
            type->alignment == event.type->alignment &&
            !std::strcmp(type->identity, event.type->identity) &&
-           !std::strcmp(type->widths, event.type->widths));
+           !std::strcmp(type->shape, event.type->shape));
     verify(h, event.initial);
-    uint64_t bytes{};
-    for (size_t i = 0; type->widths[i]; ++i) {
-        assert(fields && fields[i] == event.next[i]);
-        bytes += type->widths[i] - '0';
-    }
+    assert(fields && snapshot(*type, fields) == event.next);
+    auto bytes = std::string_view(type->shape) == "(11441)" ? 11u : type->size;
     ebi_rt_stats before{}, after{};
     assert(!ebi_rt_v1_stats(&before, ctx));
     // ABI mismatch and waiting are outside the one-shot injection API.
@@ -131,10 +144,10 @@ extern "C" int __wrap_ebi_rt_v1_drop(C* ctx, H h) {
 int main(int argc, char** argv) {
     // Identities are encoded from the fixture names by the Python driver.
     assert(argc == 5);
-    Type packet{EBI_RT_CELL_V1, 4, 16, argv[1], "11441"};
-    Type mirror{EBI_RT_CELL_V1, 4, 16, argv[2], "11441"};
-    Type quad{EBI_RT_CELL_V1, 4, 16, argv[3], "4444"};
-    Type empty{EBI_RT_CELL_V1, 1, 0, argv[4], ""};
+    Type packet{EBI_RT_CELL_ABI, 4, 16, argv[1], "(11441)"};
+    Type mirror{EBI_RT_CELL_ABI, 4, 16, argv[2], "(11441)"};
+    Type quad{EBI_RT_CELL_ABI, 4, 16, argv[3], "(4444)"};
+    Type empty{EBI_RT_CELL_ABI, 1, 0, argv[4], "()"};
     Packet p;
     std::memset(&p, 0xa5, sizeof p);
     p.tag = 255;
@@ -142,17 +155,16 @@ int main(int argc, char** argv) {
     p.left = 0x80000001;
     p.right = 0x12345678;
     p.mark = 128;
-    Fields fields{p.tag, p.mode, p.left, p.right, p.mark};
     Quad q{0, 1, 0x80000000, UINT32_MAX};
     for (int status = 0; status <= EBI_RT_WAITING; ++status) {
-        exercise(packet, p, fields, status, ebi_14_record_updates_replace_2);
-        exercise(mirror, p, fields, status, [](H* out, C* ctx, H h, const Packet* v) {
+        exercise(packet, p, status, ebi_14_record_updates_replace_2);
+        exercise(mirror, p, status, [](H* out, C* ctx, H h, const Packet* v) {
             return ebi_14_record_updates_reverse_2(out, ctx, v, h);
         });
-        exercise(quad, q, {q[0], q[1], q[2], q[3]}, status, [](H* out, C* ctx, H h, const Quad* v) {
+        exercise(quad, q, status, [](H* out, C* ctx, H h, const Quad* v) {
             return ebi_14_record_updates_packed_2(out, ctx, v, h);
         });
-        exercise(empty, Empty{}, {}, status, ebi_14_record_updates_empty_2);
+        exercise(empty, Empty{}, status, ebi_14_record_updates_empty_2);
     }
     std::puts("ok");
 }

@@ -53,16 +53,16 @@ decltype(ebi_rt_v1_cell_store) __real_ebi_rt_v1_cell_store;
 decltype(ebi_rt_v1_cell_take) __real_ebi_rt_v1_cell_take;
 decltype(ebi_rt_v1_cell_free) __real_ebi_rt_v1_cell_free;
 decltype(ebi_rt_v1_drop) __real_ebi_rt_v1_drop;
-int __wrap_ebi_rt_v1_cell_alloc(H* h, C* c, const Layout* t, const uint32_t* fields) {
+int __wrap_ebi_rt_v1_cell_alloc(H* h, C* c, const Layout* t, const void* fields) {
     return observe("alloc", __real_ebi_rt_v1_cell_alloc(h, c, t, fields));
 }
-int __wrap_ebi_rt_v1_cell_load(uint32_t* fields, C* c, H h, const Layout* t) {
+int __wrap_ebi_rt_v1_cell_load(void* fields, C* c, H h, const Layout* t) {
     return observe("load", __real_ebi_rt_v1_cell_load(fields, c, h, t));
 }
-int __wrap_ebi_rt_v1_cell_store(C* c, H h, const Layout* t, const uint32_t* fields) {
+int __wrap_ebi_rt_v1_cell_store(C* c, H h, const Layout* t, const void* fields) {
     return observe("store", __real_ebi_rt_v1_cell_store(c, h, t, fields));
 }
-int __wrap_ebi_rt_v1_cell_take(uint32_t* fields, C* c, H h, const Layout* t) {
+int __wrap_ebi_rt_v1_cell_take(void* fields, C* c, H h, const Layout* t) {
     return observe("take", __real_ebi_rt_v1_cell_take(fields, c, h, t));
 }
 int __wrap_ebi_rt_v1_cell_free(C* c, H h, const Layout* t) {

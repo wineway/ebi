@@ -158,16 +158,26 @@ class Resolver {
     // instantiation, even when the expanded type forgets that parameter.
     const Alias* typeAlias{};
     Types genericCells;
+    Function* definition{};
 
     void cellArgument(const Ty& payload,const Loc& use) {
-        if (payload->kind==K::Var && typeAlias &&
-            std::ranges::any_of(typeAlias->params,[&](const Ty& param) {
-                return param->name==payload->name;
-            })) {
-            genericCells.push_back(payload);
-            return;
+        if (heapTemplate(payload)) {
+            if (typeAlias) {
+                checkHeapTemplate(payload,use);
+                visitTypes(payload,[&](const Ty& param) {
+                    if ((param->kind==K::Var || param->kind==K::Value) &&
+                        std::ranges::none_of(typeAlias->params,[&](const Ty& formal) {
+                            return formal->name==param->name;
+                        }))
+                        fail(use,"E_HEAP_STORAGE: unbound cell parameter "+show(param));
+                });
+                genericCells.push_back(payload);
+                return;
+            }
+            if (definition)
+                return constrainHeap(*definition,payload,use);
         }
-        checkHeapStorage(payload,use);
+        heapLayout(payload,layoutAbi(p.wordBits,p.layoutAbiName),use);
     }
 
     static bool symbolicDomain(const Ty& t) {
@@ -521,6 +531,7 @@ class Resolver {
             }
         };
         visitTypes(body,findIndex);
+        for (size_t i=firstCell;i<genericCells.size();++i) visitTypes(genericCells[i],findIndex);
         for (size_t i=start;i<subtractions.size();++i) visitTypes(subtractions[i],findIndex);
         for (size_t i=0; i<size; ++i) {
             auto& param=a->params[i]->name;
@@ -545,7 +556,7 @@ class Resolver {
         return expanded;
     }
 public:
-    explicit Resolver(Program& program) : p(program) {}
+    explicit Resolver(Program& program,Function* f=nullptr) : p(program),definition(f) {}
     Ty aliasBody(const Alias& alias) {
         auto previous=typeAlias;
         typeAlias=&alias;
@@ -811,7 +822,7 @@ void Program::resolve() {
                 auto& sig = *f.sig;
                 std::vector<Types> discarded(sig.inputs.size()+1);
                 auto resolveOne = [&](Ty& t,size_t slot) {
-                    Resolver resolver(*this);
+                    Resolver resolver(*this,m.header ? nullptr : &f);
                     t=resolver.resolve(name,t);
                     auto lost=resolver.discarded(t);
                     discarded[slot].insert(discarded[slot].end(),lost.begin(),lost.end());

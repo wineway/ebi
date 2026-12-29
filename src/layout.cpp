@@ -1,6 +1,9 @@
 #include "ebi/layout.hpp"
+#include "ebi/arrays.hpp"
 #include "ebi/backend.hpp"
 #include "ebi/numbers.hpp"
+#include "ebi/variants.hpp"
+#include "runtime/cell_format.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -16,21 +19,66 @@ LayoutAbi layoutAbi(unsigned wordBits, std::string_view name) {
                 std::to_string(wordBits) + "-bit words");
 }
 
-namespace {
-mpz_class roundUp(const mpz_class& n, unsigned alignment) {
-    return ((n + alignment - 1) / alignment) * alignment;
-}
-
-Ty constantLength(const Ty& t) {
+Ty layoutLength(const Ty& t) {
     if (t->kind != K::Calc)
         return t;
     Types xs;
     for (auto& x : t->args)
-        xs.push_back(constantLength(x));
+        xs.push_back(layoutLength(x));
     auto n = calc(t->name, std::move(xs));
     if (n->kind == K::Integer && *lower(n) < 0)
         fail(t->loc, "E_NAT_SUB: natural number subtraction underflow in array layout");
     return n;
+}
+
+Ty layoutExtents(const Ty& type) {
+    if (!contains(type, K::Calc))
+        return type;
+    // Substitution deliberately retains arithmetic in proof obligations.
+    // Use a separate view for physical types, reducing only closed lengths.
+    auto visit = [](auto&& self, const Ty& t) -> Ty {
+        if (!t || t->args.empty())
+            return t;
+        Types args = t->args;
+        for (auto& arg : args)
+            arg = self(self, arg);
+        if (arrayContainer(t) && args.size() == 2 && args.front()->kind == K::Calc) {
+            auto length = layoutLength(args.front());
+            if (length->kind == K::Integer)
+                args.front() = std::move(length);
+        }
+        return withArgs(t, std::move(args));
+    };
+    return visit(visit, type);
+}
+
+Types layoutAlternatives(const Ty& t, const Loc& use) {
+    if (t->kind == K::Union)
+        return t->args;
+    if (t->kind != K::Adt || !t->layout || t->layout->constructors.empty() ||
+        t->args.size() != t->layout->parameters.size())
+        fail(use, "E_LAYOUT: missing concrete constructors for " + show(t));
+    Subst fields;
+    for (size_t i = 0; i < t->args.size(); ++i)
+        fields.emplace(t->layout->parameters[i], t->args[i]);
+    Types arms;
+    for (const auto& ctor : t->layout->constructors)
+        arms.push_back(layoutExtents(substitute(ctor, fields)));
+    return arms;
+}
+
+Ty layoutBranch(const Ty& arm) {
+    if (arm->kind == K::Product && arm->name.starts_with('#'))
+        return arm;
+    Types fields;
+    if (arm->kind == K::Product && !arm->args.empty())
+        fields.assign(arm->args.begin() + 1, arm->args.end());
+    return ty(K::Product, {}, std::move(fields));
+}
+
+namespace {
+mpz_class roundUp(const mpz_class& n, unsigned alignment) {
+    return ((n + alignment - 1) / alignment) * alignment;
 }
 
 class Solver {
@@ -75,27 +123,18 @@ class Solver {
         unsigned alignment = 1;
         bool packed = t->layout && t->layout->mode == "packed";
         for (auto& branch : t->args) {
-            auto tag = branch;
-            Types fields;
-            bool record = branch->kind == K::Product && branch->name.starts_with('#');
-            if (branch->kind == K::Product && !branch->args.empty()) {
-                tag = branch->args.front();
-                if (!record)
-                    fields.assign(branch->args.begin() + 1, branch->args.end());
-            }
-            if (tag->kind != K::Literal || !tags.insert(tag->name).second)
+            auto arm = taggedAlternative(branch);
+            if (!arm || !tags.insert(arm->tag).second)
                 reject(t, "expected distinct atom or tagged tuple alternatives");
-            // A record alternative is an entity in its own right. Keep the
-            // declaration's packing and storage types inside the payload.
-            auto data = record ? branch
-                               : withLayout(ty(K::Product, {}, std::move(fields)),
-                                            packed ? t->layout : nullptr);
+            auto data = layoutBranch(branch);
+            if (packed && !data->layout)
+                data = withLayout(data, t->layout);
             auto layout = solve(data);
             payload = std::max(payload, layout.size);
             if (!packed)
                 alignment = std::max(alignment, layout.alignment);
         }
-        unsigned bytes = tags.size() <= 256 ? 1 : tags.size() <= 65536 ? 2 : 4;
+        unsigned bytes = runtime::tagBytes(tags.size());
         auto start = roundUp(bytes, alignment);
         unsigned tagAlignment = packed ? 1 : bytes;
         return {
@@ -114,18 +153,10 @@ class Solver {
         } else if (t->kind == K::Union) {
             result = variant(t);
         } else if (t->kind == K::Adt && t->layout && !t->layout->constructors.empty()) {
-            auto& parameters = t->layout->parameters;
-            if (parameters.size() != t->args.size())
-                reject(t, "wrong number of layout arguments");
-            Subst fields;
-            for (size_t i = 0; i < parameters.size(); ++i)
-                fields.emplace(parameters[i], t->args[i]);
-            Types alternatives;
-            for (auto& ctor : t->layout->constructors)
-                alternatives.push_back(substitute(ctor, fields));
+            auto alternatives = layoutAlternatives(t, use);
             result = variant(withLayout(ty(K::Union, {}, std::move(alternatives)), t->layout));
         } else if (t->kind == K::Name && t->module == "ebi" && t->name == "array") {
-            auto length = constantLength(t->args[0]);
+            auto length = layoutLength(t->args[0]);
             if (length->kind != K::Integer || *lower(length) < 0)
                 reject(t, "array layout requires a known non-negative length");
             if (*lower(length) >= (mpz_class(1) << abi.wordBits))
@@ -270,8 +301,8 @@ void validateTargetLayouts(const RuntimeProgram& program, const TargetSpec& targ
         if (n != q.result)
             fail(q.syntax->loc, "E_LAYOUT_MISMATCH: " + show(q.syntax) +
                                     (q.inType ? " in type or proof" : " in observable expression") +
-                                    " requires " + q.result.get_str() + ", " + description +
-                                    " = " + n.get_str());
+                                    " requires " + q.result.get_str() + ", " + description + " = " +
+                                    n.get_str());
     }
 }
 

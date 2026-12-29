@@ -51,9 +51,9 @@ def package(name):
 def interfaces():
     archive = package("cell_owner")
     data = archive.read_bytes()
-    assert b'cell "type counter/0" identity=u32 widths="4" bytes=4 align=4' in data
-    assert b'cell "type box/1" parameter="T" abi=cells-v1' in data
-    assert b"heap-updates-v1" in data and b" abi=cells-v1" in data
+    assert b'cell "type counter/0" identity=u32 shape="4" bytes=4 align=4' in data
+    assert b'cell "type box/1" parameter="T" abi=cells-v2' in data
+    assert b"heap-updates-v1" in data and b" abi=cells-v2" in data
     dest = root / "release"
     client = source("client", (CASES / "client.ebi").read_text())
     cmd = [EBI, PACKAGE, client, archive, "--emit-interface", "-o", dest]
@@ -73,7 +73,7 @@ def interfaces():
     for old, new, code in [(b"INTERFACE 3", b"INTERFACE 2", "E_INTERFACE:"),
                            (b"identity=u32", b"identity=u16", "E_INTERFACE_CONTRACT:"),
                            (b"bytes=4", b"bytes=8", "E_INTERFACE_CONTRACT:"),
-                           (b"abi=cells-v1", b"abi=cells-v9", "E_INTERFACE_CONTRACT:")]:
+                           (b"abi=cells-v2", b"abi=cells-v9", "E_INTERFACE_CONTRACT:")]:
         bad = root / "changed.ebii"
         assert old in data
         bad.write_bytes(data.replace(old, new, 1))
@@ -94,7 +94,7 @@ def interfaces():
 
     sample = package("typed_sample")
     original = (CASES / "typed_sample.ebi").read_text()
-    assert 'widths="14" bytes=8 align=4 offsets=[0,4]' in sample.read_text()
+    assert 'shape="(14)" bytes=8 align=4 offsets=[0,4]' in sample.read_text()
     # Same nominal signature and same total bytes. Change field identity,
     # then the first field's width without changing the other offsets.
     for changed in (original.replace("tag ::", "kind ::"),
@@ -125,6 +125,70 @@ def interfaces():
         run(EBI, "check", CASES / "cell_updates.ebi", "--require-interface", changed,
             error="E_INTERFACE_CONTRACT:")
     print("v3 interface replay, layouts, stale evidence and transactional rollback passed")
+
+
+def generic_cells():
+    provider = source("heap_box", """-module(heap_box).
+-export_ebi([round/1]).
+-specialize(round/1, [{A,u8()}, {A,i128()}]).
+-spec round(A) -> A.
+round(X) -> {ok,C}=ebi_heap:alloc(X), ebi_heap:take(C).
+""")
+    library = root / "heap-library"
+    run(EBI, PACKAGE, provider, "-o", library, "--emit-interface")
+    provider.unlink()
+    archive = library / "heap_box.ebii"
+    summary = archive.read_text()
+    assert 'cell "heap_box:round/1 constraint 1" parameter="A" abi=cells-v2' in summary
+    assert 'identity=u8 shape="1" bytes=1' in summary
+    assert 'identity=i128 shape="q" bytes=16' in summary
+    assert "identity=u64" not in summary
+
+    client = source("box_client", """-module(box_client).
+-export([get/1,via/1,selected/1]).
+-spec get(u64()) -> u64().
+get(X) -> heap_box:round(X).
+-spec applyto(B,fun((B)->B)) -> B.
+applyto(X,F) -> F(X).
+-spec via(i16()) -> i16().
+via(X) -> applyto(X,fun heap_box:round/1).
+-spec through(U) -> U.
+through(X) -> applyto(X,fun heap_box:round/1).
+-spec selected(f32()) -> f32().
+selected(X) -> through(X).
+""")
+    out = root / "box_release"
+    args = [EBI, PACKAGE, client, archive, "-o", out, "--emit-interface"]
+    run(*args)
+    saved = files(out)
+    run(*args, "--no-normalization-cache")
+    assert files(out) == saved and archive.read_text() == summary
+    combined = saved[Path("box_client.ebii")].decode()
+    assert ('cell "box_client:get/1 call 1 heap_box:round/1 constraint 1" '
+            'identity=u64 shape="8" bytes=8 align=8 offsets=[] abi=cells-v2') in combined
+    assert ('cell "box_client:via/1 reference 1 heap_box:round/1 constraint 1" '
+            'identity=i16 shape="h" bytes=2 align=2 offsets=[] abi=cells-v2') in combined
+    assert 'cell "box_client:through/1 constraint 1" parameter="U" abi=cells-v2' in combined
+    assert ('cell "box_client:selected/1 call 1 box_client:through/1 constraint 1" '
+            'identity=f32 shape="f" bytes=4 align=4 offsets=[] abi=cells-v2') in combined
+    if RUNTIME:
+        abi = json.loads(saved[Path("box_client.abi.json")])
+        assert {(s["operation"], s["identity"]) for s in abi["cells"]} == {
+            (op, name) for name in ("u8", "i128", "u64", "i16", "f32") for op in ("alloc", "take")}
+    for ty, original, other in (("u64()", 'identity=u64 shape="8"', 'identity=i64 shape="l"'),
+                                ("i16()", 'identity=i16 shape="h"', 'identity=u16 shape="2"'),
+                                ("f32()", 'identity=f32 shape="f"', 'identity=u32 shape="4"')):
+        invalid = source("bad_use", client.read_text().replace("box_client", "bad_use")
+                         .replace(ty, "binary()"))
+        run(EBI, PACKAGE, invalid, archive, "-o", out, "--emit-interface", error="E_HEAP_STORAGE")
+        assert files(out) == saved
+        # A different machine type of the same size must invalidate each use,
+        # even though no cell handle appears in either signature.
+        changed = root / "stale.ebii"
+        changed.write_text(combined.replace(original, other, 1))
+        run(EBI, "check", client, archive, "--require-interface", changed,
+            error="E_INTERFACE_CONTRACT")
+        assert files(out) == saved
 
 
 def entries(dump, name):
@@ -384,5 +448,6 @@ def relations():
 with TemporaryDirectory(prefix="ebi-interfaces-") as tmp:
     root = Path(tmp)
     interfaces()
+    generic_cells()
     cell_contracts()
     relations()

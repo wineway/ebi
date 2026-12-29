@@ -1,6 +1,7 @@
 #include "ebi/arrays.hpp"
 #include "ebi/checker.hpp"
 #include "ebi/contracts.hpp"
+#include "ebi/heap.hpp"
 #include "ebi/slice_loans.hpp"
 
 #include <algorithm>
@@ -20,7 +21,10 @@ bool arrayContainer(const Ty& t) {
 }
 
 bool needsArrays(const Ty& t) {
-    return t && (arrayContainer(t) || filtered(t) || std::ranges::any_of(t->args, needsArrays));
+    // A cell passes one opaque resource. Its inline elements become array
+    // values with their own lifetime only on load or take.
+    return t && !heapCell(t) &&
+           (arrayContainer(t) || filtered(t) || std::ranges::any_of(t->args, needsArrays));
 }
 
 bool containsSlice(const Ty& t) {
@@ -108,14 +112,14 @@ bool writableSlice(const Ty& t) {
 
 namespace {
 void validateType(const Ty& t, unsigned wordBits, const Loc& loc, bool parameter = false) {
-    if (!needsArrays(t))
+    if (!t)
         return;
-    if (modeType(t) && (t->name == "borrow_mut" || t->name == "unique") &&
+    if (modeType(t) && (t->name == "borrow_mut" || t->name == "unique") && needsArrays(t) &&
         !(parameter && writableSlice(t)))
         fail(t->loc,
              "E_SLICE_PERMISSION: only a byte slice parameter can require an exclusive loan");
     const auto& site = t->loc.file.empty() ? loc : t->loc;
-    if (t->kind == K::Fun || t->kind == K::Pi)
+    if ((t->kind == K::Fun || t->kind == K::Pi) && needsArrays(t))
         fail(site, "E_ARRAY_CONTEXT: indirect array calls need a checked representation contract");
     if (containsSlice(t) && !arrayContainer(t) && !modeType(t) &&
         (resourceType(t) || (t->kind != K::Product && t->kind != K::Union)))

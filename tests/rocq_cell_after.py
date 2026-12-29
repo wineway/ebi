@@ -66,7 +66,7 @@ def audit_reports(batch, checked, level):
 
     abi = report("abi")
     profile = "ebi-checked-probe-v1" if checked else "ebi-test-v1"
-    check(abi["abi"] == profile + "+resources-v1+cells-v1" and abi["optimization"] == level
+    check(abi["abi"] == profile + "+resources-v1+cells-v2" and abi["optimization"] == level
           and "reproduced ELF, runtime unbound" in abi["cell_validation"], batch)
     names = ("ok", "badarith", "match", "resource_trap", "resource_enomem", "resource_system_limit")
     check([abi["status"][name] for name in names] == [0, 1, 3, 7, 11, 12], abi["status"])
@@ -97,8 +97,8 @@ def audit_reports(batch, checked, level):
     check({"ebi_rt_v1_cell_" + op for op in sites} <= set(abi["runtime_imports"]), batch)
     for e in abi["cells"]:
         value, location = sites[e["operation"]]
-        check(e["function"] == guarded["symbol"] and e["abi"] == 1 and e["identity"] == "u32"
-              and e["logical_bytes"] == 4 and e["widths"] == "4" and e["payload"]["alignment"] == 4
+        check(e["function"] == guarded["symbol"] and e["abi"] == 2 and e["identity"] == "u32"
+              and e["logical_bytes"] == 4 and e["shape"] == "4" and e["payload"]["alignment"] == 4
               and e["value_id"] == value and e["source"].endswith("cell_after.ebi:" + location), e)
     allocation, layout, opt = map(report, ("allocation", "layout", "opt"))
     check(all(r["cells"] == abi["cells"] for r in (allocation, layout, opt))

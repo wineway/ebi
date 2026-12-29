@@ -87,6 +87,99 @@ def selections(level):
     print(f"-O{level} case, if and conditional selections, effects and cleanup passed")
 
 
+def payloads(level):
+    dest = root / f"payloads-{level}"
+    module = "cell_payloads"
+    run(EBI, "build", CASES / f"{module}.ebi", "--backend", "llvm", "--emit-interface",
+        "--layout-report", "--emit-llvm", f"-O{level}", "-o", dest)
+    abi = json.loads((dest / f"{module}.abi.json").read_bytes())
+    interface = (dest / f"{module}.ebii").read_text()
+    assert abi["abi"].endswith("+resources-v1+cells-v2")
+    assert json.loads((dest / f"{module}.layout.json").read_bytes())["cells"] == abi["cells"]
+    assert 'constraint 1" parameter="T" abi=cells-v2' in interface
+    cells = abi["cells"]
+    before = (dest / f"{module}.before.ll").read_text()
+    descriptors = re.findall(r"^@cell\.layout(?:\.\d+)? = ", before, re.M)
+    assert len(descriptors) == len({(c["identity"], c["shape"]) for c in cells})
+    for cell in cells:
+        assert cell["abi"] == 2 and cell["logical_bytes"] == cell["payload"]["bytes"]
+    formats = {"u8": "1", "u16": "2", "u32": "4", "u64": "8", "u128": "Q", "usize": "S",
+               "i8": "b", "i16": "h", "i32": "i", "i64": "l", "i128": "q", "isize": "s",
+               "f32": "f", "f64": "d"}
+
+    def instance(identity, shape, width, count=None):
+        sites = [cell for cell in cells if cell["identity"] == identity]
+        assert {s["operation"] for s in sites} == {"alloc", "load", "store", "take", "free"}
+        for site in sites:
+            payload = site["payload"]
+            assert site["shape"] == shape and payload["alignment"] == width, site
+            assert site["logical_bytes"] == (width if count is None else count * width), site
+            if count is not None:
+                assert payload["stride"] == width and payload["length"] == count, site
+
+    for name, shape in formats.items():
+        width = 8 if name.endswith("size") else int(name[1:]) // 8
+        instance(name, shape, width)
+        assert (f'cell_payloads:pair_{name}/2 call 1 cell_payloads:forward/2 constraint 1" '
+                f'identity={name} shape="{shape}" bytes={width} align={width} ') in interface
+    assert 'cell_payloads:via_ref/2 call 1 cell_payloads:forward/2 constraint 1" identity=i64' in interface
+    for caller, count, name, width in (("floats", 3, "f32", 4), ("wide", 2, "i128", 16)):
+        identity = f"array.{count}.{len(name)}_{name}"
+        shape = f"[{count}:{formats[name]}]"
+        assert (f'cell_payloads:{caller}/2 call 1 cell_payloads:replace_all/2 constraint 1" '
+                f'identity={identity} shape="{shape}" bytes={width * count} align={width} ') in interface
+        instance(identity, shape, width, count)
+    for site, count in enumerate((0, 3), 1):
+        assert (f'cell_payloads:by_length/2 call {site} cell_payloads:words/1 constraint 1" '
+                f'identity=array.{count}.3_u32 shape="[{count}:4]" bytes={4 * count} ') in interface
+    assert 'cell_payloads:prepare/2 result.1.2" parameter="ebi:array(ebi:succ(N), T)"' in interface
+    assert ('cell_payloads:indexed/2 call 1 cell_payloads:prepare/2 constraint 1" '
+            'identity=array.3.3_u32 shape="[3:4]" bytes=12 align=4 ') in interface
+    if level == 2:
+        runtime = run(EBI, "check", CASES / f"{module}.ebi", "--no-partial-specialization",
+                      "--no-normalization-cache", "--dump-runtime",
+                      "--require-interface", dest / f"{module}.ebii")
+        assert "function cell_payloads:indexed/2 (ebi:array(2, ebi:u32()), ebi:array(3, ebi:u32()))" in runtime
+        assert "function cell_payloads:read_last/1 (ebi:unique(ebi_heap:cell(ebi:array(3, ebi:u32()))))" in runtime
+
+    def layout(shape):
+        sites = [cell for cell in cells if cell["shape"] == shape]
+        assert len({s["identity"] for s in sites}) == 1, sites
+        return sites[0]["payload"]
+
+    packet = layout("(8((14)2))")
+    assert packet["bytes"] == 24 and packet["offsets"] == [0, 8] and packet["tag"] == "packet"
+    body = packet["fields"][1]["layout"]
+    entry = body["fields"][0]["layout"]
+    assert body["offsets"] == [0, 8] and entry["offsets"] == [0, 4] and entry["tag"] == "entry"
+    assert layout("(h(8h))")["offsets"] == [0, 8]
+    choice = layout("{()([3:4])(14)()()}")
+    assert (choice["tag_bits"], choice["payload_offset"], choice["bytes"]) == (8, 4, 16)
+    assert [(c["tag"], c["tuple"]) for c in choice["constructors"]] == [
+        ("none", False), ("some", True), ("entry", True), ("done", True), ("", False)]
+    assert choice["constructors"][2]["layout"] == entry
+    array = choice["constructors"][1]["layout"]["fields"][0]["layout"]
+    assert array == layout("[3:4]") and array["stride"] == 4 and array["length"] == 3
+    assert layout("[0:4]")["bytes"] == layout("()")["bytes"] == 0
+    assert layout("([3:4])")["fields"][0]["layout"] == array
+    assert layout("(1[20:8])")["bytes"] == 168
+    for shape, tags, size in (("{({()()})()}", ["error", "ok"], 2),
+                              ("{(4)({()()})}", ["ok", "error"], 8)):
+        status = layout(shape)
+        assert status["bytes"] == size
+        assert [arm["tag"] for arm in status["constructors"]] == tags
+    flags = ["-fsanitize=address,undefined"] if SANITIZE else []
+    for runtime, extra in ((RT, []), (FAULTS, ["-DEBI_RT_TESTING"])):
+        driver = root / (runtime.stem + "-payloads.o")
+        if not driver.exists():
+            run(CXX, "-std=c++20", "-O2", *flags, *extra, "-I", ROOT / "src/runtime",
+                "-c", CASES / "cell_payloads_native.cpp", "-o", driver)
+        exe = dest / "run-payloads"
+        run(CXX, *flags, driver, dest / f"{module}.o", runtime, "-pthread", *LINK, "-o", exe)
+        assert run(exe) == "PASS cell payloads"
+    print(f"-O{level} machine formats, generic calls, products, tags, arrays and cleanup passed")
+
+
 def tamper(level):
     source = CASES / "typed_sample.ebi"
     batch = root / f"probe-{level}"
@@ -110,10 +203,10 @@ def tamper(level):
     ir = path.read_text()
     run(PROBE, source, path, opt, "--verify-cell-ir")
     for pattern, replacement in [
-            ("i32 1, i32 4, i64 8", "i32 2, i32 4, i64 8"),
-            ("i32 1, i32 4, i64 8", "i32 1, i32 1, i64 8"),
-            ("i32 1, i32 4, i64 8", "i32 1, i32 4, i64 5"),
-            (r'c"14', 'c"41'),
+            ("i32 2, i32 4, i64 8", "i32 1, i32 4, i64 8"),
+            ("i32 2, i32 4, i64 8", "i32 2, i32 1, i64 8"),
+            ("i32 2, i32 4, i64 8", "i32 2, i32 4, i64 5"),
+            (r'c"\(14\)', 'c"(41)'),
             (re.escape(identity), changed),
             (r"call i32 @ebi_rt_v1_cell_take", "call i32 @ebi_rt_v1_cell_load"),
             (r", !ebi\.cell !\d+", "")]:
@@ -166,20 +259,20 @@ def execute(level):
         assert (dest / f"{name}.o").is_file()
     for module in MODULES:
         abi = json.loads((dest / (module + ".abi.json")).read_bytes())
-        assert abi["abi"].endswith("+resources-v1+cells-v1"), abi["abi"]
+        assert abi["abi"].endswith("+resources-v1+cells-v2"), abi["abi"]
         assert abi["stage"] == "relocatable ELF"
         assert "reproduced ELF, runtime unbound" in abi["cell_validation"]
         selected = [s for s in abi["cells"] if f"_{module}_" in s["function"]]
-        assert selected and all(s["value_id"] and s["abi"] == 1 for s in selected)
+        assert selected and all(s["value_id"] and s["abi"] == 2 for s in selected)
         for suffix in ("layout", "allocation", "opt"):
             report = json.loads((dest / f"{module}.{suffix}.json").read_bytes())
             assert report["cells"] == abi["cells"]
         if module == "typed_sample":
-            assert all(s["logical_bytes"] == 8 and s["widths"] == "14" and
+            assert all(s["logical_bytes"] == 8 and s["shape"] == "(14)" and
                        s["payload"]["offsets"] == [0,4] and s["identity"].startswith("record.")
                        for s in selected)
         if module in ("typed_move", "typed_counter"):
-            assert all(s["logical_bytes"] == 4 and s["widths"] == "4" and
+            assert all(s["logical_bytes"] == 4 and s["shape"] == "4" and
                        s["identity"] == "u32" for s in selected)
         imports = {name for name in abi["runtime_imports"] if "_cell_" in name}
         expect = {"ebi_rt_v1_cell_" + op for op in ("alloc", "load", "store", "take")}
@@ -211,7 +304,7 @@ def execute(level):
             "--allocation-report", "-o", dest, reject="E_LLVM_UNSUPPORTED")
         assert artifacts(dest) == saved
         bad = root / "changed.ebii"
-        bad.write_text(interface.read_text().replace("abi=cells-v1", "abi=cells-v0"))
+        bad.write_text(interface.read_text().replace("abi=cells-v2", "abi=cells-v1"))
         run(EBI, "build", *modules, client, bad, "--backend", "llvm", "--emit-interface",
             "--allocation-report", "-o", dest, reject="E_INTERFACE_CONTRACT")
         assert artifacts(dest) == saved
@@ -226,3 +319,4 @@ with TemporaryDirectory(prefix="ebi-cells-") as tmp:
         tamper(level)
         tamper_cleanup(level)
         selections(level)
+        payloads(level)

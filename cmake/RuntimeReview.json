@@ -7,16 +7,17 @@
     "/usr/lib/llvm-21/lib/libLLVM.so.21.1": "12dca1fc2d9f5d4ff35315fc2aa3a97b615b41ec6a71d3ce545efb62c075d902"
   },
   "sources": {
-    "runtime.cpp": "0b8ee6357aadc1774afd02420bed04186431528bc4291199635abae1e896f7f0",
+    "runtime.cpp": "8b7abf4fce13ac42acd2e778f4444e618645211b1949b0e3b39c12e9b2e332d9",
     "stack.cpp": "5cf6ab23bc1bf52d518f75c38fb72511c83b614fca318cf06931a97ee584b533",
     "mailbox.cpp": "8e3d8fe192dd4e90c46be8d338c75a52b82c23fda862f1de850580a8b4c15786",
-    "ebi_runtime.h": "e4dbb5dddca86aedb86e6edd324a37c60253c18a7b73bc0291f433e657f47e22",
+    "ebi_runtime.h": "2d24eb79d37faeb91cb82c17a30e12513dbd83d033cffa465197ac9e5dfb8099",
     "ebi_mailbox.h": "5b7e2afe6df705bbf44d8ae05162db5f328e022928f4c9bfc4add08ef9872980",
-    "cells.hpp": "c3e608325861297ba2ce38dd9e1dc830aa50cafbf87f5f93d81aed8251faa8e7",
+    "cells.hpp": "fca0fac117562bba50bf25518e01f136a4868359d02f0af140324529b6378f6f",
     "initialized.hpp": "0e00437b927d5d97c17e84fb59660660542c19283ce0754a08ee5602a5956c0a",
     "mailbox_internal.hpp": "edd301142c94f2744af12230c228240fc379862a16000b440af26ec0dadb3f13",
     "stack_internal.hpp": "2db1c1d6fe9538589d147f3ebc5f3a38148b0037270184824ab8f96033c7bcc7",
-    "tests/ebi_runtime_test.h": "dae3fdf592dde6da178a2efedc49a5126359cd3f35df7e55093a6233bd36789a"
+    "tests/ebi_runtime_test.h": "dae3fdf592dde6da178a2efedc49a5126359cd3f35df7e55093a6233bd36789a",
+    "cell_format.hpp": "1adfcfa673267e879bd7cdf421f865f36b39aeaea5ab23be58f2271332f79b13"
   },
   "gc_sources": {
     "views.cpp": "4cf071e0192b7c01abb72533e365d9be76fe5c9b9846b8e4155d71233468bdd8",
@@ -25,8 +26,8 @@
   },
   "objects": {
     "runtime.cpp.o": {
-      "OFF": "13e4389ad08e8d4d196cc5c40b57a02b208674fa9f44596ecf316276b37426cc",
-      "ON": "04c845ab960ade73dbab695ccb5c67409cb5db6c640b1901a91d560ed3ab39a5"
+      "OFF": "931008565b62f293205ceacc0ebd006ec43c79753c606df666fff1e42e02a5d0",
+      "ON": "24c79a421787ca6405c9cf934a06cbec4de65450d6f801e3246985a8ceb5620d"
     },
     "stack.cpp.o": "2e095488aa398916475bdaea5dbf3b3de131ee2db28e956642e585838a6d1eeb",
     "mailbox.cpp.o": "8187fe813965911f981ec71746efb8e1110c6923cd597ecb4fb834750d995b02",

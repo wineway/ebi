@@ -12,7 +12,7 @@ namespace ebi {
 // Syntax types and resolved types share their tree shape. Names are resolved
 // before checking. Value variables and computations remain explicit in Core.
 enum class K {
-    Name, Var, Meta, Value, Level, Any, Bottom, Atom, Literal, Integer, Range,
+    Name, Var, Meta, Value, Level, Any, Bottom, Atom, Literal, Integer, Unbounded, Range,
     Float, Binary, Bits, Pid, Port, Reference, Map, Tuple, Product, Nil, List,
     Cons, Fun, Union, Difference, Hkt, Record, Adt, Vector, Fin, Val, Nat, Index, App, Calc,
     Universe, Prop, Predicate, Pi, Sigma, Constructor

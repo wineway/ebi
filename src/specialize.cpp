@@ -58,9 +58,6 @@ Names variables(const Signature& sig) {
 bool closed(const Ty& type) {
     switch (type->kind) {
     case K::Value:
-        // The endpoints of integer() and non_neg_integer() are sentinels,
-        // not free value indices.
-        return type->name == "-inf" || type->name == "+inf";
     case K::Var:
     case K::Meta:
     case K::Hkt:
@@ -209,7 +206,8 @@ void Checker::explicitInstances(Function& f) {
         site->target = &f;
         genericUsage.add(nullptr, site, types);
         try {
-            requiresResourceInstance(site, *f.sig, types);
+            if (instanceNeed(site, *f.sig, types) == InstanceNeed::PendingStorage)
+                fail(site->loc, "E_HEAP_STORAGE: specialization leaves an unresolved cell layout");
             bindInstance(site, *f.sig, types, {}, InstanceSource::Explicit);
         } catch (const Error& error) {
             invalid(request.loc, f, error.what());

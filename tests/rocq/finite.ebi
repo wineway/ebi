@@ -1,0 +1,25 @@
+-module(finite).
+-export([round/1]).
+-inductive([packet/2, color/0, item/1]).
+-record(sample,{count :: u32(), value :: f64()}).
+-layout(sample,native).
+-type packet(A,B) :: none | {empty} | {both,B,A} | {one,item(A)} | {wrapped,color()}
+                    | {raw,#sample{}, array(ebi:succ(1),u16()), {i16(),f32()}}.
+-type color() :: red | green | blue.
+-type item(T) :: absent | {present,T}.
+-layout(color/0,native).
+-layout(item/1,native).
+-layout(packet/2,native).
+
+-spec create() -> {ok,ebi_heap:cell(packet(u32(),u8()))} | {error,atom()}.
+create() -> ebi_heap:alloc(none).
+
+-spec round(u32()) -> u32().
+round(X) ->
+    {ok,C} = create(),
+    none = ebi_heap:load(C),
+    ok = ebi_heap:store(C,{both,5,X}),
+    {both,5,N} = ebi_heap:load(C),
+    ok = ebi_heap:store(C,{one,{present,N}}),
+    {one,{present,Y}} = ebi_heap:take(C),
+    Y.

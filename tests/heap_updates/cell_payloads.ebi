@@ -1,0 +1,267 @@
+-module(cell_payloads).
+-export([pair_u8/2, pair_u16/2, pair_u32/2, pair_u64/2, pair_u128/2, pair_usize/2,
+         pair_i8/2, pair_i16/2, pair_i32/2, pair_i64/2, pair_i128/2, pair_isize/2,
+         pair_f32/2, pair_f64/2, via_ref/2, nested/2, products/2, arrays/2,
+         by_length/2, inline_array/2, empty/1, choice/1, decision/2, optional/2,
+         command/1, result/2, floats/2, wide/2, indexed/2]).
+
+-record(entry, {flag :: u8(), count :: u32()}).
+-layout(entry, native).
+-record(packet, {stamp :: u64(), body :: {#entry{}, u16()}}).
+-layout(packet, native).
+-record(samples, {values :: array(ebi:add(1,2),u32())}).
+-layout(samples, native).
+-type box(N,T) :: ebi_heap:cell(array(N,T)).
+-type next(N,T) :: array(ebi:succ(N),T).
+-type owner(N,T) :: ebi_heap:cell(next(N,T)).
+-type choice(T) :: none | {some,T} | #entry{} | {done} | ''.
+-layout(choice/1, native).
+-type reply() :: {error,stopped | busy} | ok.
+-type outcome() :: {ok,u32()} | {error,stopped | busy}.
+
+-spec swap(T, T) -> {T,T}.
+swap(X, Y) ->
+    {ok,C} = ebi_heap:alloc(X),
+    A = ebi_heap:load(C),
+    ok = ebi_heap:store(C,Y),
+    B = ebi_heap:take(C),
+    {ok,D} = ebi_heap:alloc(A),
+    ok = ebi_heap:free(D),
+    {A,B}.
+
+-spec forward(U, U) -> {U,U}.
+forward(A, B) -> swap(A, B).
+
+-spec pair_u8(u8(), u8()) -> {u8(),u8()}.
+pair_u8(A, B) -> forward(A, B).
+
+-spec pair_u16(u16(), u16()) -> {u16(),u16()}.
+pair_u16(A, B) -> forward(A, B).
+
+-spec pair_u32(u32(), u32()) -> {u32(),u32()}.
+pair_u32(A, B) -> forward(A, B).
+
+-spec pair_u64(u64(), u64()) -> {u64(),u64()}.
+pair_u64(A, B) -> forward(A, B).
+
+-spec pair_u128(u128(), u128()) -> {u128(),u128()}.
+pair_u128(A, B) -> forward(A, B).
+
+-spec pair_usize(usize(), usize()) -> {usize(),usize()}.
+pair_usize(A, B) -> forward(A, B).
+
+-spec pair_i8(i8(), i8()) -> {i8(),i8()}.
+pair_i8(A, B) -> forward(A, B).
+
+-spec pair_i16(i16(), i16()) -> {i16(),i16()}.
+pair_i16(A, B) -> forward(A, B).
+
+-spec pair_i32(i32(), i32()) -> {i32(),i32()}.
+pair_i32(A, B) -> forward(A, B).
+
+-spec pair_i64(i64(), i64()) -> {i64(),i64()}.
+pair_i64(A, B) -> forward(A, B).
+
+-spec pair_i128(i128(), i128()) -> {i128(),i128()}.
+pair_i128(A, B) -> forward(A, B).
+
+-spec pair_isize(isize(), isize()) -> {isize(),isize()}.
+pair_isize(A, B) -> forward(A, B).
+
+-spec pair_f32(f32(), f32()) -> {f32(),f32()}.
+pair_f32(A, B) -> forward(A, B).
+
+-spec pair_f64(f64(), f64()) -> {f64(),f64()}.
+pair_f64(A, B) -> forward(A, B).
+
+-spec via_ref(i64(), i64()) -> {i64(),i64()}.
+via_ref(A, B) ->
+    F = fun forward/2,
+    G = F,
+    G(A,B).
+
+-spec nested(u64(), u32()) -> {u64(),u32()}.
+nested(X, Y) ->
+    {ok,C} = ebi_heap:alloc(#packet{stamp=X,body={#entry{flag=1,count=Y},7}}),
+    Before = ebi_heap:load(C),
+    ok = ebi_heap:store(C,#packet{stamp=8,body={#entry{flag=255,count=99},65535}}),
+    #packet{stamp=8,body={#entry{flag=255,count=New},65535}} = ebi_heap:take(C),
+    #packet{stamp=Old,body={#entry{flag=1,count=Y},7}} = Before,
+    {ok,D} = ebi_heap:alloc(Before),
+    ok = ebi_heap:free(D),
+    {Old,New}.
+
+-spec products(i16(), u64()) -> {i16(),u64()}.
+products(A, B) ->
+    {ok,C} = ebi_heap:alloc({A,{B,A}}),
+    Saved = ebi_heap:load(C),
+    ok = ebi_heap:store(C,{-1,{B,-2}}),
+    {-1,{Last,-2}} = ebi_heap:take(C),
+    {Old,{B,Old}} = Saved,
+    {ok,D} = ebi_heap:alloc(Saved),
+    ok = ebi_heap:free(D),
+    {Old,Last}.
+
+-spec make_array(array(N,T)) -> {ok,box(N,T)} | {error,atom()}.
+make_array(X) -> ebi_heap:alloc(X).
+
+-spec prepare(array(N,T), next(N,T)) -> {ok,owner(N,T)} | {error,atom()}.
+prepare(_, B) -> ebi_heap:alloc(B).
+
+-spec read_last(unique(owner(2,u32()))) -> u32().
+read_last(C) ->
+    Saved = ebi_heap:take(C),
+    {ok,D} = ebi_heap:alloc(#samples{values=Saved}),
+    #samples{values=Values} = ebi_heap:take(D),
+    ebi_array:get(Values,2).
+
+-spec indexed(array(2,u32()), array(ebi:mul(3,ebi:succ(0)),u32())) -> u32().
+indexed(A, B) ->
+    {ok,C} = prepare(A,B),
+    ok = ebi_heap:store(C,B),
+    read_last(C).
+
+-spec replace_all(array(N,T), array(N,T)) -> {ok,box(N,T)} | {error,atom()}.
+replace_all(A, B) ->
+    {ok,C} = make_array(A),
+    Saved = ebi_heap:load(C),
+    ok = ebi_heap:store(C,B),
+    Updated = ebi_heap:take(C),
+    {ok,D} = make_array(Saved),
+    ok = ebi_heap:free(D),
+    make_array(Updated).
+
+-spec floats(array(3,f32()), array(3,f32())) -> f32().
+floats(A, B) ->
+    {ok,C} = replace_all(A,B),
+    ebi_array:get(ebi_heap:take(C),2).
+
+-spec wide(array(2,i128()), array(2,i128())) -> i128().
+wide(A, B) ->
+    {ok,C} = replace_all(A,B),
+    ebi_array:get(ebi_heap:take(C),1).
+
+-spec words(array(N,u32())) -> {ok,box(N,u32())} | {error,atom()}.
+words(X) -> make_array(X).
+
+-spec by_length(array(0,u32()), array(3,u32())) -> u32().
+by_length(Empty, Values) ->
+    Make = fun words/1,
+    {ok,A} = Make(Empty),
+    {ok,B} = Make(Values),
+    ok = ebi_heap:free(A),
+    ebi_array:get(ebi_heap:take(B),2).
+
+-spec replace(borrow_mut(box(3,u32())), array(3,u32())) -> ok.
+replace(C, Next) -> ebi_heap:store(C,Next).
+
+-spec finish(unique(box(3,u32()))) -> u32().
+finish(C) ->
+    Values = ebi_heap:take(C),
+    ebi_array:get(Values,2).
+
+-spec arrays(array(3,u32()), array(3,u32())) -> {u32(),u32()}.
+arrays(X, Y) ->
+    {ok,C} = make_array(X),
+    Old = ebi_heap:load(C),
+    ok = replace(C,Y),
+    New = finish(C),
+    {ok,D} = ebi_heap:alloc(Old),
+    ok = ebi_heap:free(D),
+    {ebi_array:get(Old,1),New}.
+
+-spec inline_array(array(20,u64()), u8()) -> {u8(),u64()}.
+inline_array(A, X) ->
+    {ok,C} = ebi_heap:alloc({X,A}),
+    {Old,Before} = ebi_heap:load(C),
+    ok = ebi_heap:store(C,{7,Before}),
+    {7,After} = ebi_heap:take(C),
+    {ok,D} = ebi_heap:alloc({Old,After}),
+    ok = ebi_heap:free(D),
+    {Old,ebi_array:get(After,19)}.
+
+-spec empty(array(0,u32())) -> u32().
+empty(A) ->
+    {ok,C} = make_array(A),
+    Before = ebi_heap:load(C),
+    ok = ebi_heap:store(C,Before),
+    _ = ebi_heap:take(C),
+    {ok,D} = ebi_heap:alloc({}),
+    {} = ebi_heap:load(D),
+    ok = ebi_heap:store(D,{}),
+    ok = ebi_heap:free(D),
+    19.
+
+-spec make_choice() -> {ok,ebi_heap:cell(choice(array(3,u32())))} | {error,atom()}.
+make_choice() -> ebi_heap:alloc(none).
+
+-spec choice(array(3,u32())) -> {u32(),u32()}.
+choice(X) ->
+    {ok,C} = make_choice(),
+    none = ebi_heap:load(C),
+    ok = ebi_heap:store(C,''),
+    '' = ebi_heap:load(C),
+    ok = ebi_heap:store(C,{some,X}),
+    Saved = ebi_heap:load(C),
+    ok = ebi_heap:store(C,{done}),
+    {done} = ebi_heap:load(C),
+    ok = ebi_heap:store(C,#entry{flag=1,count=127}),
+    #entry{flag=1,count=Count} = ebi_heap:load(C),
+    ok = ebi_heap:store(C,Saved),
+    {some,Values} = ebi_heap:take(C),
+    {ok,D} = make_choice(),
+    ok = ebi_heap:free(D),
+    {ebi_array:get(Values,2),Count}.
+
+-spec decision(boolean(), boolean()) -> boolean().
+decision(X, Y) ->
+    {ok,C} = ebi_heap:alloc(X),
+    Old = ebi_heap:load(C),
+    ok = ebi_heap:store(C,Y),
+    New = ebi_heap:take(C),
+    X = Old,
+    New.
+
+-spec optional(boolean(), u32()) -> u32().
+optional(Flag, X) ->
+    Value = case Flag of true -> none; false -> {some,X} end,
+    {ok,C} = ebi_heap:alloc(Value),
+    Old = ebi_heap:load(C),
+    ok = ebi_heap:store(C,{some,0}),
+    {some,0} = ebi_heap:load(C),
+    ok = ebi_heap:store(C,Old),
+    case ebi_heap:take(C) of
+        none -> 99;
+        {some,N} -> N
+    end.
+
+-spec respond(boolean()) -> reply().
+respond(true) -> ok;
+respond(false) -> {error,busy}.
+
+-spec command(boolean()) -> u32().
+command(Ready) ->
+    {ok,C} = ebi_heap:alloc(respond(Ready)),
+    Old = ebi_heap:load(C),
+    ok = ebi_heap:store(C,respond(true)),
+    ok = ebi_heap:take(C),
+    case Old of
+        ok -> 1;
+        {error,busy} -> 2;
+        {error,stopped} -> 3
+    end.
+
+-spec select(boolean(),u32()) -> outcome().
+select(true,X) -> {ok,X};
+select(false,_) -> {error,busy}.
+
+-spec result(boolean(),u32()) -> u32().
+result(Ready,X) ->
+    {ok,C} = ebi_heap:alloc(select(true,X)),
+    {ok,X} = ebi_heap:load(C),
+    ok = ebi_heap:store(C,select(Ready,X)),
+    case ebi_heap:take(C) of
+        {ok,V} -> V;
+        {error,busy} -> 2;
+        {error,stopped} -> 3
+    end.

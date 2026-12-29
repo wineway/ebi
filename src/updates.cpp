@@ -103,6 +103,8 @@ std::optional<CheckedWrite> directWrite(const Function& f, const UpdateRelation&
         auto cell = base(contract.inputs[relation.input].type);
         if (!heapCell(cell) || !equal(cell->args.front(), type))
             return {};
+        if (!heapProofFormat(type))
+            return {};
         checkHeapStorage(type, f.loc);
     } else if (base(type)->kind != K::Binary)
         return {};
@@ -139,7 +141,7 @@ std::optional<CheckedWrite> directWrite(const Function& f, const UpdateRelation&
         result.offsetInput = 1;
     if (relation.cell) {
         result.identity = heapIdentity(type);
-        result.widths = heapWidths(type);
+        result.widths = heapProofWidths(type);
     }
     for (size_t i = 0; i + 1 < c.body.size(); ++i) {
         auto& statement = c.body[i];

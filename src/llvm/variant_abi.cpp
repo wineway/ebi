@@ -1,4 +1,5 @@
 #include "variant_abi.hpp"
+#include "../runtime/cell_format.hpp"
 #include "emitter.hpp"
 
 #include <algorithm>
@@ -85,7 +86,7 @@ std::optional<VariantLayout> Emitter::variantLayout(const Ty& type, const Loc& l
     auto n = layout.shape.alternatives.size();
     if (n > 1 && !layout.zeroArm) {
         layout.discriminant = slots.size();
-        slots.push_back(b.getIntNTy(n <= 256 ? 8 : n <= 65536 ? 16 : 32));
+        slots.push_back(b.getIntNTy(8 * runtime::tagBytes(n)));
     }
     layout.storage = slots.size() == 1 ? slots.front() : llvm::StructType::get(context, slots);
     return layout;

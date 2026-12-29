@@ -1,6 +1,7 @@
 #include "ebi/arrays.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/heap.hpp"
+#include "ebi/layout.hpp"
 #include "emitter.hpp"
 #include "runtime_visit.hpp"
 
@@ -27,22 +28,27 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         else
             require(matched, NoMatch);
     };
+    // A materialized variant has one column per source alternative, in
+    // declaration order, even when a prior pattern narrowed its domain.
+    auto armType = [&](size_t index) {
+        const auto& type = value.type;
+        if (!type || value.fields.size() != (type->kind == K::Union ? type->args.size() : 1))
+            reject(pat->loc, "inconsistent variant columns");
+        return type->kind == K::Union ? type->args.at(index) : type;
+    };
     if (pat->op == Op::Var) {
         if (pat->text == "_")
             return;
         if (value.kind == Value::Variant && !env.names.contains(pat->binding)) {
             // A catch-all may have been narrowed to a single failure arm.
             // Carry just that arm across a change of success payload type.
-            auto narrowed = variantAlternative(pat->type);
-            auto shape = variantShape(value.type);
-            if (shape && narrowed) {
-                for (size_t i = 0; i < shape->alternatives.size(); ++i) {
-                    const auto& arm = shape->alternatives[i];
-                    if (arm.tag != narrowed->tag || arm.tuple != narrowed->tuple ||
-                        arm.fields.size() != narrowed->fields.size())
-                        continue;
-                    auto source = value.type->kind == K::Union ? value.type->args[i] : value.type;
-                    if (!subtype(pat->type, source))
+            if (auto narrowed = taggedAlternative(pat->type)) {
+                for (size_t i = 0; i < value.fields.size(); ++i) {
+                    auto source = armType(i);
+                    auto arm = taggedAlternative(source);
+                    if (!arm || arm->tag != narrowed->tag || arm->tuple != narrowed->tuple ||
+                        arm->fields.size() != narrowed->fields.size() ||
+                        !subtype(pat->type, source))
                         continue;
                     check(b.CreateICmpEQ(value.data, b.getInt32(i)));
                     auto field = value.fields.at(i);
@@ -72,22 +78,24 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
     }
     if (value.kind == Value::Variant && (pat->op == Op::Tuple || pat->op == Op::Atom)) {
         const bool tuple = pat->op == Op::Tuple;
-        auto shape = variantShape(value.type);
-        if (!shape || (tuple && (pat->args.empty() || pat->args[0]->op != Op::Atom)))
+        if (tuple && (pat->args.empty() || pat->args[0]->op != Op::Atom))
             reject(pat->loc, "requires an explicit variant head");
         const auto& tag = tuple ? pat->args[0]->text : pat->text;
+        Ty domain = pat->type;
+        if (domain && domain->kind == K::Adt)
+            domain = ty(K::Union, {}, layoutAlternatives(domain, pat->loc));
         std::vector<unsigned> selected;
-        for (unsigned i = 0; i < shape->alternatives.size(); ++i) {
-            const auto& alt = shape->alternatives[i];
-            if (alt.tuple != tuple || tag != alt.tag ||
-                (tuple && pat->args.size() != alt.fields.size() + 1))
+        for (unsigned i = 0; i < value.fields.size(); ++i) {
+            auto source = armType(i);
+            auto alt = taggedAlternative(source);
+            if (!alt || alt->tuple != tuple || tag != alt->tag ||
+                (tuple && pat->args.size() != alt->fields.size() + 1))
                 continue;
-            auto source = value.type->kind == K::Union ? value.type->args[i] : value.type;
             // A template variable in an expanded bind is not a disjoint
             // type. The checked call has already supplied the actual input.
             // Still require a unique tag and arity and test every field.
-            if (pat->type && !(specialized() && contains(pat->type, K::Var)) &&
-                meet(pat->type, source)->kind == K::Bottom)
+            if (domain && !(specialized() && contains(domain, K::Var)) &&
+                meet(domain, source)->kind == K::Bottom)
                 continue;
             selected.push_back(i);
         }

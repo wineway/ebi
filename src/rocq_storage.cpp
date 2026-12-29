@@ -662,7 +662,7 @@ class Recognizer {
                   "missing exclusive write borrow");
         } else if (cell) {
             expected.identity = trace.identity;
-            expected.widths = heapWidths(f.sig->inputs[dataIndex]);
+            expected.widths = heapProofWidths(f.sig->inputs[dataIndex]);
         }
         proof(relation.checkedWrite == expected, f.loc, "wrong write, return or cleanup");
         cleanup(contract, 2, b, plan.resource, false, true, true);
@@ -706,10 +706,11 @@ class Recognizer {
 
     void descriptor(const Ty& t, const Loc& loc) {
         checkHeapStorage(t, loc);
+        require(heapProofFormat(t), loc, "payload outside the flat storage proof fragment");
         auto format = solveLayout(t, layoutAbi(program.wordBits, program.layoutAbiName), loc);
         trace.identity = heapIdentity(t);
         std::vector<unsigned> widths, offsets;
-        for (auto ch : heapWidths(t))
+        for (auto ch : heapProofWidths(t))
             widths.push_back(ch - '0');
         for (auto& [name, offset] : format.offsets) {
             require(offset.fits_uint_p(), loc, "field offset outside this proof fragment");

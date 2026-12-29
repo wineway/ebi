@@ -10,11 +10,26 @@ namespace ebi::aot {
 // Slot discovery follows checked liveness. Fix up the activation size only
 // after all branches have contributed their slots.
 struct Emitter::Resident {
+    // A read of an owned image defines its bytes once. An array field
+    // names a fixed subrange that can be addressed from any segment.
+    struct Image {
+        llvm::AllocaInst* storage;
+        unsigned source;
+        uint64_t bytes, offset{};
+    };
+    struct Projection {
+        size_t image;
+        uint64_t offset;
+        Ty type;
+        V* length;
+    };
     Emitter& emitter;
     llvm::Instruction* entry{};
     size_t receipts, yields, invokes;
     uint64_t extent{};
     std::map<V*, uint64_t> offsets;
+    std::vector<Image> images;
+    std::map<V*, Projection> projections;
     std::vector<std::pair<llvm::CallInst*, unsigned>> registrations;
     std::vector<llvm::Instruction*> exits;
 
@@ -22,9 +37,15 @@ struct Emitter::Resident {
     V* base(llvm::Function* segment) const;
     void reserve(V* value);
     V* reload(llvm::IRBuilder<>& builder, V* frame, V* value);
+    void snapshot(llvm::AllocaInst* storage, unsigned source, const Value& result, const Loc& loc);
+    const Projection* projection(const Value& value) const;
+    void reserveImage(size_t index);
+    V* project(llvm::IRBuilder<>& builder, V* frame, const Projection& view);
     void finish(const Values& inputs);
 
 private:
+    uint64_t slot(uint64_t size, llvm::Align align);
+    void placeImages();
     void push(const Values& inputs);
     void pop(llvm::Instruction* before);
 };
@@ -41,6 +62,7 @@ struct Emitter::Continuation {
     llvm::json::Array kept;
     std::vector<V*> values;
     std::map<V*, unsigned> index;
+    std::map<size_t, std::set<uint64_t>> imageViews;
     V* forwarded{};
     V* state{};
 

@@ -19,6 +19,10 @@ struct VariantShape {
     Ty application;
 };
 
+// Read the logical head of a checked constructor, including native records.
+// This does not imply eligibility for the private variant ABI.
+std::optional<VariantAlternative> taggedAlternative(const Ty& type);
+
 // The head test also works on an alias instantiated with a type variable.
 // Only variantShape checks the complete, closed set of alternatives.
 std::optional<VariantAlternative> variantAlternative(const Ty& type);

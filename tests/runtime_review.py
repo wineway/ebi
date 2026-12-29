@@ -127,7 +127,8 @@ def check(work):
 
     # Even a header-only mutation with identical machine code needs review.
     runtime = project.src / "src/runtime"
-    for name in ("ebi_runtime.h", "initialized.hpp", "cells.hpp", "tests/ebi_runtime_test.h",
+    for name in ("ebi_runtime.h", "initialized.hpp", "cell_format.hpp", "cells.hpp",
+                 "tests/ebi_runtime_test.h",
                  "stack_internal.hpp", "mailbox_internal.hpp", "views_internal.hpp",
                  "ebi_views.h", "ebi_mailbox.h", "views.cpp", "stack.cpp", "mailbox.cpp"):
         path = runtime / name

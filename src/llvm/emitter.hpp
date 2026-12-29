@@ -223,6 +223,8 @@ class Emitter {
     llvm::json::Array operations;
     llvm::json::Array ownership;
     llvm::json::Array cells;
+    // The checked identity and shape fix all offsets on this module's target.
+    std::map<std::pair<std::string, std::string>, llvm::GlobalVariable*> cellDescriptors;
     llvm::json::Array versions;
     const Reduction* active{};
 
@@ -247,6 +249,11 @@ class Emitter {
     V* resourceStatus(V* raw, bool allocation, bool bounds = false, bool regional = false);
     Value memory(const RuntimeNode& node, const Values& args);
     Value cell(const RuntimeNode& node, const Values& args);
+    V* cellArray(const Ty& type, const Value& input, const Loc& loc);
+    llvm::json::Object describeCell(const Ty& payload, const Loc& loc);
+    void writeCellValue(const Ty& type, const Value& value, V* address, const Loc& loc);
+    void writeCellSum(const Ty& type, const Value& value, V* address, const Loc& loc);
+    Value readCellValue(const Ty& type, V* address, V* active, const Loc& loc);
     void storeFields(const Value& value, const Ty& type, V* destination, const Loc& loc);
     Value bytes(const RuntimeNode& node);
     Value byteRootSize(const Value& value);
