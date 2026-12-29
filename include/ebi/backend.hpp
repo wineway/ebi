@@ -10,7 +10,9 @@ struct Options;
 struct InterfaceFile;
 struct InterfaceSources;
 
-enum class ArtifactStage { Compile, Link, Load, Object };
+// Compile verifies fresh private output. Submitted verifies a supplied full
+// batch, and Object verifies a supplied object without requiring companions.
+enum class ArtifactStage { Compile, Link, Load, Object, Submitted };
 
 // The target registry fixes the language-visible ABI before checking.
 // The physical representation belongs to the validated AOT plan.

@@ -5,6 +5,7 @@
 #include "runtime_visit.hpp"
 
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
@@ -13,6 +14,7 @@
 #include <llvm/Object/ObjectFile.h>
 
 #include <algorithm>
+#include <expected>
 #include <limits>
 
 namespace ebi::aot {
@@ -97,6 +99,108 @@ std::optional<std::vector<std::string>> calleesFirst(const Calls& graph) {
     if (order.size() != graph.size())
         return std::nullopt;
     return order;
+}
+
+// The same control-flow and helper checks apply to a fixed host contract
+// and to an optional private implementation. Only the latter can fall back.
+std::expected<Calls, std::string>
+hostGraph(const llvm::Function& entry, llvm::function_ref<bool(const llvm::Function&)> allowed) {
+    Calls graph;
+    std::vector<const llvm::Function*> pending{&entry};
+    while (!pending.empty()) {
+        const auto* body = pending.back();
+        pending.pop_back();
+        const auto name = body->getName();
+        auto [item, fresh] = graph.try_emplace(name.str());
+        if (!fresh)
+            continue;
+        if (!allowed(*body) || body->isDeclaration() || body->isVarArg() || body->hasGC() ||
+            body->hasPersonalityFn())
+            return std::unexpected("unverified body " + name.str());
+        for (auto scc = llvm::scc_begin(body); !scc.isAtEnd(); ++scc)
+            if (scc.hasCycle())
+                return std::unexpected("unbounded IR path in " + name.str());
+        for (const auto& inst : llvm::instructions(body)) {
+            if (const auto* storage = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+                storage && !storage->isStaticAlloca())
+                return std::unexpected("dynamic stack storage");
+            if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+                if (localIntrinsic(*call))
+                    continue;
+                auto* target = call->getCalledFunction();
+                if (!target || !llvm::isa<llvm::CallInst>(call) || call->hasOperandBundles() ||
+                    !target->hasLocalLinkage() || !target->isDSOLocal() ||
+                    target->getCallingConv() != call->getCallingConv() ||
+                    (call->getCallingConv() != llvm::CallingConv::C &&
+                     call->getCallingConv() != llvm::CallingConv::Fast))
+                    return std::unexpected("requires a direct private call in " + name.str());
+                item->second.push_back(target->getName().str());
+                pending.push_back(target);
+            }
+            if (inst.isTerminator() && !llvm::isa<llvm::ReturnInst, llvm::BranchInst,
+                                                  llvm::SwitchInst, llvm::UnreachableInst>(inst))
+                return std::unexpected("unsupported control flow");
+        }
+    }
+    if (!calleesFirst(graph))
+        return std::unexpected("unbounded IR calls");
+    return graph;
+}
+
+std::expected<uint64_t, std::string> machineWork(const EntryBodies& bodies,
+                                                 const std::string& root) {
+    Calls graph;
+    for (const auto& [key, body] : bodies)
+        graph.emplace(key, body.calls);
+    auto order = calleesFirst(graph);
+    if (!order || !bodies.contains(root))
+        return std::unexpected("unbounded machine calls");
+    std::map<std::string, uint64_t> costs;
+    for (const auto& key : *order) {
+        const auto& body = bodies.at(key);
+        auto total = body.instructions;
+        for (const auto& callee : body.calls) {
+            const auto work = costs.at(callee);
+            if (work > std::numeric_limits<uint64_t>::max() - total)
+                return std::unexpected("instruction bound exceeds u64");
+            total += work;
+        }
+        costs.emplace(key, total);
+    }
+    return costs.at(root);
+}
+
+// Find the host roots before inlining can erase even the last private call.
+// Every use on the path back to a root must be a direct call.
+std::set<std::string> recordRoots(const llvm::Module& ir,
+                                  const std::set<std::string>& implementations) {
+    std::vector<const llvm::Function*> pending;
+    for (const auto& name : implementations) {
+        auto* fn = ir.getFunction(name);
+        if (!fn || !fn->hasLocalLinkage() || fn->use_empty())
+            return {};
+        pending.push_back(fn);
+    }
+    std::set<std::string> roots;
+    std::set<const llvm::Function*> seen;
+    while (!pending.empty()) {
+        const auto* fn = pending.back();
+        pending.pop_back();
+        if (!seen.insert(fn).second)
+            continue;
+        if (!fn->hasLocalLinkage()) {
+            if (!fn->hasExternalLinkage() || !fn->hasDefaultVisibility())
+                return {};
+            roots.insert(fn->getName().str());
+        }
+        for (const auto& use : fn->uses()) {
+            auto* call = llvm::dyn_cast<llvm::CallInst>(use.getUser());
+            if (!call || !call->isCallee(&use) || call->getCalledFunction() != fn)
+                return {};
+            pending.push_back(call->getFunction());
+        }
+    }
+    return roots;
 }
 } // namespace
 
@@ -228,46 +332,70 @@ void auditEntryContracts(const RuntimeModule& source, const EntryClosures& closu
         for (unsigned i = 0; i < fn.inputs.size(); ++i)
             check(parameterMatches(fn.inputs[i], entry->getArg(i + 1)->getType()),
                   "incorrect parameter representation");
-        const auto& permitted = root->second;
-        Calls graph;
-        std::vector<const llvm::Function*> pending{entry};
-        while (!pending.empty()) {
-            const auto* body = pending.back();
-            pending.pop_back();
-            const auto name = body->getName();
-            auto [item, fresh] = graph.try_emplace(name.str());
-            if (!fresh)
-                continue;
-            check(permitted.contains(name.split('.').first.str()) && !body->isDeclaration() &&
-                      !body->isVarArg() && !body->hasGC() && !body->hasPersonalityFn() &&
-                      body->hasFnAttribute(llvm::Attribute::NoRedZone),
-                  "unverified body " + name.str());
-            for (auto scc = llvm::scc_begin(body); !scc.isAtEnd(); ++scc)
-                check(!scc.hasCycle(), "unbounded IR path in " + name.str());
-            for (const auto& inst : llvm::instructions(body)) {
-                if (const auto* storage = llvm::dyn_cast<llvm::AllocaInst>(&inst))
-                    check(storage->isStaticAlloca(), "dynamic stack storage");
-                if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-                    if (localIntrinsic(*call))
-                        continue;
-                    auto* target = call->getCalledFunction();
-                    check(target && llvm::isa<llvm::CallInst>(call) && !call->hasOperandBundles() &&
-                              target->hasLocalLinkage() && target->isDSOLocal() &&
-                              target->getCallingConv() == call->getCallingConv() &&
-                              (call->getCallingConv() == llvm::CallingConv::C ||
-                               call->getCallingConv() == llvm::CallingConv::Fast),
-                          "requires a direct private call in " + name.str());
-                    item->second.push_back(target->getName().str());
-                    pending.push_back(target);
-                }
-                if (inst.isTerminator())
-                    check(llvm::isa<llvm::ReturnInst, llvm::BranchInst, llvm::SwitchInst,
-                                    llvm::UnreachableInst>(inst),
-                          "unsupported control flow");
-            }
-        }
-        check(calleesFirst(graph).has_value(), "unbounded IR calls");
+        auto graph = hostGraph(*entry, [&](const llvm::Function& body) {
+            return root->second.contains(body.getName().split('.').first.str()) &&
+                   body.hasFnAttribute(llvm::Attribute::NoRedZone);
+        });
+        if (!graph)
+            check(false, graph.error());
     }
+}
+
+std::optional<llvm::json::Array> recordReuseBounds(const RuntimeModule& source,
+                                                   const std::set<std::string>& implementations,
+                                                   const llvm::Module& before,
+                                                   const llvm::Module& after,
+                                                   const llvm::object::ObjectFile& object) {
+    const auto roots = recordRoots(before, implementations);
+    if (roots.empty())
+        return {};
+    EntryClosures permitted;
+    std::map<std::string, Calls> paths;
+    for (const auto& fn : source.functions) {
+        const auto name = symbol(source.name, fn.key);
+        if (!fn.exported || !roots.contains(name))
+            continue;
+        const auto* entry = after.getFunction(name);
+        if (!entry || !entry->hasExternalLinkage() || !entry->hasDefaultVisibility())
+            return {};
+        auto original = hostGraph(*before.getFunction(name), [](const auto&) { return true; });
+        if (!original)
+            return {};
+        auto optimized = hostGraph(*entry, [&](const llvm::Function& body) {
+            return original->contains(body.getName().str());
+        });
+        if (!optimized)
+            return {};
+        auto& allowed = permitted[{source.name, fn.key}];
+        for (const auto& [key, _] : *optimized)
+            allowed.insert(key);
+        paths.emplace(name, std::move(*optimized));
+    }
+    if (paths.size() != roots.size())
+        return {};
+    const auto frames = machineFrameSizes(object);
+    const auto machine = recordMachineBodies(source, permitted, object);
+    if (!machine || machine->size() != paths.size())
+        return {};
+    llvm::json::Array evidence;
+    for (const auto& [name, bodies] : *machine) {
+        // A frame bound computed over IR only covers decoded edges in that
+        // graph. Reject new libcalls, even when the source used fixed widths.
+        const auto& path = paths.at(name);
+        for (const auto& [key, body] : bodies)
+            for (const auto& callee : body.calls)
+                if (!std::ranges::contains(path.at(key), callee))
+                    return {};
+        auto frame = nativeFrameBound(after, frames, name);
+        auto work = machineWork(bodies, name);
+        if (!frame.bytes || !work)
+            return {};
+        evidence.push_back(llvm::json::Object{{"symbol", name},
+                                              {"frame_bytes", frames.at(name)},
+                                              {"native_bound_bytes", *frame.bytes},
+                                              {"instruction_bound", *work}});
+    }
+    return evidence;
 }
 
 llvm::json::Array entryContractReport(const RuntimeModule& source, const EntryClosures& closures,
@@ -284,31 +412,18 @@ llvm::json::Array entryContractReport(const RuntimeModule& source, const EntryCl
         const auto* property = fixedEntryRequest(fn);
         auto name = symbol(source.name, fn.key);
         const auto& bodies = entries.at(name);
-        Calls graph;
         llvm::json::Array machine;
         for (const auto& [key, body] : bodies) {
             require(source, fn, *property, frames.contains(key), "missing fixed frame for " + key);
-            graph.emplace(key, body.calls);
             machine.push_back(llvm::json::Object{{"symbol", key},
                                                  {"frame_bytes", frames.at(key)},
                                                  {"instructions", body.instructions},
                                                  {"calls", llvm::json::Array(body.calls)}});
         }
-        auto order = calleesFirst(graph);
-        require(source, fn, *property, order && bodies.contains(name), "unbounded machine calls");
-        std::map<std::string, uint64_t> costs;
-        for (const auto& key : *order) {
-            const auto& body = bodies.at(key);
-            auto total = body.instructions;
-            for (const auto& callee : body.calls) {
-                const auto work = costs.at(callee);
-                require(source, fn, *property, work <= std::numeric_limits<uint64_t>::max() - total,
-                        "instruction bound exceeds u64");
-                total += work;
-            }
-            costs.emplace(key, total);
-        }
-        const auto bound = costs.at(name);
+        auto work = machineWork(bodies, name);
+        if (!work)
+            require(source, fn, *property, false, work.error());
+        const auto bound = *work;
         const bool noGc = fn.requirements.contains("no_gc");
         if (noGc)
             require(source, fn, "no_gc", budget && *budget >= bound,

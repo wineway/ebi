@@ -1,0 +1,36 @@
+%% Minimal fixed-layout control. No hashing, tuple-valued helper or recursion.
+-module(word).
+-export([latest/2, both/2, swapped/2]).
+-record(block, {a :: u64(), b :: u64(), c :: u64(), d :: u64(), e :: u64(), f :: u64()}).
+-layout(block, native).
+
+-spec init(u8()) -> #block{}.
+init(A) -> #block{a=17,b=18,c=19,d=20,e=21,f=A}.
+
+-spec set_last(#block{}, u8()) -> #block{}.
+set_last(T,B) -> T#block{f=B}.
+
+-spec exchange(#block{}) -> #block{}.
+exchange(T) -> T#block{f=T#block.a, a=T#block.f}.
+
+-check({latest/2, [pure]}).
+-spec latest(u8(),u8()) -> u16().
+latest(A,B) ->
+    X = init(A),
+    Y = set_last(X,B),
+    Y#block.f band 255.
+
+-check({both/2, [pure]}).
+-spec both(u8(),u8()) -> u16().
+both(A,B) ->
+    X = init(A),
+    Y = set_last(X,B),
+    (X#block.f band 255) * 256 + (Y#block.f band 255).
+
+-check({swapped/2, [pure]}).
+-spec swapped(u8(),u8()) -> u16().
+swapped(A,B) ->
+    X = init(A),
+    Y = X#block{a=B},
+    Z = exchange(Y),
+    (Z#block.a band 255) * 256 + (Z#block.f band 255).

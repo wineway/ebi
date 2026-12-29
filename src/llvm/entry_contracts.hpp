@@ -31,9 +31,20 @@ struct EntryBody {
     std::vector<std::string> calls;
 };
 using EntryBodies = std::map<std::string, EntryBody>;
-std::map<std::string, EntryBodies> entryMachineBodies(const RuntimeModule& source,
-                                                      const EntryClosures& closures,
-                                                      const llvm::object::ObjectFile& object);
+using MachineEntries = std::map<std::string, EntryBodies>;
+MachineEntries entryMachineBodies(const RuntimeModule& source, const EntryClosures& closures,
+                                  const llvm::object::ObjectFile& object);
+
+// An optional call convention needs the same closed machine graph as a fixed
+// entry. It has no source claim and permits only the exact measured targets.
+std::optional<MachineEntries> recordMachineBodies(const RuntimeModule& source,
+                                                 const EntryClosures& closures,
+                                                 const llvm::object::ObjectFile& object);
+std::optional<llvm::json::Array>
+recordReuseBounds(const RuntimeModule& source, const std::set<std::string>& implementations,
+                  const llvm::Module& before, const llvm::Module& after,
+                  const llvm::object::ObjectFile& object);
+
 llvm::json::Array entryContractReport(const RuntimeModule& source, const EntryClosures& closures,
                                       const llvm::object::ObjectFile& object,
                                       std::optional<uint64_t> budget);

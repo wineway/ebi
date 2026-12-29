@@ -1,0 +1,42 @@
+-module(cascade).
+-export([afterbad/2, distinct/2, changed/2]).
+-record(shell, {alpha :: u16(), beta :: u8(), gamma :: u16()}).
+-layout(shell, native).
+
+-spec initial(u8()) -> #shell{}.
+initial(A) -> #shell{alpha=A, beta=A, gamma=500-A}.
+
+-spec redirect(u8()) -> #shell{}.
+redirect(A) -> initial(A).
+
+-spec replace(u8(), #shell{}) -> #shell{}.
+replace(B, X) -> X#shell{beta=B}.
+
+%% A forwarding tail call lacks a direct initialization witness. Keep the
+%% first update separate, then use its complete result for the next call.
+-spec afterbad(u8(), u8()) -> #shell{}.
+afterbad(A, B) ->
+    X = redirect(A),
+    Y = replace(B, X),
+    Z = replace(255-Y#shell.beta, Y),
+    Z.
+
+%% The same origin can be consumed independently on exclusive paths.
+-spec distinct(u8(), u8()) -> #shell{}.
+distinct(A, B) ->
+    X = initial(A),
+    case B band 1 of
+        0 -> Y = replace(B, X), Y;
+        _ -> Z = replace(255-B, X), Z
+    end.
+
+%% An omitted store requires inheritance on both successful exits.
+-spec change(u8(), u8(), #shell{}) -> #shell{}.
+change(B, 0, X) -> X#shell{alpha=B};
+change(B, _, X) -> X#shell{beta=B}.
+
+-spec changed(u8(), u8()) -> #shell{}.
+changed(A, B) ->
+    X = initial(A),
+    Y = change(B, A, X),
+    Y.

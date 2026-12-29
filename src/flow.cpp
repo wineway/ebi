@@ -328,35 +328,8 @@ class Graph {
         return i;
     }
 
-    // Liveness is a backward fixed point over normal *and* exceptional edges.
-    // Earlier operands are read by their parent and so remain present while
-    // evaluating later operands. A saved exception/result also crosses after.
     void liveness() {
-        std::vector<std::vector<Id>> previous(flow.points.size());
-        std::vector<LogicalRefs> live(flow.points.size());
-        std::deque<Id> work;
-        std::vector<bool> queued(flow.points.size(), true);
-        for (Id i = 0; i < flow.points.size(); ++i) {
-            work.push_back(i);
-            for (auto& dst : point(i).edges) previous.at(dst.destination).push_back(i);
-        }
-        while (!work.empty()) {
-            auto i = work.front();
-            work.pop_front();
-            queued[i] = false;
-            auto& p = point(i);
-            auto n = live[i].size();
-            live[i].insert(p.reads.begin(), p.reads.end());
-            for (auto& dst : p.edges)
-                for (auto ref : live[dst.destination])
-                    if (!p.writes.contains(ref)) live[i].insert(ref);
-            if (n == live[i].size()) continue;
-            for (auto pred : previous[i])
-                if (!queued[pred]) {
-                    queued[pred] = true;
-                    work.push_back(pred);
-                }
-        }
+        auto live = flow.liveIn();
         for (Id i = 0; i < flow.points.size(); ++i) {
             if (!point(i).suspend) continue;
             if (auto it = owners.find(point(i).value); it != owners.end())
@@ -388,6 +361,38 @@ std::string refs(const LogicalRefs& names) {
 
 std::shared_ptr<const ControlFlow> controlFlow(const RuntimeFunction& function) {
     return std::make_shared<const ControlFlow>(Graph(function).take());
+}
+
+// Liveness is a backward fixed point over normal *and* exceptional edges.
+// Earlier operands are read by their parent and so remain present while
+// evaluating later operands. A saved exception/result also crosses after.
+std::vector<LogicalRefs> ControlFlow::liveIn() const {
+    std::vector<std::vector<PointId>> previous(points.size());
+    std::vector<LogicalRefs> inputs(points.size());
+    std::deque<PointId> work;
+    std::vector<bool> queued(points.size(), true);
+    for (PointId i = 0; i < points.size(); ++i) {
+        work.push_back(i);
+        for (const auto& dst : points[i].edges) previous.at(dst.destination).push_back(i);
+    }
+    while (!work.empty()) {
+        auto i = work.front();
+        work.pop_front();
+        queued[i] = false;
+        const auto& p = points[i];
+        auto n = inputs[i].size();
+        inputs[i].insert(p.reads.begin(), p.reads.end());
+        for (const auto& dst : p.edges)
+            for (auto ref : inputs[dst.destination])
+                if (!p.writes.contains(ref)) inputs[i].insert(ref);
+        if (n == inputs[i].size()) continue;
+        for (auto pred : previous[i])
+            if (!queued[pred]) {
+                queued[pred] = true;
+                work.push_back(pred);
+            }
+    }
+    return inputs;
 }
 
 std::string ControlFlow::dump() const {

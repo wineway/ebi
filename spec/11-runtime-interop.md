@@ -426,7 +426,21 @@ Optional optimizations may change representations or remove checks only with suf
 
 When an implementation, behavior, proof assumption, permission, callback or retention rule, provenance, cleanup responsibility, observable layout, or ABI changes, update the affected instances and evidence according to their dependencies. Reject incompatible independent hot replacements. Hiding an entry point by renaming it cannot ensure isolation. Reject combinations that depend on a capability if actual access cannot be constrained or a compatible version cannot be pinned.
 
+When verifying a submitted LLVM object, check its machine contracts and compare its bytes with the object regenerated from the checked inputs and target options. For a submitted batch, also compare all requested companion artifacts. A private implementation can disappear through inlining or a source change. Always check the submission even if the current build selects no private implementation.
+
 Publish a build as a single batch only after all modules, interfaces, models, and native artifacts pass verification. Each reader must see one complete version. If an artifact fails verification, a write fails, or a version switch fails, preserve the last successful artifacts. Verify file publication and replacement of running code separately. Performance observations cannot substitute for guarantees. Never treat an unknown cost as zero. `--layout-report` explains representation and ABI choices, `--allocation-report` identifies the sources of allocations and copies, and `--opt-report` explains why operations were selected or retained. See the [specification's version milestones and acceptance criteria](README.md#stages).
+
+<a id="record-reuse"></a>
+
+### Reusing a private record temporary
+
+A call to a known private implementation in the same module may update an initialized, writable local temporary holding an ordinary immutable record. The [ordinary aggregate ABI](#aggregate-abi) always retains its read-only inputs and separate result. Only the compiler may select a private implementation with a single working address. Never export it or infer a source permission, an ownership transfer, `in_place` or `no_copy` from this choice.
+
+Require the same declaration, field domains, physical layout, size and alignment. Establish the storage origin independently of source names. At the call, check every argument and the live inputs of every successor, including failures, handlers, pending results and cleanup. Exclude any path on which a different reference could observe an overwritten value. A previously read, independent scalar may remain live. Track the new version after each successful call. Never reuse host storage, an escaped address, a borrow or an unverified location.
+
+Evaluate operands once in source order. Prepare the result from the old fields and complete all checks and potentially failing work before the first write. A failed update leaves the old storage intact. Commit only through operations proven to complete successfully. A store can be omitted only when that field has its old value from the same position in the same version on every relevant path. Preserve the first exception and all cleanup. Publish the external result only on success of the whole entry.
+
+Prove [suspension and work bounds](07-functions-effects.md#no-suspend) and verify the actual storage lifetime through the last use. Preserve [stack and scheduling requirements](06-regions.md#native-stack), quota checks and tail transfers. Reuse cannot extend a native frame past its return or a suspension. Recheck the selected implementations and reachable copies for the final target. When evidence is insufficient, use independent results and recheck the build. A submitted report cannot authorize reuse. Failed verification of a required contract or a mismatched artifact prevents publication.
 
 ### Sending literal atoms to the current process
 

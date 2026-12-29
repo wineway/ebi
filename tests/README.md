@@ -50,6 +50,22 @@ ctest --preset clang -R '^(module_contracts|interface_encoding|llvm_module_contr
 
 The [initialization tests](initialization.py) check which handler sees a failed match. The [typed-cell host](heap_updates/cell_select_native.cpp) counts scrutinee loads, selected writes and releases. The [resumption host](llvm_catch/driver.cpp) checks the same failure before and after a message wait, including a second wait in the handler.
 
+## Private record updates
+
+The [native record test](llvm_record_reuse.py) links the [C++ reference checks](record_reuse/verify.cpp) against objects built with `-O0`, `-O2`, `-O3` and `-O3 --no-inline`. The host tries all 65,536 pairs of byte inputs. The [six-field record](record_reuse/word.ebi) distinguishes reading only the latest version, keeping both versions and exchanging fields. Follow the [call arguments and stores](../docs/native-optimization.md#reusing-a-local-record) in LLVM IR and the object file with inlining disabled.
+
+The [padded record](record_reuse/lanes.ebi) passes the record as the second argument and changes the middle field. Cases include a saved scalar, an alias after a join, a captured record, repeated arguments, an earlier operand awaiting a call and a pending result during `after`. The host also checks read-only inputs, the first exception when two expressions can fail, and every byte of a prefilled result on failure. The [fixed-capacity table](record_reuse/live.ebi) supplies additional value checks. Its multi-helper storage costs have separate acceptance criteria.
+
+The native test also follows 41 consecutive updates. Keeping the twentieth result live requires a second temporary for the next update. The [evidence test](record_reuse_evidence.cpp) checks the selected calls and the reasons for retaining separate results. Run it with `ctest -V` to inspect each call's source location, logical version, storage origin and live aliases. The [branching example](record_reuse/cascade.ebi) covers mutually exclusive updates, writes from different successful exits and a new storage origin after an unverified call.
+
+The [replay test](record_reuse_replay.py) changes the destination field in valid IR, assembly and machine code, alters a bound in the optimization report and submits an object from a previous layout. It checks stale objects after inlining or removing the helper. It also checks [wide division](record_reuse/wide.ebi), where a helper introduced by machine lowering forces the compiler to regenerate the ordinary build.
+
+The [test probe](llvm_probe.cpp) uses `--verify-only` to check object files and `--verify-batch` to include their requested companions. Both modes apply the machine contract checks before comparing submitted bytes with an independent build. In the [stack](stack_contracts.py) and [update](llvm_updates.py) tests, recompiling unchanged IR can satisfy the machine contract and still produce a different object. In that case replay must reject the object. Mutations that violate the contract must fail earlier with the corresponding diagnostic.
+
+```sh
+ctest --preset no-gc --output-on-failure -R '^(record_reuse_evidence|llvm_record_reuse|record_reuse_replay|control_flow|suspension|llvm_tail_calls|llvm_exception_values)$'
+```
+
 ## Record versions, Monad steps and callback permissions
 
 The [two runnable examples](../docs/heap-updates.md#run-the-record-examples) are also part of `standalone`. Rebuild in an empty output directory and replay the same build with `--verify-only` to check the original handoff reports, LLVM artifacts and executables. Run the focused suite with the native runtime enabled.

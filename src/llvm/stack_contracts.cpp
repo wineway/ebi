@@ -32,11 +32,15 @@ namespace {
 using Names = std::set<std::string>;
 using Object = llvm::object::ObjectFile;
 
+struct UnsupportedRecordPath {};
+
 struct Claim {
     std::string owner;
     const RuntimeFunction& fn;
     Names permitted;
     const std::string* fixedProperty{};
+    bool recordReuse{};
+    bool fixed() const { return fixedProperty || recordReuse; }
     std::string name() const { return symbol(owner, fn.key); }
     std::string property() const { return fixedProperty ? *fixedProperty : "zero_alloc"; }
     const Loc& location() const {
@@ -44,6 +48,8 @@ struct Claim {
         return places.empty() ? fn.loc : places.front();
     }
     void require(bool ok, const std::string& why) const {
+        if (!ok && recordReuse)
+            throw UnsupportedRecordPath{};
         if (!ok)
             fail(location(), "E_TARGET_CAPABILITY: llvm/linux-x86_64 cannot verify " + property() +
                                  " for " + owner + ":" + label(fn.sourceKey) + " (" + why + ")");
@@ -270,7 +276,7 @@ References references(const Claim& c, const Object& object, const Symbol& fn, ui
                       "invalid machine relocation in " + c.get(fn.getName()).str());
             const auto addend = c.get(llvm::object::ELFRelocationRef(rel).getAddend());
             auto target = c.get(to->getSection());
-            if (c.fixedProperty && target != object.section_end() && target->isText()) {
+            if (c.fixed() && target != object.section_end() && target->isText()) {
                 // A different text section needs a relocation even for a
                 // private callee. The PC follows the four-byte displacement.
                 // A section symbol carries the function offset in its addend.
@@ -293,7 +299,7 @@ References references(const Claim& c, const Object& object, const Symbol& fn, ui
             }
             c.require(addend == -4, "invalid machine relocation in " + c.get(fn.getName()).str());
             if (target == object.section_end()) {
-                c.require(!c.fixedProperty && rel.getType() == llvm::ELF::R_X86_64_PLT32 &&
+                c.require(!c.fixed() && rel.getType() == llvm::ELF::R_X86_64_PLT32 &&
                               !helper(c.get(to->getName())).empty() &&
                               refs.imports.insert(offset - start).second,
                           "unverified machine import " + c.get(to->getName()).str());
@@ -363,11 +369,11 @@ struct Code {
         for (const auto& [pc, fn] : functions) {
             auto key = c.get(fn.getName());
             found |= key == root;
-            if (c.fixedProperty ? key == root : variant(key, root))
+            if (c.fixed() ? key == root : variant(key, root))
                 queue.push_back(pc);
         }
         c.require(found, "missing required ELF entry");
-        c.require(!c.fixedProperty || queue.size() == 1, "ambiguous fixed entry");
+        c.require(!c.fixed() || queue.size() == 1, "ambiguous fixed entry");
         std::set<Address> seen;
         EntryBodies bodies;
         while (!queue.empty()) {
@@ -378,9 +384,9 @@ struct Code {
             c.require(functions.contains(pc), "machine call has no verified entry");
             auto fn = functions.at(pc);
             auto name = c.get(fn.getName());
-            c.require(c.permitted.contains(name.split('.').first.str()),
+            c.require(c.permitted.contains(c.recordReuse ? name.str() : name.split('.').first.str()),
                       "unexpected machine target " + name.str());
-            if (c.fixedProperty) {
+            if (c.fixed()) {
                 const bool binding = name == root ? fn.getBinding() == llvm::ELF::STB_GLOBAL &&
                                                         fn.getOther() == llvm::ELF::STV_DEFAULT
                                                   : fn.getBinding() == llvm::ELF::STB_LOCAL;
@@ -410,7 +416,7 @@ struct Code {
                           "cannot verify machine instruction in " + name.str());
                 auto op = instructions.getName(inst.getOpcode());
                 end = analysis.isReturn(inst) || analysis.isUnconditionalBranch(inst);
-                if (c.fixedProperty) {
+                if (c.fixed()) {
                     c.require(!op.starts_with("REP") && !op.starts_with("LOOP"),
                               "unsupported native operation " + op.str());
                     auto& next = edges[start + at];
@@ -438,10 +444,10 @@ struct Code {
                         if (!analysis.isCall(inst) && target.first == pc.first &&
                             target.second >= start && target.second - start < length) {
                             branches.insert(target.second);
-                            if (c.fixedProperty)
+                            if (c.fixed())
                                 edges.at(start + at).push_back(target.second);
                         } else {
-                            if (c.fixedProperty) {
+                            if (c.fixed()) {
                                 auto callee = functions.find(target);
                                 c.require(callee != functions.end() &&
                                               callee->second.getBinding() == llvm::ELF::STB_LOCAL,
@@ -479,7 +485,7 @@ struct Code {
                           refs.localTransfers.empty() &&
                           std::ranges::includes(boundaries, branches),
                       "unaccounted machine edge in " + name.str());
-            if (c.fixedProperty) {
+            if (c.fixed()) {
                 c.require(!edges.empty() && acyclic(edges), "unbounded machine path");
                 body.instructions = edges.size();
                 c.require(bodies.emplace(name.str(), std::move(body)).second,
@@ -558,14 +564,27 @@ void auditStackContracts(const RuntimeProgram& program, const Object& object) {
     auditMachine(claims(program), object);
 }
 
-std::map<std::string, EntryBodies> entryMachineBodies(const RuntimeModule& source,
-                                                      const EntryClosures& closures,
-                                                      const Object& object) {
+MachineEntries entryMachineBodies(const RuntimeModule& source, const EntryClosures& closures,
+                                  const Object& object) {
     std::vector<Claim> required;
     for (const auto& fn : source.functions)
         if (auto root = closures.find({source.name, fn.key}); root != closures.end())
             required.emplace_back(source.name, fn, root->second, fixedEntryRequest(fn));
     return auditMachine(required, object);
+}
+
+std::optional<MachineEntries> recordMachineBodies(const RuntimeModule& source,
+                                                 const EntryClosures& closures,
+                                                 const Object& object) {
+    std::vector<Claim> required;
+    for (const auto& fn : source.functions)
+        if (auto root = closures.find({source.name, fn.key}); root != closures.end())
+            required.emplace_back(source.name, fn, root->second, nullptr, true);
+    try {
+        return auditMachine(required, object);
+    } catch (const UnsupportedRecordPath&) {
+        return {};
+    }
 }
 
 llvm::json::Array stackContractReport(const RuntimeProgram& program) {

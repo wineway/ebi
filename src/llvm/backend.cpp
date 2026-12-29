@@ -4,6 +4,7 @@
 #include "lower.hpp"
 #include "lto_batch.hpp"
 #include "pgo_engine.hpp"
+#include "record_reuse.hpp"
 #include "stack_contracts.hpp"
 #include "stack_variants.hpp"
 #ifdef EBI_NATIVE_BINDINGS
@@ -40,6 +41,11 @@ struct PreparedModule {
     llvm::json::Object report;
 };
 
+struct RecordTrial {
+    std::set<std::string> implementations;
+    Options options;
+};
+
 struct Plan final : TargetPlan {
     unsigned level{2};
     LoweringOptions lowering;
@@ -48,6 +54,7 @@ struct Plan final : TargetPlan {
     bool standalone{};
     std::optional<Loc> handoff;
     EntryClosures fixedEntries;
+    std::optional<RecordTrial> recordTrial;
     std::string lto;
     std::optional<ProfileInput> profile;
     std::optional<uint64_t> noGcBudget;
@@ -71,7 +78,7 @@ std::unique_ptr<llvm::TargetMachine> makeMachine(const Plan& plan) {
         throw Error("E_LLVM_TARGET: " + reason);
     llvm::TargetOptions opts;
     opts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
-    opts.EmitStackSizeSection = plan.stack || !plan.fixedEntries.empty();
+    opts.EmitStackSizeSection = plan.stack || !plan.fixedEntries.empty() || plan.recordTrial;
     constexpr llvm::CodeGenOptLevel levels[] = {
         llvm::CodeGenOptLevel::None, llvm::CodeGenOptLevel::Less, llvm::CodeGenOptLevel::Default,
         llvm::CodeGenOptLevel::Aggressive};
@@ -272,19 +279,17 @@ void generate(llvm::Module& module, llvm::TargetMachine& machine, const fs::path
     writeFile(path, std::string_view(bytes.data(), bytes.size()));
 }
 
-FrameSizes inspectFrames(const fs::path& path) {
+auto openObject(const fs::path& path) {
     auto file = llvm::object::ObjectFile::createObjectFile(path.string());
     if (!file)
         throw Error("E_LLVM_ARTIFACT: " + llvm::toString(file.takeError()));
-    return machineFrameSizes(*file->getBinary());
+    return std::move(*file);
 }
 
 llvm::json::Array inspectEntries(const RuntimeModule& source, const fs::path& path,
                                  const Plan& plan) {
-    auto file = llvm::object::ObjectFile::createObjectFile(path.string());
-    if (!file)
-        throw Error("E_LLVM_ARTIFACT: " + llvm::toString(file.takeError()));
-    return entryContractReport(source, plan.fixedEntries, *file->getBinary(), plan.noGcBudget);
+    return entryContractReport(source, plan.fixedEntries, *openObject(path).getBinary(),
+                               plan.noGcBudget);
 }
 
 void verifyObject(const RuntimeProgram& program, const RuntimeModule& source, const fs::path& path,
@@ -384,6 +389,12 @@ public:
     std::unique_ptr<const TargetPlan> validate(const RuntimeProgram& program,
                                                const TargetSpec& target,
                                                const Options& options) const override {
+        return prepare(program, target, options, true);
+    }
+
+    std::unique_ptr<const TargetPlan> prepare(const RuntimeProgram& program,
+                                              const TargetSpec& target, const Options& options,
+                                              bool tryRecords) const {
         auto plan = std::make_unique<Plan>(target);
         plan->stack = needsStack(program);
         if (program.firstGcSite && !target.capabilities.contains("movable-bytes-v1"))
@@ -540,6 +551,9 @@ public:
                                link == options.nativeOptions.end();
         if (fixedHost)
             plan->fixedEntries = fixedEntryClosures(program);
+        const bool recordHost = tryRecords && fixedHost && !plan->host &&
+                                plan->fixedEntries.empty() && program.modules.size() == 1 &&
+                                plan->level >= 2 && hasRecordUpdates(program.modules.front());
         bool needsBudget = false;
         for (const auto& module : program.modules) {
             if (profiling && std::ranges::none_of(module.functions, &RuntimeFunction::exported))
@@ -643,9 +657,15 @@ public:
             auto ir = std::make_unique<llvm::Module>(source.name, *context);
             ir->setTargetTriple(machine->getTargetTriple());
             ir->setDataLayout(machine->createDataLayout());
+            RecordReuseResult trial;
+            auto lowering = plan->lowering;
+            if (recordHost)
+                lowering.recordReuse = &trial;
             auto report =
                 translate(program, source, *ir, probe, plan->versionLoops && plan->level >= 2,
-                          plan->lowering, plan->host ? &*plan->host : nullptr);
+                          lowering, plan->host ? &*plan->host : nullptr);
+            if (trial.applied)
+                plan->recordTrial.emplace(std::move(trial.implementations), options);
             if (!plan->handoff && !report.getArray("handoffs")->empty()) {
                 plan->handoff = source.loc;
                 for (auto& function : source.functions) {
@@ -796,7 +816,8 @@ public:
                 for (;;) {
                     auto copy = llvm::CloneModule(module);
                     generate(*copy, *machine, path, llvm::CodeGenFileType::ObjectFile);
-                    if (!bindStackFrames(module, inspectFrames(path), choices))
+                    if (!bindStackFrames(module, machineFrameSizes(*openObject(path).getBinary()),
+                                         choices))
                         break;
                     check(module, source.loc);
                 }
@@ -845,7 +866,21 @@ public:
                     runtimeSymbol(function.getName()))
                     required.push_back(function.getName().str());
             report["runtime_imports"] = std::move(required);
-            if (!plan.stack)
+            std::optional<llvm::json::Array> recordBounds;
+            if (const auto& trial = plan.recordTrial) {
+                auto copy = llvm::CloneModule(module);
+                generate(*copy, *machine, path, llvm::CodeGenFileType::ObjectFile);
+                recordBounds = recordReuseBounds(source, trial->implementations, *prepared.ir,
+                                                 module, *openObject(path).getBinary());
+                if (!recordBounds) {
+                    // This single host object is still private staging data.
+                    // Regenerate its entire batch with the same checks, but
+                    // without the optional implementation. Never retry an
+                    // artifact mismatch or an unsatisfied source contract.
+                    auto ordinary = prepare(program, plan.target, trial->options, false);
+                    return emit(program, *ordinary, staging);
+                }
+            } else if (!plan.stack)
                 generate(module, *machine, path, llvm::CodeGenFileType::ObjectFile);
             if (!plan.fixedEntries.empty()) {
                 auto entries = inspectEntries(source, path, plan);
@@ -871,6 +906,8 @@ public:
                     extra["cpu_dispatch"] = report["cpu_dispatch"];
                 if (report.get("entry_contracts"))
                     extra["entry_contracts"] = report["entry_contracts"];
+                if (recordBounds && suffix == ".opt.json")
+                    extra["record_reuse"] = std::move(*recordBounds);
                 extra["backend"] = "llvm";
                 extra["source"] = source.loc.str();
                 if (report.get("mailbox_abi")) {
@@ -975,7 +1012,8 @@ public:
 
     void verifyArtifact(const RuntimeProgram& program, const TargetPlan& targetPlan,
                         const fs::path& staging, ArtifactStage stage) const override {
-        if (stage != ArtifactStage::Compile && stage != ArtifactStage::Object)
+        const bool batch = stage == ArtifactStage::Compile || stage == ArtifactStage::Submitted;
+        if (!batch && stage != ArtifactStage::Object)
             throw Error("E_LLVM_ARTIFACT: the controlled ABI verifies relocatable objects only");
         const auto& plan = dynamic_cast<const Plan&>(targetPlan);
         for (const auto& module : program.modules)
@@ -984,17 +1022,13 @@ public:
                          plan.prepared.at(module.name).report.getObject("cpu_dispatch"),
                          plan.lto.empty() && plan.profile && !plan.profile->data &&
                              &module == &program.modules.front());
-        // Reproduce the entire object from the immutable pre-optimization
-        // input. This covers descriptors, strings, code, symbol visibility and
-        // relocation addends. Never take the submitted reports as evidence.
-        bool batch = stage == ArtifactStage::Compile;
+        // A supplied object can still contain a private update even if
+        // the replacement source has no records or now requires a context.
+        // Always reproduce submitted bytes after the structural audits.
         const bool verifyHost = plan.host || plan.lowering.dispatch || !plan.fixedEntries.empty() ||
-                                !plan.lto.empty() || plan.profile;
-        // Standalone object probes also exercise independently assembled,
-        // equivalent ELF inputs. Only a complete compilation owns the IR
-        // and the target pipeline used to produce a handoff report.
-        if (!verifyHost && !plan.standalone && !plan.cells &&
-            !(batch && (plan.handoff || !updateReport(program).empty())))
+                                !plan.lto.empty() || plan.profile || plan.recordTrial;
+        if (stage == ArtifactStage::Compile && !verifyHost && !plan.standalone && !plan.cells &&
+            !plan.handoff && updateReport(program).empty())
             return;
         TempDir reference;
         emit(program, targetPlan, reference.path());
@@ -1012,7 +1046,8 @@ public:
                                    : verifyHost          ? "E_LLVM_ARTIFACT: "
                                    : plan.cells          ? "E_CELL_ARTIFACT: "
                                    : !updateReport(program).empty() ? "E_UPDATE_ARTIFACT: "
-                                                                    : "E_TRANSFER_COST: ";
+                                   : plan.handoff        ? "E_TRANSFER_COST: "
+                                                         : "E_LLVM_ARTIFACT: ";
                 auto reason = code + "missing or inconsistent checked artifact " + path.string();
                 if (plan.handoff)
                     fail(*plan.handoff, reason + " during ownership transfer replay");

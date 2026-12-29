@@ -178,6 +178,13 @@ class Scan {
     Body& body;
     const Bodies& targets;
     const SuspensionFacts& facts;
+    const RuntimeFunction* function{};
+
+    bool known(const SuspensionFacts::Sites& sites, const RuntimeExpr& e) const {
+        auto it = sites.find(function);
+        return it != sites.end() && it->second.contains(&e);
+    }
+
     std::map<unsigned, Loc> locations;
     std::set<unsigned> skipped;
     std::set<unsigned> bindings;
@@ -213,6 +220,10 @@ class Scan {
                 fixedScalar(e.type) && std::ranges::all_of(e.args, [](const RuntimeNode& x) {
                     return fixedScalar(x->type);
                 }))
+                return;
+            if (key == Key{"error", 1} && !e.stack && !e.gc && e.type &&
+                e.type->kind == K::Bottom && e.args.front()->op == Op::Atom &&
+                known(facts.directErrors, e))
                 return;
             if (key == Key{"yield", 0}) {
                 // A yield separates two turns on the same system fiber.
@@ -322,8 +333,14 @@ class Scan {
             unknown(e.loc, context + "indirect callback application");
             break;
         case Op::Tuple:
-            if (!pattern && !directTuple && !e.stack && !e.args.empty())
-                unknown(e.loc, context + "tuple allocation slow path");
+            if (!pattern && !directTuple && !e.stack && !e.args.empty()) {
+                // Operands, including exceptional paths, were scanned above.
+                if (!e.gc && e.type && e.type->kind == K::Product && e.type->layout &&
+                    e.type->name.starts_with('#') && known(facts.fixedRecords, e))
+                    body.add(e.loc, e.args.size() - 1);
+                else
+                    unknown(e.loc, context + "tuple allocation slow path");
+            }
             break;
         case Op::Lambda:
             unknown(e.loc, context + "closure allocation slow path");
@@ -365,6 +382,7 @@ public:
         : body(result), targets(index), facts(targetFacts) {}
 
     void run(const RuntimeFunction& f) {
+        function = &f;
         if (f.clauses.empty())
             unknown(f.loc, "missing implementation");
         if (f.flow)

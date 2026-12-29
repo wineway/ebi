@@ -16,6 +16,9 @@ const Backend& llvmProbeBackend();
 
 int main(int argc, char** argv) try {
     using namespace ebi;
+    const bool noInline = argc >= 5 && std::string_view(argv[argc - 1]) == "--no-inline";
+    if (noInline)
+        --argc;
     bool runtimeCode = argc == 6 && std::string_view(argv[4]) == "--verify-runtime-code";
     bool binding =
         runtimeCode || (argc == 6 && std::string_view(argv[4]) == "--verify-runtime-binding");
@@ -31,7 +34,7 @@ int main(int argc, char** argv) try {
                     "[--verify-only|--verify-batch|--verify-linked "
                     "FILE|--verify-link-code [FILE]|--verify-update-ir|--verify-cell-ir|"
                     "--verify-runtime-binding FILE|--verify-runtime-code FILE|"
-                    "--verify-host-integer MODULE:FUNCTION/0]");
+                    "--verify-host-integer MODULE:FUNCTION/0] [--no-inline]");
     const auto& probe = linked || code || binding || host ? llvmBackend() : llvmProbeBackend();
     Options options;
     options.action = "build";
@@ -43,6 +46,8 @@ int main(int argc, char** argv) try {
                              {"--opt-report", ""},    {argv[3], ""}};
     if (host)
         options.nativeOptions = {{"--emit-llvm", ""}, {"--host-integer", argv[5]}, {argv[3], ""}};
+    if (noInline)
+        options.nativeOptions.emplace("--no-inline", "");
     // The linked replay fixture publishes the checked interface together
     // with all native reports. The public CLI replays its actual options.
     options.emitInterface = linked;
@@ -88,7 +93,7 @@ int main(int argc, char** argv) try {
         // original ownership obligations. Never execute a submitted image.
         const auto plan = probe.validate(runtime, options.target->spec, options);
         probe.verifyArtifact(runtime, *plan, options.output,
-                             verifyBatch ? ArtifactStage::Compile : ArtifactStage::Object);
+                             verifyBatch ? ArtifactStage::Submitted : ArtifactStage::Object);
         if (code)
             aot::verifyLinkCode(runtime, options.output);
         return 0;

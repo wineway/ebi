@@ -4,6 +4,7 @@
 #include "ebi/layout.hpp"
 #include "ebi/updates.hpp"
 #include "continuation.hpp"
+#include "record_reuse_ir.hpp"
 #include "resource_specialization.hpp"
 #include "wait_callbacks.hpp"
 
@@ -302,7 +303,9 @@ void Emitter::checkRecord(const Value& value, const Ty& type, const Loc& loc) {
 
 // Prepare and check all fields before publishing even the first one. A native
 // record's tag is implicit and the padding is neither read nor copied.
-void Emitter::storeFields(const Value& value, const Ty& type, V* destination, const Loc& loc) {
+llvm::SmallVector<llvm::StoreInst*> Emitter::storeFields(const Value& value, const Ty& type,
+                                                         V* destination, const Loc& loc,
+                                                         const RecordReuseSite* update) {
     if (value.kind != Value::Aggregate || value.fields.size() != type->args.size())
         reject(loc, "invalid flat aggregate result");
     auto* layout = llvm::cast<llvm::StructType>(storage(type, loc));
@@ -311,8 +314,18 @@ void Emitter::storeFields(const Value& value, const Ty& type, V* destination, co
     std::vector<V*> fields;
     for (unsigned i = 0; i < layout->getNumElements(); ++i)
         fields.push_back(pack(value.fields[i + record(type)], physicalField(type, i), loc));
-    for (unsigned i = 0; i < fields.size(); ++i)
-        b.CreateAlignedStore(fields[i], b.CreateStructGEP(layout, destination, i), llvm::Align(1));
+    // The private implementation commits only changed columns. Even an
+    // inherited column has gone through the ordinary preparation above.
+    llvm::SmallVector<llvm::StoreInst*> stores;
+    for (unsigned i = 0; i < fields.size(); ++i) {
+        if (update && !update->writes.contains(i))
+            continue;
+        auto* address = b.CreateStructGEP(layout, destination, i);
+        auto* store = b.CreateAlignedStore(fields[i], address, llvm::Align(1));
+        if (recordTrace)
+            stores.push_back(store);
+    }
+    return stores;
 }
 
 V* Emitter::finite(V* value) {
@@ -687,7 +700,11 @@ void Emitter::define(Definition& definition) {
         require(b.CreateIsNotNull(runtimeContext), BadArgument);
     for (const auto& arg : fn.inputs) {
         auto type = scalarDomain(arg);
-        auto* data = func->getArg(n++);
+        // A private working slot occupies argument zero. It supplies the
+        // old fields at the original position in source evaluation order.
+        auto* data = definition.update && definition.update->input == inputs.size()
+                         ? func->getArg(0)
+                         : func->getArg(n++);
         if (writableSlice(arg)) {
             auto* offset = func->getArg(n++);
             auto* length = func->getArg(n++);
@@ -784,6 +801,12 @@ void Emitter::loop(const Reduction* proof, const Values& initial) {
     unsigned n = 0;
     for (const auto& arg : fn.inputs) {
         auto type = scalarDomain(arg);
+        // Selected updates are acyclic. The slot stays with the caller
+        // and cannot participate in a backedge or a tail handoff.
+        if (current->update && current->update->input == inputs.size()) {
+            inputs.push_back(initial.at(inputs.size()));
+            continue;
+        }
         V* data = loopArgs[n++];
         // Use the current iteration's witness, including on a self tail call.
         if (arg->kind == K::Val && integerDomain(type))
@@ -827,7 +850,11 @@ void Emitter::loop(const Reduction* proof, const Values& initial) {
     active = nullptr;
 }
 
-llvm::json::Object Emitter::generate() {
+llvm::json::Object Emitter::generate(RecordReuseIR* trace, const RecordReusePlan* selection) {
+    recordTrace = trace;
+    recordPlan = selection;
+    if (recordTrace)
+        recordTrace->bind(output);
     collectErrorAtoms();
     if (fuseSequences) {
         for (const auto& chain : sequenceChains(program))
@@ -837,10 +864,15 @@ llvm::json::Object Emitter::generate() {
     }
     if (needsStack(program))
         stackPlans = planStackSlots(program);
-    planCalls();
+    for (auto [module, fn] : planCalls())
+        declare(*module, *fn);
+    if (recordPlan)
+        declareLocalUpdates();
     if (needsMailbox(program))
         findWaiters();
     for (auto& [key, function] : definitions)
+        define(function);
+    for (auto& [key, function] : localUpdates)
         define(function);
     // Keep independently budgeted array and vector scratch in separate
     // frames. A fused loop with no reserved payload can still be inlined.
@@ -921,12 +953,15 @@ llvm::json::Object Emitter::generate() {
 llvm::json::Object translate(const RuntimeProgram& program, const RuntimeModule& owner,
                              llvm::Module& output, bool probe, bool versionLoops,
                              LoweringOptions lowering, const HostInteger* host) {
+    if (auto* result = lowering.recordReuse)
+        *result = {.analyzeOnly = result->analyzeOnly};
     if (auto specialized = specializeWaitingCallbacks(program)) {
         auto module = std::ranges::find(specialized->modules, owner.name, &RuntimeModule::name);
         if (module == specialized->modules.end())
             throw Error("missing native entry module " + owner.name);
         return Emitter(*specialized, *module, output, probe, versionLoops, lowering, host).generate();
     }
-    return Emitter(program, owner, output, probe, versionLoops, lowering, host).generate();
+    Emitter emitter(program, owner, output, probe, versionLoops, lowering, host);
+    return lowering.recordReuse ? emitter.generateWithReuse(lowering) : emitter.generate();
 }
 } // namespace ebi::aot

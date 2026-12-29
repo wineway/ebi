@@ -4,6 +4,7 @@
 #include "integer_domain.hpp"
 #include "lower.hpp"
 #include "native_image.hpp"
+#include "record_reuse.hpp"
 #include "resource_specialization.hpp"
 #include "sequence_plan.hpp"
 #include "variant_abi.hpp"
@@ -26,6 +27,7 @@ std::optional<uint64_t> vectorExtent(const Ty& type, const Loc& loc);
 bool supportsPendingOwners(const RuntimeFunction& function, bool handle = false,
                            bool tagged = false);
 struct LocalClosure;
+class RecordReuseIR;
 
 struct Value {
     static constexpr unsigned maxIntegerWidth = 2048;
@@ -162,6 +164,7 @@ struct Definition {
     std::optional<VariantLayout> variantOutput;
     std::vector<std::optional<NativeImage>> imageInputs;
     std::optional<NativeImage> imageOutput;
+    const RecordReuseSite* update{};
     bool callerSlot() const { return slots && slots->callerSlot; }
 };
 
@@ -288,6 +291,14 @@ class Emitter {
     void finishLocalChoices();
     std::vector<AfterScope> afterScopes;
     std::map<KeyedFunction, Definition> definitions;
+    // The ordinary call graph keeps its read-only inputs and separate results.
+    // A private update is usable only at the specific sites in this plan.
+    RecordReuseIR* recordTrace{};
+    const RecordReusePlan* recordPlan{};
+    std::map<Key, Definition> localUpdates;
+    void declareLocalUpdates();
+    llvm::Function* localUpdate(const RuntimeNode& call, const Definition& callee,
+                                std::vector<V*>& args, V*& slot, T* type);
     std::map<KeyedFunction, const RuntimeFunction*> inlineBodies;
     std::set<KeyedFunction> tupleBodies;
     ExpansionContext specialization;
@@ -378,7 +389,9 @@ class Emitter {
                     ImageSource source);
     void mergeGuarded(Value& value, Block* before, Block* loaded);
     void checkRecord(const Value& value, const Ty& type, const Loc& loc);
-    void storeFields(const Value& value, const Ty& type, V* destination, const Loc& loc);
+    llvm::SmallVector<llvm::StoreInst*> storeFields(const Value& value, const Ty& type,
+                                                    V* destination, const Loc& loc,
+                                                    const RecordReuseSite* update = nullptr);
     Value bytes(const RuntimeNode& node);
     Value byteRootSize(const Value& value);
     llvm::AllocaInst* temporary(T* type);
@@ -417,7 +430,8 @@ class Emitter {
     Value logicalTuple(const Value& value, const Loc& loc);
     Value mergeValues(const Values& values, JoinEdges exits, const Ty& type, const Loc& loc,
                       bool localProduct = false);
-    void planCalls();
+    using NativeCalls = std::vector<std::pair<const RuntimeModule*, const RuntimeFunction*>>;
+    NativeCalls planCalls();
     struct BindVariant {
         RuntimeNode site;
         Ty input, output;
@@ -580,6 +594,8 @@ public:
           normalizeMonads(options.normalize), allowInline(options.allowInline),
           fuseSequences(options.sequenceFusion), host(integerSource), cpuLimit(options.dispatch),
           separateUnits(options.separateUnits) {}
-    llvm::json::Object generate();
+    llvm::json::Object generate(RecordReuseIR* trace = nullptr,
+                                const RecordReusePlan* selection = nullptr);
+    llvm::json::Object generateWithReuse(const LoweringOptions& options);
 };
 } // namespace ebi::aot

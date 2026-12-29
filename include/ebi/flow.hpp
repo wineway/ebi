@@ -40,6 +40,9 @@ struct ControlFlow {
     // Values live at potentially suspending operations, before target-specific
     // boxing, register allocation or stack layout. These are not GC maps.
     std::map<PointId, LogicalRefs> live;
+    // Backward fixed point on every point, before adding the suspension
+    // anchors in live. A caller can inspect each successor separately.
+    std::vector<LogicalRefs> liveIn() const;
     std::string dump() const;
 };
 

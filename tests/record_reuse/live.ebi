@@ -1,0 +1,135 @@
+%% Feasibility study. Two groups of eight slots. All fields are ordinary
+%% value types. There is no resource handle or mutable storage in this module.
+-module(live).
+-export([latest/2,both/2,saved/2,alias_old/2]).
+-record(group, {ctrl :: u64(), keys :: u64(), vals :: u64()}).
+-layout(group, native).
+-record(table, {ac :: u64(), ak :: u64(), av :: u64(),
+                bc :: u64(), bk :: u64(), bv :: u64()}).
+-layout(table, native).
+-check({put/3, [pure]}).
+
+%% Hash for exercising probing only. High bit chooses a group. Seven low
+%% bits form the fingerprint. Control bytes 0 and 1 mean empty and deleted.
+-spec hash(u8()) -> u64().
+hash(K) -> (K * 16#9E3779B97F4A7C15) band 16#FFFFFFFFFFFFFFFF.
+
+-spec tag(u64()) -> u8().
+tag(H) -> 128 + (H band 127).
+
+-spec match(u64(), u8()) -> u64().
+match(Ctrl, Tag) ->
+    X = Ctrl bxor (Tag * 16#0101010101010101),
+    Low = 16#7F7F7F7F7F7F7F7F,
+    High = 16#8080808080808080,
+    NonZero = ((X band Low) + Low) bor X,
+    (NonZero band High) bxor High.
+
+%% Convert the first high bit to a byte multiplier. Zero means no lane.
+-spec factor(u64()) -> u64().
+factor(Mask) -> (Mask band (0 - Mask)) div 128.
+
+-spec replace_byte(u64(), u64(), u8()) -> u64().
+replace_byte(Word, F, Byte) ->
+    Keep = 16#FFFFFFFFFFFFFFFF bxor (F * 255),
+    ((Word band Keep) bor (F * Byte)) band 16#FFFFFFFFFFFFFFFF.
+
+-spec group(#table{}, boolean()) -> #group{}.
+group(T, false) -> #group{ctrl=T#table.ac, keys=T#table.ak, vals=T#table.av};
+group(T, true) -> #group{ctrl=T#table.bc, keys=T#table.bk, vals=T#table.bv}.
+
+-spec replace_group(#table{}, boolean(), #group{}) -> #table{}.
+replace_group(T, false, G) -> T#table{ac=G#group.ctrl, ak=G#group.keys, av=G#group.vals};
+replace_group(T, true, G) -> T#table{bc=G#group.ctrl, bk=G#group.keys, bv=G#group.vals}.
+
+-spec hits(#group{}, u8(), u8()) -> u64().
+hits(G, Tag, K) ->
+    case match(G#group.ctrl, Tag) of
+        0 -> 0;
+        Candidates -> Candidates band match(G#group.keys, K)
+    end.
+
+-spec vacant(#group{}) -> u64().
+vacant(G) ->
+    High = 16#8080808080808080,
+    (G#group.ctrl band High) bxor High.
+
+%% {key found, second group selected, byte multiplier}. Test all candidate
+%% keys in the group before acting on an empty byte. A tombstone cannot end
+%% the search and is reusable only after ruling out a duplicate.
+-spec bit(boolean()) -> u8().
+bit(true) -> 1;
+bit(false) -> 0.
+
+-spec locate(#table{}, u8(), u64()) -> {u8(), u8(), u64()}.
+locate(T, K, H) ->
+    Home = H >= 16#8000000000000000,
+    Tag = tag(H),
+    G = group(T, Home),
+    Hit = hits(G, Tag, K),
+    Empty = match(G#group.ctrl, 0),
+    Free = vacant(G),
+    if Hit =/= 0 -> {1, bit(Home), factor(Hit)};
+       Empty =/= 0 -> {0, bit(Home), factor(Free)};
+       true ->
+           Other = not Home,
+           G2 = group(T, Other),
+           Hit2 = hits(G2, Tag, K),
+           if Hit2 =/= 0 -> {1, bit(Other), factor(Hit2)};
+              Free =/= 0 -> {0, bit(Home), factor(Free)};
+              true -> {0, bit(Other), factor(vacant(G2))}
+           end
+    end.
+
+-spec put(#table{}, u8(), u8()) -> #table{}.
+put(T, K, V) ->
+    H = hash(K),
+    case locate(T, K, H) of
+        {0, _, 0} -> erlang:error(full);
+        {Found, Which, F} ->
+            G = group(T, Which =:= 1),
+            Vals = replace_byte(G#group.vals, F, V),
+            Next = case Found =:= 1 of
+                true -> G#group{vals=Vals};
+                false -> #group{ctrl=replace_byte(G#group.ctrl, F, tag(H)),
+                                keys=replace_byte(G#group.keys, F, K), vals=Vals}
+            end,
+            replace_group(T, Which =:= 1, Next)
+    end.
+
+-spec empty() -> #table{}.
+empty() -> #table{ac=0,ak=0,av=0,bc=0,bk=0,bv=0}.
+
+%% The only inserted key is 3. It occupies the first lane of group B.
+-spec value(#table{}) -> u8().
+value(T) -> T#table.bv band 255.
+
+-check({latest/2, [pure]}).
+-spec latest(u8(),u8()) -> u16().
+latest(A,B) ->
+    T1 = put(empty(),3,A),
+    T2 = put(T1,3,B),
+    value(T2).
+
+-check({both/2, [pure]}).
+-spec both(u8(),u8()) -> u16().
+both(A,B) ->
+    T1 = put(empty(),3,A),
+    T2 = put(T1,3,B),
+    value(T1) * 256 + value(T2).
+
+-check({saved/2, [pure]}).
+-spec saved(u8(),u8()) -> u16().
+saved(A,B) ->
+    T1 = put(empty(),3,A),
+    Old = value(T1),
+    T2 = put(T1,3,B),
+    Old * 256 + value(T2).
+
+-check({alias_old/2, [pure]}).
+-spec alias_old(u8(),u8()) -> u16().
+alias_old(A,B) ->
+    T1 = put(empty(),3,A),
+    Keep = T1,
+    T2 = put(T1,3,B),
+    value(Keep) * 256 + value(T2).

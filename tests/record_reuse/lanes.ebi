@@ -1,0 +1,174 @@
+%% A padded record. The update targets the middle field of the second argument.
+-module(lanes).
+-export([saved/2, alias_old/2, joined/2, branch/2, pending/2, repeated/2, captured/2,
+         chained/2, checked/2, caught/2, cleanup/2, from_host/2, kept/2, delivered/2,
+         reversed/2, shadow/2, rescued/2]).
+-record(row, {mark :: u8(), item :: u32(), tail :: u16()}).
+-layout(row, native).
+
+-spec seed(u8()) -> #row{}.
+seed(A) -> #row{mark=255-A, item=A, tail=256+A}.
+
+-spec replace(u8(), #row{}) -> #row{}.
+replace(B, R) -> R#row{item=B}.
+
+%% Pass the whole record to the reader across a private call boundary.
+-spec read(#row{}) -> u8().
+read(R) -> R#row.item band 255.
+
+-spec pair(#row{}, #row{}) -> u16().
+pair(X, Y) -> read(X) * 256 + read(Y).
+
+-spec saved(u8(), u8()) -> u16().
+saved(A, B) ->
+    X = seed(A),
+    Old = X#row.item band 255,
+    Y = replace(B, X),
+    Old * 256 + read(Y).
+
+-spec alias_old(u8(), u8()) -> u16().
+alias_old(A, B) ->
+    X = seed(A),
+    Keep = X,
+    Y = replace(B, X),
+    pair(Keep, Y).
+
+-spec joined(u8(), u8()) -> u16().
+joined(A, B) ->
+    X = seed(A),
+    Keep = case B band 1 of 0 -> X; _ -> seed(79) end,
+    Y = replace(B, X),
+    pair(Keep, Y).
+
+-spec branch(u8(), u8()) -> u16().
+branch(A, B) ->
+    X = seed(A),
+    Y = replace(B, X),
+    case B band 1 of
+        0 -> read(Y);
+        _ -> pair(X, Y)
+    end.
+
+%% X remains live as the evaluated first operand of the enclosing call.
+-spec pending(u8(), u8()) -> u16().
+pending(A, B) ->
+    X = seed(A),
+    pair(X, replace(B, X)).
+
+-spec combine(#row{}, #row{}, u8()) -> #row{}.
+combine(R, Other, B) -> R#row{mark=B, item=Other#row.mark}.
+
+-spec repeated(u8(), u8()) -> u16().
+repeated(A, B) ->
+    X = seed(A),
+    Y = combine(X, X, B),
+    read(Y) * 256 + Y#row.mark.
+
+-spec captured(u8(), u8()) -> u16().
+captured(A, B) ->
+    X = seed(A),
+    Old = fun() -> read(X) end,
+    Y = replace(B, X),
+    Old() * 256 + read(Y).
+
+%% The second call reads the first result, including its freshly written item.
+-spec chained(u8(), u8()) -> #row{}.
+chained(A, B) ->
+    X = seed(A),
+    Y = replace(B, X),
+    Z = replace(255-read(Y), Y),
+    Z.
+
+%% Source order is the reverse of the physical field order. When both inputs
+%% are zero, division fails before the second expression can raise badarg.
+-spec fragile(#row{}, u8(), u8()) -> #row{}.
+fragile(R, A, B) ->
+    R#row{tail=60000 div B, item=case A of 0 -> erlang:error(badarg); _ -> A+B end}.
+
+-spec checked(u8(), u8()) -> #row{}.
+checked(A, B) ->
+    X = seed(A),
+    Y = fragile(X, A, B),
+    Y.
+
+%% Only the handlers read X. A failed call must preserve even the
+%% field whose new value was computed before the second expression failed.
+-spec rescued(u8(), u8()) -> #row{}.
+rescued(A, B) ->
+    X = seed(A),
+    try fragile(X, A, B)
+    catch
+        error:badarith -> X;
+        error:badarg -> X
+    end.
+
+%% Only the handler needs X. Its exception can follow a successful update.
+-spec caught(u8(), u8()) -> u16().
+caught(A, B) ->
+    X = seed(A),
+    try
+        Y = replace(B, X),
+        1 div B,
+        read(Y)
+    catch error:badarith -> read(X)
+    end.
+
+%% The result is pending until the old version passes the match in after.
+-spec cleanup(u8(), u8()) -> u16().
+cleanup(A, B) ->
+    X = seed(A),
+    try
+        Y = replace(B, X),
+        read(Y)
+    after
+        A = read(X)
+    end.
+
+-spec from_host(#row{}, u8()) -> #row{}.
+from_host(X, B) ->
+    Y = replace(B, X),
+    Y.
+
+%% The first result may inherit the seed's slot. Retain its value across the
+%% second call even though the source name now denotes a different version.
+-spec kept(u8(), u8()) -> u16().
+kept(A, B) ->
+    First = replace(B, seed(A)),
+    Saved = First,
+    First := replace(A, First),
+    pair(Saved, First).
+
+%% During the update, only the pending try result keeps the old version live.
+-spec delivered(u8(), u8()) -> u16().
+delivered(A, B) ->
+    Original = seed(A),
+    Saved = try Original after
+        Next = replace(B, Original),
+        B = read(Next)
+    end,
+    read(Saved).
+
+%% Swap the arms of joined/2 and carry a binding out of the branches.
+-spec reversed(u8(), u8()) -> u16().
+reversed(K, V) ->
+    Source = seed(K),
+    case V band 1 of
+        0 -> Prior = seed(79), ok;
+        _ -> Prior = Source, ok
+    end,
+    Updated = replace(V, Source),
+    pair(Prior, Updated).
+
+%% element(3, R) names the local function, which deliberately returns the
+%% fourth logical field. Omitting the item store would preserve the wrong value.
+-spec element(u8(), #row{}) -> u16().
+element(_, R) -> R#row.tail.
+
+-spec rekey(u8(), #row{}) -> #row{}.
+rekey(B, R) -> R#row{mark=B, item=element(3, R)}.
+
+-spec shadow(u8(), u8()) -> #row{}.
+shadow(A, B) ->
+    X = seed(A),
+    Y = rekey(B, X),
+    Y.

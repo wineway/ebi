@@ -47,6 +47,7 @@ struct HostInteger {
     std::string module, name, symbol;
 };
 HostInteger hostInteger(std::string_view selection);
+struct RecordReuseResult;
 struct LoweringOptions {
     bool layout{true};
     bool normalize{true};
@@ -54,6 +55,7 @@ struct LoweringOptions {
     bool sequenceFusion{true};
     std::optional<CpuLimit> dispatch;
     bool separateUnits{};
+    RecordReuseResult* recordReuse{};
 };
 bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized,
                 const LoweringOptions& options = {});

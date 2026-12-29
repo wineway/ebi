@@ -1,6 +1,6 @@
 # Verifying and optimizing host objects
 
-These examples use the [Linux x86-64 build](../README.md) and start in the repository root. All optimization modes in this guide are opt-in. The ordinary build uses the baseline CPU and `-O2`. Compare one change at a time and retain the ABI report for the objects you actually link.
+These examples use the [Linux x86-64 build](../README.md) and start in the repository root. The ordinary build uses the baseline CPU and `-O2`. Compare one change at a time and retain the ABI report for the objects you actually link.
 
 ## Fixed-layout host entries
 
@@ -44,6 +44,34 @@ build/native/ebi build tests/llvm_entry_helpers/invoice.ebi \
 The `bill/3` entry calls a local `unit/2` once and `supplier:unit/2` twice. The two functions divide their arguments in opposite orders. The compiler resolves each by its module and function key. You can link `invoice.o` on its own. A different definition of the public supplier symbol cannot change these calls. The private copy contributes to the caller's instruction bound at both call sites. The independently exported `supplier:unit/2` needs its own contract to receive a guarantee.
 
 For the order example, [measure direct calls and host conversion](../benchmarks/native/entries/README.md) using the same generated function and the same orders. The converted path includes validation of the tag and all five fields.
+
+## Reusing a local record
+
+In [`word.ebi`](../tests/record_reuse/word.ebi), `X = init(A)` constructs a record with six `u64()` fields. The next call, `Y = set_last(X, B)`, changes only the last field. The compiler can select a different implementation of the same private helper at each call site. No source annotation is needed.
+
+| Caller | Later use | What to look for with `-O3 --no-inline` |
+|---|---|---|
+| `latest/2` | Reads only `Y` | `init/1` and the private update receive the same 48-byte temporary. The update writes one word at byte offset 40. |
+| `both/2` | Reads `X` and `Y` | The update receives separate input and result addresses. Both 48-byte temporaries remain distinct. |
+| `swapped/2` | Exchanges the first and last fields | The update reads both old fields before writing either new field. |
+
+```sh
+build/no-gc/ebi build tests/record_reuse/word.ebi -O3 --no-inline \
+    --dump-runtime --emit-llvm --opt-report -o build/word
+llvm-objdump-21 -dr --no-show-raw-insn build/word/word.o
+llvm-readelf-21 --stack-sizes build/word/word.o
+python3 -c 'import json; print(json.load(open("build/word/word.opt.json"))["record_reuse"])'
+```
+
+In `build/word/word.before.ll` and `build/word/word.ll`, follow the address passed to each call. Compare the final stores with the disassembly. On Linux x86-64 with LLVM 21.1.8, these commands give fixed frame sizes of 72 bytes for `latest/2`, 136 for `both/2` and 120 for `swapped/2`. These include space for saved registers and other temporaries. With inlining enabled, LLVM can remove a call or keep fields entirely in registers.
+
+The `record_reuse` array in the optimization report lists public entries that reach a selected implementation before inlining. For each entry, `frame_bytes` measures its own fixed frame. The conservative `native_bound_bytes` includes reachable callees, return addresses, stack arguments and possible use of the red zone. The compiler counts instructions on all branches and charges each call site when computing `instruction_bound`. These values describe the final object. They give no timing guarantee.
+
+The [reuse rules](../spec/11-runtime-interop.md#record-reuse) apply to a fully initialized, writable temporary in the caller. A saved scalar can survive the update. A later use through an alias, an earlier argument awaiting a call, a handler or an `after` block can keep the old record live. Every field expression and check runs in the original order. If the private update fails, it leaves the temporary intact. The public entry writes its result only on success.
+
+The compiler checks each update in a sequence. The [41-call test](../tests/llvm_record_reuse.py) needs just one record temporary when only the last result is read. Keeping the twentieth result live makes the twenty-first call write a separate result. The remaining twenty calls reuse that second temporary.
+
+The compiler considers synchronous calls to private helpers in the same module for flat native records with machine integer fields. Use a single module at `-O2` or `-O3` with the default CPU and no runtime context, host adapter, profiling, LTO or fixed-entry contracts. An unproven call keeps its separate result. If the final machine code requires an unverified helper, the compiler rebuilds the module with ordinary calls and omits `record_reuse`. The [ordinary ABI](../spec/11-runtime-interop.md#aggregate-abi), [stack obligations](native-stack.md) and [mandatory update guarantees](heap-updates.md#checked-update) remain in force. Host inputs stay read-only and resource permissions stay unchanged.
 
 ## CPU selection for integer reductions
 

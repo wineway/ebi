@@ -42,6 +42,7 @@ def exercise(level, work):
     baseline = work / "baseline"
     run(PROBE, SOURCE, baseline, level)
     run(PROBE, SOURCE, baseline, level, "--verify-only")
+    run(PROBE, SOURCE, baseline, level, "--verify-batch")
     ir = (baseline / "points.ll").read_text()
     expected = {}
 
@@ -53,9 +54,20 @@ def exercise(level, work):
         # Compile the already optimized input. Avoid another IR optimization
         # pass which could discard an intentionally unused negative fixture.
         run(CLANG, "-x", "ir", "-O0", "-fPIC", "-c", source, "-o", case / "points.o")
-        expected_error = f"points.ebi:2:2: error: {LIMIT}points:{name} ({reason}"
-        run(PROBE, SOURCE, case, level, "--verify-only", error=expected_error if name else None)
-        expected[label] = "rejected" if name else "accepted"
+        if name:
+            error = f"points.ebi:2:2: error: {LIMIT}points:{name} ({reason}"
+            run(PROBE, SOURCE, case, level, "--verify-only", error=error)
+            expected[label] = "rejected"
+        elif (case / "points.o").read_bytes() == (baseline / "points.o").read_bytes():
+            run(PROBE, SOURCE, case, level, "--verify-only")
+            expected[label] = "accepted"
+        else:
+            # Unchanged IR passes the original stack audit. Only the later
+            # byte comparison may reject independent code generation.
+            error = "E_LLVM_ARTIFACT: missing or inconsistent checked artifact points.o"
+            for mode in ("--verify-only", "--verify-batch"):
+                run(PROBE, SOURCE, case, level, mode, error=error)
+            expected[label] = "passed stack audit, rejected by replay"
 
     verify("unchanged", ir, None)
     verify("private", inject(ir, MAKE, ALLOC, DECLARE), "make_point/2")

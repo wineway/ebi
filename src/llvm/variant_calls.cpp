@@ -228,7 +228,7 @@ bool specializeResource(const RuntimeFunction& fn) {
     });
 }
 
-void Emitter::planCalls() {
+Emitter::NativeCalls Emitter::planCalls() {
     // Source checks, including all proof and ownership checks on unreachable
     // functions, already ran. Select native bodies before asking for any ABI.
     Bodies functions;
@@ -323,7 +323,7 @@ void Emitter::planCalls() {
                 pending.push_back(adjacent);
     }
 
-    std::vector<std::pair<const RuntimeModule*, const RuntimeFunction*>> ordinary;
+    NativeCalls ordinary;
     std::set<KeyedFunction> candidates;
     for (const auto& module : program.modules) {
         for (const auto& fn : module.functions) {
@@ -381,9 +381,10 @@ void Emitter::planCalls() {
         for (const auto& [key, _] : producers)
             inlineBodies.emplace(key, functions.at(key));
     }
-    for (auto [module, fn] : ordinary)
-        if (!inlineBodies.contains({module->name, fn->key}))
-            declare(*module, *fn);
+    std::erase_if(ordinary, [&](const auto& target) {
+        return inlineBodies.contains({target.first->name, target.second->key});
+    });
+    return ordinary;
 }
 
 std::optional<Emitter::BindVariant>

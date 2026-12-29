@@ -235,7 +235,7 @@ void finishBatch(const RuntimeProgram& program, const Options& options, const Ta
             throw Error("E_LINK_ARTIFACT: published batch changed during verification");
         // The target re-emits and verifies the full batch. Only runtime
         // images need a load check, using the private reconstruction.
-        options.target->backend->verifyArtifact(program, *plan, nativeDir, ArtifactStage::Compile);
+        options.target->backend->verifyArtifact(program, *plan, nativeDir, ArtifactStage::Submitted);
         return;
     }
 

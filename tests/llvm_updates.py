@@ -159,6 +159,18 @@ def mutants(text):
                              "  store i64", "declare i32 @ebi_rt_v1_read(ptr,ptr,i64,i64,i64)\n")
 
 
+def check_reassembled(source, issued, reassembled, level):
+    # The original IR must pass the ELF update audit even when independently
+    # recompiled. A different object must then fail exact artifact replay.
+    name = source.stem + ".o"
+    if (issued / name).read_bytes() == (reassembled / name).read_bytes():
+        run(PROBE, source, reassembled, level, "--verify-only")
+    else:
+        error = f"E_UPDATE_ARTIFACT: missing or inconsistent checked artifact {name}"
+        for mode in ("--verify-only", "--verify-batch"):
+            run(PROBE, source, reassembled, level, mode, error=error)
+
+
 def tamper(level):
     base = CASES / "move_set.ebi"
     original = root / ("original" + level)
@@ -172,7 +184,7 @@ def tamper(level):
         if suffix == "before.ll":
             run(LLC, "-filetype=obj", "-relocation-model=pic", "-O=" + level[-1],
                 path, "-o", fake / "move_set.o")
-            run(PROBE, base, fake, level, "--verify-only")
+            check_reassembled(base, original, fake, level)
         for kind, model in mutants(path.read_text()):
             edited = fake / "altered.ll"
             edited.write_text(model)
@@ -304,6 +316,7 @@ def offsets(level):
     original = offset_evidence(source, private, ordinary, package, "internal")
     dump = run(PROBE, source, dest, level)
     run(PROBE, source, dest, level, "--verify-only")
+    run(PROBE, source, dest, level, "--verify-batch")
     rows = offset_evidence(source, dest, dump, package, "test-hidden")
     assert rows == original
     row = rows[f"{module}:set/3"]
@@ -359,9 +372,11 @@ def offsets(level):
                 assert diagnosis in reason, (label, reason)
             run(LLC, "-filetype=obj", "-relocation-model=pic", "-O=" + level[-1],
                 edited, "-o", altered / f"{module}.o")
-            reason = run(PROBE, source, altered, level, "--verify-only", error=expected)
             if expected:
+                reason = run(PROBE, source, altered, level, "--verify-only", error=expected)
                 assert diagnosis in reason and "ELF" in reason, (label, reason)
+            else:
+                check_reassembled(source, dest, altered, level)
     print(level, "checked dynamic offsets, owner lifetime, argument origins and update failures")
 
 

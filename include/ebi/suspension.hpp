@@ -19,6 +19,11 @@ using SuspensionMap = std::map<std::pair<std::string, Key>, SuspensionSummary>;
 struct SuspensionFacts {
     bool stackArrayTupleStores{};
     bool fixedArrayLoads{};
+
+    // A target may account for a fixed construction or a direct error
+    // status only at the exact operation it checked in this instance.
+    using Sites = std::map<const RuntimeFunction*, std::set<const RuntimeExpr*>>;
+    Sites fixedRecords, directErrors;
 };
 
 SuspensionMap analyzeSuspension(const RuntimeProgram& program);

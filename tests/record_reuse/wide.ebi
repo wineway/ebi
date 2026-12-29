@@ -1,0 +1,16 @@
+%% Division introduces a compiler-rt helper only after IR selection.
+-module(wide).
+-export([run/3]).
+-record(pair, {a :: u64(), b :: u64()}).
+-layout(pair, native).
+-spec init(u8()) -> #pair{}.
+init(B) -> #pair{a=17,b=B}.
+
+-spec set_last(#pair{},u8()) -> #pair{}.
+set_last(X, B) -> X#pair{b=B}.
+
+-spec run(u128(),u128(),u8()) -> u128().
+run(N, D, B) ->
+    X = init(0),
+    Y = set_last(X, B),
+    N div D bxor Y#pair.b.

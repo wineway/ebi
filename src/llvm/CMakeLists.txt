@@ -4,6 +4,7 @@ if(NOT LLVM_PACKAGE_VERSION MATCHES "^21[.]1[.]" OR NOT TARGET LLVM)
 endif()
 message(STATUS "Ebi AOT: LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_DIR})")
 add_library(ebi_llvm STATIC backend.cpp binding.cpp runtime_binding.cpp link_code.cpp lower.cpp operations.cpp integer_division.cpp control.cpp tail_calls.cpp reductions.cpp resources.cpp cells.cpp native_image.cpp cell_audit.cpp
+    record_reuse.cpp record_reuse_ir.cpp record_reuse_lower.cpp
     transfers.cpp handoffs.cpp update_ir.cpp update_code.cpp update_descriptor.cpp update_report.cpp indices.cpp stack.cpp stack_arrays.cpp frame_audit.cpp stack_variants.cpp
     stack_contracts.cpp receive.cpp exceptions.cpp computation.cpp waiters.cpp wait_callbacks.cpp continuation.cpp resident.cpp invoke.cpp selection.cpp closure_fields.cpp
     host_integer.cpp list_lookup.cpp index_vectors.cpp sequences.cpp sequence_plan.cpp cell_segments.cpp processes.cpp
@@ -107,6 +108,16 @@ if(BUILD_TESTING)
     target_include_directories(test_llvm_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_include_directories(test_llvm_probe SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
     target_link_libraries(test_llvm_probe PRIVATE ebi_core ebi_llvm LLVM)
+    add_executable(test_record_reuse_evidence "${PROJECT_SOURCE_DIR}/tests/record_reuse_evidence.cpp")
+    target_include_directories(test_record_reuse_evidence PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(test_record_reuse_evidence SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+    target_link_libraries(test_record_reuse_evidence PRIVATE ebi_core ebi_llvm LLVM)
+    add_test(NAME record_reuse_evidence COMMAND test_record_reuse_evidence
+        "${PROJECT_SOURCE_DIR}/tests/record_reuse/word.ebi"
+        "${PROJECT_SOURCE_DIR}/tests/record_reuse/lanes.ebi"
+        "${PROJECT_SOURCE_DIR}/tests/record_reuse/live.ebi"
+        "${PROJECT_SOURCE_DIR}/tests/record_reuse/cascade.ebi"
+        "${PROJECT_SOURCE_DIR}/tests/record_reuse/wide.ebi")
     add_executable(test_frame_audit "${PROJECT_SOURCE_DIR}/tests/frame_audit.cpp")
     target_include_directories(test_frame_audit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_include_directories(test_frame_audit SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})

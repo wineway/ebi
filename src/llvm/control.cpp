@@ -5,6 +5,7 @@
 #include "ebi/heap.hpp"
 #include "ebi/layout.hpp"
 #include "emitter.hpp"
+#include "record_reuse_ir.hpp"
 #include "runtime_visit.hpp"
 
 #include <llvm/IR/CFG.h>
@@ -607,7 +608,9 @@ Emitter::arguments(const RuntimeNode& node, const Definition& callee, Env& env, 
             values.push_back(value.data);
         } else if (type->kind == K::Product && value.kind == Value::Aggregate) {
             auto* slot = temporary(storage(type, x->loc));
-            storeFields(value, type, slot, x->loc);
+            auto stores = storeFields(value, type, slot, x->loc);
+            if (recordTrace && !current->update && record(type))
+                recordTrace->noteArgument(current->source, *node, i, stores);
             values.push_back(slot);
         } else {
             values.push_back(pack(value, type, x->loc));
@@ -738,12 +741,19 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
                  : slot                 ? slot->getAllocatedType()
                  : callee.variantOutput ? callee.variantOutput->storage
                                         : storage(callee.payload, loc);
+    auto* targetFn = callee.function;
+    if (recordPlan && !terminal && !dest)
+        targetFn = localUpdate(node, callee, args, dest, type);
     if (!dest)
         dest = temporary(type);
     if (runtimeContext)
         args.insert(args.begin(), runtimeContext);
     args.insert(args.begin(), dest);
-    auto* status = b.CreateCall(callee.function, args);
+    auto* status = b.CreateCall(targetFn, args);
+    if (targetFn != callee.function)
+        status->setTailCallKind(llvm::CallInst::TCK_NoTail);
+    if (recordTrace && !current->update)
+        recordTrace->noteCall(current->source, *node, *status);
     propagate(status, callee.tagged);
     if (callee.callerSlot())
         return stackValue(callee.payload, dest, loc);
@@ -901,8 +911,11 @@ Normal Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
         if (found)
             return std::move(found.mapped());
     }
-    if (literalError(node))
+    if (literalError(node)) {
+        if (recordTrace && !current->update)
+            recordTrace->recordStatus(current->source, *node);
         return {};
+    }
     auto value = emitExpression(node, env, resultUsed);
     if (value && value->kind == Value::Numeric)
         value = narrowNumeric(std::move(*value), node->type, node->loc);
@@ -1024,6 +1037,8 @@ Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUse
         tuple.fields = std::move(*fields);
         if (node->stack)
             return stackTuple(node, tuple.fields);
+        if (recordTrace && !current->update && declaredRecord)
+            recordTrace->recordTuple(current->source, *node);
         return tuple;
     }
     case Op::Block:
@@ -1091,7 +1106,10 @@ void Emitter::finish(const Value& value, const Loc& loc) {
         return;
     }
     if (current->payload->kind == K::Product) {
-        storeFields(*result, current->payload, current->function->getArg(0), loc);
+        auto stores = storeFields(*result, current->payload, current->function->getArg(0), loc,
+                                  current->update);
+        if (recordTrace && record(current->payload))
+            recordTrace->noteCommit(current->source, *current->function, stores);
         unwind();
         returnStatus(b.getInt32(Success));
         return;
