@@ -338,6 +338,9 @@ class Scan {
                 if (!e.gc && e.type && e.type->kind == K::Product && e.type->layout &&
                     e.type->name.starts_with('#') && known(facts.fixedRecords, e))
                     body.add(e.loc, e.args.size() - 1);
+                else if (!e.gc && e.type && e.type->kind == K::Product && !e.type->layout &&
+                         !e.type->name.starts_with('#') && known(facts.fixedTuples, e))
+                    body.add(e.loc, e.args.size());
                 else
                     unknown(e.loc, context + "tuple allocation slow path");
             }

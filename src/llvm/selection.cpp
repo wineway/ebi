@@ -1,5 +1,6 @@
 #include "ebi/contracts.hpp"
 #include "emitter.hpp"
+#include "record_reuse_ir.hpp"
 #include "resource_specialization.hpp"
 #include "runtime_visit.hpp"
 
@@ -36,6 +37,15 @@ Normal Emitter::selection(const RuntimeNode& node, Env& env) {
         auto subject = expression(node->args.at(0), outer);
         if (!subject)
             return {};
+        if (subject->kind == Value::Bool) {
+            if (recordTrace)
+                recordTrace->noteChoice(current->source, *node, *current->function, *subject->data);
+            // Carry the actual discriminator through the join. Recovering it
+            // later by evaluating the source condition could repeat effects.
+            if (current->update && current->update->chain &&
+                current->update->chain->choice == node.get())
+                recordChoice = subject->data;
+        }
         inputs.push_back(std::move(*subject));
         bind = recognizeBind(node, outer);
     }

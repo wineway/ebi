@@ -4,6 +4,7 @@
 #include "frame_audit.hpp"
 #include "integer_domain.hpp"
 #include "lower.hpp"
+#include "record_reuse_ir_detail.hpp"
 
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -15,12 +16,7 @@
 #include <algorithm>
 
 namespace ebi::aot {
-namespace {
-using IR = llvm::Function;
-using Value = llvm::Value;
-using Call = llvm::CallInst;
-using Store = llvm::StoreInst;
-using Struct = llvm::StructType;
+namespace record_ir {
 // The source work bound cannot describe arbitrary helpers introduced by
 // lowering. Check the entire emitted graph, including error continuations.
 // This check applies before optimization. Machine code has its own audit.
@@ -132,54 +128,24 @@ bool writes(const Store& store, const Value& dest, Struct* type, unsigned pos) {
            store.getValueOperand()->getType() == type->getElementType(pos);
 }
 
-// Validate each complete success path using actual SSA operands. Even a
-// well-typed store of an equal-width neighbor cannot justify omitting a field.
-bool checkCommits(const IR& fn, Struct* type, const std::vector<std::vector<Store*>>& groups,
-                  const RecordReuseSite* update, bool local) {
-    auto* dest = fn.getArg(0);
-    auto* input = update && !local ? fn.getArg(1 + update->input) : nullptr;
-    if (groups.empty() || !dest->getType()->isPointerTy() ||
-        (update && !update->writes.empty() && *update->writes.rbegin() >= type->getNumElements()))
+bool CommitPaths::add(llvm::ArrayRef<Store*> group) {
+    if (group.empty() || !written.insert(group.front()->getParent()).second)
         return false;
-    std::set<const llvm::BasicBlock*> written;
-    std::set<const Store*> permitted;
-    for (const auto& group : groups) {
-        if (group.empty() || !written.insert(group.front()->getParent()).second)
-            return false;
-        auto it = group.begin();
-        for (unsigned i = 0; i < type->getNumElements(); ++i) {
-            bool inherit = update && !update->writes.contains(i);
-            if (local && inherit)
-                continue;
-            if (it == group.end())
-                return false;
-            const auto* store = *it++;
-            if (store->getFunction() != &fn || store->getParent() != group.front()->getParent() ||
-                !writes(*store, *dest, type, i) || !permitted.insert(store).second)
-                return false;
-            if (inherit) {
-                auto* load = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
-                if (!load || !load->isSimple() ||
-                    field(load->getPointerOperand(), input, type) != i)
-                    return false;
-            }
-        }
-        if (it != group.end())
-            return false;
-        // All possibly failing work and old reads, including swaps, must
-        // precede the first write. No branch or call may split the commit.
-        const llvm::Instruction* next = group.front();
-        for (auto* store : group) {
-            while (llvm::isa_and_nonnull<llvm::GetElementPtrInst>(next))
-                next = next->getNextNode();
-            if (next != store)
-                return false;
+    // All possibly failing work and old reads, including swaps, must
+    // precede the first write. No branch or call may split the commit.
+    const llvm::Instruction* next = group.front();
+    for (auto* store : group) {
+        while (llvm::isa_and_nonnull<llvm::GetElementPtrInst>(next))
             next = next->getNextNode();
-        }
-        auto* ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(next);
-        if (!ret || !zero(ret->getReturnValue()))
+        if (next != store || !permitted.insert(store).second)
             return false;
+        next = next->getNextNode();
     }
+    auto* ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(next);
+    return ret && zero(ret->getReturnValue());
+}
+
+bool CommitPaths::complete(const IR& fn, const Call* forward) const {
     for (const auto& inst : llvm::instructions(fn)) {
         if (auto* store = llvm::dyn_cast<Store>(&inst); store && !permitted.contains(store))
             return false;
@@ -191,6 +157,8 @@ bool checkCommits(const IR& fn, Struct* type, const std::vector<std::vector<Stor
                 return false;
         } else {
             auto* call = llvm::dyn_cast<Call>(ret->getReturnValue());
+            if (forward && call == forward && call->getNextNode() == ret)
+                continue;
             auto* test = call ? guard(*call) : nullptr;
             if (!test || test->getSuccessor(1) != ret->getParent() ||
                 ret->getParent()->getSinglePredecessor() != test->getParent())
@@ -200,9 +168,45 @@ bool checkCommits(const IR& fn, Struct* type, const std::vector<std::vector<Stor
     return true;
 }
 
+// Validate each complete success path using actual SSA operands. Even a
+// well-typed store of an equal-width neighbor cannot justify omitting a field.
+bool checkCommits(const IR& fn, Struct* type, const Groups& groups, const RecordReuseSite* update,
+                  bool local, llvm::ArrayRef<Store*> scratch) {
+    auto* dest = fn.getArg(0);
+    auto* input = update && !local ? fn.getArg(1 + update->input) : nullptr;
+    if (groups.empty() || !dest->getType()->isPointerTy() ||
+        (update && !update->writes.empty() && *update->writes.rbegin() >= type->getNumElements()))
+        return false;
+    CommitPaths paths;
+    paths.permitted.insert(scratch.begin(), scratch.end());
+    for (const auto& group : groups) {
+        if (!paths.add(group))
+            return false;
+        auto it = group.begin();
+        for (unsigned i = 0; i < type->getNumElements(); ++i) {
+            bool inherit = update && !update->writes.contains(i);
+            if (local && inherit)
+                continue;
+            if (it == group.end())
+                return false;
+            const auto* store = *it++;
+            if (store->getFunction() != &fn || !writes(*store, *dest, type, i))
+                return false;
+            if (inherit) {
+                auto* load = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+                if (!load || !load->isSimple() ||
+                    field(load->getPointerOperand(), input, type) != i)
+                    return false;
+            }
+        }
+        if (it != group.end())
+            return false;
+    }
+    return paths.complete(fn);
+}
+
 // A record pointer has a deliberately small set of uses. No storing the
 // address, pointer arithmetic into padding, opaque calls, or loop backedges.
-template <class Accept>
 bool accesses(const Value& root, Struct* type, Accept accept) {
     std::vector<const Value*> pending{&root};
     while (!pending.empty()) {
@@ -305,10 +309,34 @@ bool ordered(const Call& call, const llvm::BasicBlock* success, const llvm::Domi
     return true;
 }
 
-bool definition(const IR& fn, Struct* type, const std::vector<std::vector<Store*>>& groups,
-                const RecordReuseSite* update = nullptr, bool local = false) {
+// Follow the result pointer of a direct aggregate call through all actual
+// field loads. Only successful delivery of the complete tuple qualifies.
+bool received(const Call& call, Struct* type) {
+    auto* test = guard(call);
+    auto* slot =
+        call.arg_empty() ? nullptr : llvm::dyn_cast<llvm::AllocaInst>(call.getArgOperand(0));
+    if (!slot || !test || !slot->isStaticAlloca() || slot->isArrayAllocation() ||
+        slot->getAllocatedType() != type || slot->getFunction() != call.getFunction() ||
+        std::count(call.arg_begin(), call.arg_end(), slot) != 1)
+        return false;
+    std::set<unsigned> loads;
+    if (!accesses(*slot, type, [&](const llvm::Instruction* op, const Value* ptr) {
+            if (op == &call)
+                return ptr == slot;
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(op);
+            if (!load || load->getParent() != test->getSuccessor(0))
+                return false;
+            loads.insert(*field(load->getPointerOperand(), slot, type));
+            return true;
+        }))
+        return false;
+    return loads.size() == type->getNumElements();
+}
+
+bool definition(const IR& fn, Struct* type, const Groups& groups, const RecordReuseSite* update,
+                bool local, llvm::ArrayRef<Store*> scratch) {
     if (fn.arg_empty() || (update && !local && 1 + update->input >= fn.arg_size()) ||
-        !checkCommits(fn, type, groups, update, local))
+        !checkCommits(fn, type, groups, update, local, scratch))
         return false;
     auto reading = [type](const llvm::Instruction* op, const Value* ptr) {
         if (auto* call = llvm::dyn_cast<Call>(op))
@@ -321,7 +349,9 @@ bool definition(const IR& fn, Struct* type, const std::vector<std::vector<Store*
         return false;
     return !update || local || accesses(*fn.getArg(1 + update->input), type, reading);
 }
-} // namespace
+} // namespace record_ir
+
+using namespace record_ir;
 
 void RecordReuseIR::bind(const llvm::Module& module) {
     *this = {};
@@ -336,8 +366,12 @@ bool RecordReuseIR::matchesEmission(const llvm::Module& module) const {
 }
 
 void RecordReuseIR::recordTuple(const RuntimeFunction& fn, const RuntimeExpr& node) {
-    if (node.op == Op::Tuple && !node.stack && !node.gc && flatIntegerRecord(node.type) &&
-        node.args.size() == node.type->args.size())
+    if (node.op != Op::Tuple || node.stack || node.gc || !node.type ||
+        node.args.size() != node.type->args.size())
+        return;
+    if (flatIntegerRecord(node.type) ||
+        (flatIntegerTuple(fn.output) && node.type->kind == K::Product && !node.type->layout &&
+         subtype(node.type, fn.output)))
         tuples.emplace(&fn, &node);
 }
 
@@ -346,23 +380,70 @@ void RecordReuseIR::recordStatus(const RuntimeFunction& fn, const RuntimeExpr& n
 }
 
 void RecordReuseIR::noteCall(const RuntimeFunction& fn, const RuntimeExpr& node, Call& call) {
-    auto [it, unique] = calls.emplace(Site{&fn, &node}, &call);
+    auto [it, unique] = calls.emplace(Emitted{&fn, &node, call.getFunction()}, &call);
     if (!unique)
         it->second = nullptr;
 }
 
-void RecordReuseIR::noteCommit(const RuntimeFunction& fn, IR& emitted,
-                               llvm::ArrayRef<Store*> group) {
-    if (flatIntegerRecord(fn.output))
+void RecordReuseIR::noteChoice(const RuntimeFunction& fn, const RuntimeExpr& node, IR& emitted,
+                               Value& subject) {
+    auto [it, unique] = choices.emplace(Emitted{&fn, &node, &emitted}, &subject);
+    if (!unique)
+        it->second = nullptr;
+}
+
+void RecordReuseIR::noteCommit(const RuntimeFunction& fn, IR& emitted, llvm::ArrayRef<Store*> group,
+                               const RuntimeExpr* construction) {
+    if (flatIntegerRecord(fn.output) || flatIntegerTuple(fn.output)) {
+        implementations[&fn].insert(&emitted);
         commits[&emitted].emplace_back(group.begin(), group.end());
+        constructions[&emitted].push_back(construction);
+    }
 }
 
 void RecordReuseIR::noteArgument(const RuntimeFunction& fn, const RuntimeExpr& node, unsigned input,
                                  llvm::ArrayRef<Store*> group) {
+    if (group.empty())
+        return;
     auto [it, unique] =
-        arguments.try_emplace(std::pair{Site{&fn, &node}, input}, group.begin(), group.end());
+        arguments.try_emplace(std::pair{Emitted{&fn, &node, group.front()->getFunction()}, input},
+                              group.begin(), group.end());
     if (!unique)
         it->second.clear();
+}
+
+// A tuple without a record declaration qualifies only as the actual
+// direct result of a private helper. Match each constructor to a complete
+// physical commit and its guarded, fixed receiving slots.
+bool RecordReuseIR::fixedTuple(const RuntimeFunction& fn, const IR& body) const {
+    if (!flatIntegerTuple(fn.output) || !body.hasLocalLinkage() || body.use_empty() ||
+        !commits.contains(&body) || !constructions.contains(&body))
+        return false;
+    const auto& groups = commits.at(&body);
+    const auto& nodes = constructions.at(&body);
+    if (groups.empty() || groups.size() != nodes.size() || groups.front().empty())
+        return false;
+    auto* gep =
+        llvm::dyn_cast<llvm::GetElementPtrInst>(groups.front().front()->getPointerOperand());
+    auto* type = gep ? llvm::dyn_cast<Struct>(gep->getSourceElementType()) : nullptr;
+    if (!type || type->isPacked() || type->getNumElements() != fn.output->args.size() ||
+        !definition(body, type, groups))
+        return false;
+    for (unsigned i = 0; i < type->getNumElements(); ++i)
+        if (!type->getElementType(i)->isIntegerTy(integerStorage(fn.output->args[i], fn.loc).width))
+            return false;
+    std::set<const RuntimeExpr*> seen;
+    for (const auto* node : nodes)
+        if (!node || !tuples.contains({&fn, node}) || record(node->type) ||
+            !seen.insert(node).second)
+            return false;
+    for (const auto* user : body.users()) {
+        auto* call = llvm::dyn_cast<Call>(user);
+        if (!call || call->getCalledFunction() != &body || call->isTailCall() ||
+            !received(*call, type))
+            return false;
+    }
+    return true;
 }
 
 SuspensionMap RecordReuseIR::suspension(const RuntimeProgram& program,
@@ -371,18 +452,34 @@ SuspensionMap RecordReuseIR::suspension(const RuntimeProgram& program,
     if (matchesEmission(ir) && ir.getDataLayout().getPointerSizeInBits() == program.wordBits) {
         ClosedCalls closed;
         std::set<const RuntimeFunction*> verified;
+        // A fully loaded slot alone cannot establish the identity of its
+        // call site. Duplicated or untraced calls lose the tuple proof.
+        llvm::SmallPtrSet<const llvm::User*, 16> witnessed;
+        for (const auto& [site, call] : calls)
+            if (call && call->getFunction() == std::get<2>(site))
+                witnessed.insert(call);
         for (const auto& module : program.modules)
             for (const auto& fn : module.functions) {
                 auto name = symbol(module.name, fn.key);
                 auto* body = ir.getFunction(name);
                 auto* local = ir.getFunction(name + ".local");
-                // Both copies implement the same source instance. The source
-                // call graph has a single node for them, so both must qualify.
-                if (body && closed(*body) && (!local || closed(*local)))
-                    verified.insert(&fn);
+                // Every specialized writer shares its source instance's summary.
+                if (!body || !closed(*body) || (local && !closed(*local)))
+                    continue;
+                auto copies = implementations.find(&fn);
+                if (copies != implementations.end() &&
+                    !std::ranges::all_of(copies->second,
+                                         [&](const IR* copy) { return closed(*copy); }))
+                    continue;
+                verified.insert(&fn);
+                if (fixedTuple(fn, *body) && llvm::all_of(body->users(), [&](const auto* user) {
+                        return witnessed.contains(user);
+                    }))
+                    for (auto* node : constructions.at(body))
+                        facts.fixedTuples[&fn].insert(node);
             }
         for (auto [fn, node] : tuples)
-            if (verified.contains(fn))
+            if (record(node->type) && verified.contains(fn))
                 facts.fixedRecords[fn].insert(node);
         for (auto [fn, node] : statuses)
             if (verified.contains(fn))
@@ -402,26 +499,41 @@ bool RecordReuseIR::valid(const RuntimeModule& owner, const llvm::Module& ir,
     for (const auto& fn : owner.functions)
         functions.insert(&fn);
 
-    std::set<const Call*> selected;
+    std::set<const Call*> selected, forwarded;
     for (const auto& [node, site] : plan) {
         if (!site.reason.empty())
             continue;
-        auto found = calls.find({site.caller, node});
+        if (!functions.contains(site.caller) || !functions.contains(site.callee))
+            return false;
+        auto* from = ir.getFunction(symbol(owner.name, site.caller->key));
+        auto found = calls.find({site.caller, node, from});
         if (found == calls.end() || !found->second || !selected.insert(found->second).second)
             return false;
+        if (site.chain) {
+            if (!functions.contains(site.chain->helper) || !functions.contains(site.chain->reader))
+                return false;
+            if (local) {
+                auto* parent = found->second->getCalledFunction();
+                auto writer = calls.find({site.callee, site.chain->call, parent});
+                if (writer == calls.end() || !writer->second)
+                    return false;
+                forwarded.insert(writer->second);
+            }
+        }
     }
 
     // Audit every emitted body, even if a stale plan has lost all its
     // selected sites. The converse check below resolves each exact target.
     for (const auto& body : ir) {
-        if (!body.getName().ends_with(".local"))
+        if (!body.getName().ends_with(".local") && !body.getName().contains(".local."))
             continue;
         if (!local || body.use_empty() || body.hasFnAttribute(llvm::Attribute::Memory) ||
             body.getAttributes().getParamAttrs(0).hasAttributes())
             return false;
         for (const auto* user : body.users()) {
             const auto* call = llvm::dyn_cast<Call>(user);
-            if (!call || call->getCalledFunction() != &body || !selected.contains(call))
+            if (!call || call->getCalledFunction() != &body ||
+                (!selected.contains(call) && !forwarded.contains(call)))
                 return false;
         }
     }
@@ -447,13 +559,13 @@ bool RecordReuseIR::valid(const RuntimeModule& owner, const llvm::Module& ir,
                 return false;
         }
         const auto& output = site.callee->output;
-        auto* call = calls.at({site.caller, node});
-        auto* from = call->getFunction();
+        auto* from = ir.getFunction(symbol(owner.name, site.caller->key));
+        auto* call = calls.at({site.caller, node, from});
         auto* to = call->getCalledFunction();
         auto name = symbol(owner.name, site.callee->key);
         if (!flatIntegerRecord(output) ||
-            !sameNativeType(site.callee->inputs[site.input], output) ||
-            from != ir.getFunction(symbol(owner.name, site.caller->key)) || !to ||
+            !sameNativeType(site.callee->inputs[site.input], output) || !from ||
+            call->getFunction() != from || !to ||
             to != ir.getFunction(local ? name + ".local" : name) || !to->hasLocalLinkage() ||
             !closed(*from) || call->isTailCall() ||
             to->arg_size() != site.callee->inputs.size() + !local ||
@@ -466,8 +578,12 @@ bool RecordReuseIR::valid(const RuntimeModule& owner, const llvm::Module& ir,
         auto* slot =
             llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(local ? 0 : 1 + site.input));
         auto* type = slot ? llvm::dyn_cast<Struct>(slot->getAllocatedType()) : nullptr;
-        if (!slot || slot->getFunction() != from || !matches(*slot, type, output) ||
-            !commits.contains(to) || !definition(*to, type, commits.at(to), &site, local))
+        if (!slot || slot->getFunction() != from || !matches(*slot, type, output))
+            return false;
+        if (site.chain) {
+            if (!chain(owner, ir, site, type, local))
+                return false;
+        } else if (!commits.contains(to) || !definition(*to, type, commits.at(to), &site, local))
             return false;
         if (!local) {
             auto* out = llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(0));
@@ -485,7 +601,7 @@ bool RecordReuseIR::valid(const RuntimeModule& owner, const llvm::Module& ir,
                 !previous->second.reason.empty() || previous->second.caller != site.caller ||
                 previous->second.origin != site.origin)
                 return false;
-            auto* writer = calls.at({site.caller, version});
+            auto* writer = calls.at({site.caller, version, from});
             auto* test = guard(*writer);
             if (writer->getFunction() != from || writer->arg_empty() ||
                 writer->getArgOperand(0) != slot || !test ||
@@ -501,7 +617,7 @@ bool RecordReuseIR::valid(const RuntimeModule& owner, const llvm::Module& ir,
         const Stores* prepared{};
         const llvm::BasicBlock* initialized{};
         if (version->op == Op::Call) {
-            auto producer = calls.find({site.caller, version});
+            auto producer = calls.find({site.caller, version, from});
             if (producer == calls.end() || !(init = producer->second) || init->arg_empty() ||
                 !version->target || version->target->module != owner.name ||
                 version->target->checked || version->target->external || version->tail ||
@@ -511,11 +627,23 @@ bool RecordReuseIR::valid(const RuntimeModule& owner, const llvm::Module& ir,
             auto* fn = init->getCalledFunction();
             if (!fn || !fn->hasLocalLinkage() ||
                 fn != ir.getFunction(symbol(owner.name, version->target->key)) ||
-                !commits.contains(fn) || !definition(*fn, type, commits.at(fn)))
+                !commits.contains(fn))
+                return false;
+            // An ordinary predecessor may prepare a distinct nested payload.
+            // Its full-result proof must account for those scratch stores too.
+            auto source = plan.find(version);
+            if (source != plan.end() && source->second.chain) {
+                const auto& prior = source->second;
+                if (!functions.contains(prior.callee) || !functions.contains(prior.chain->helper) ||
+                    !functions.contains(prior.chain->reader) || prior.caller != site.caller ||
+                    prior.callee->key != version->target->key ||
+                    !chain(owner, ir, prior, type, false))
+                    return false;
+            } else if (!definition(*fn, type, commits.at(fn)))
                 return false;
             initialized = guard(*init)->getSuccessor(0);
         } else {
-            auto arg = arguments.find({{site.caller, node}, site.input});
+            auto arg = arguments.find({{site.caller, node, from}, site.input});
             if (!tuples.contains({site.caller, version}) || arg == arguments.end() ||
                 arg->second.size() != type->getNumElements())
                 return false;

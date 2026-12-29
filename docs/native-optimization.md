@@ -73,6 +73,29 @@ The compiler checks each update in a sequence. The [41-call test](../tests/llvm_
 
 The compiler considers synchronous calls to private helpers in the same module for flat native records with machine integer fields. Use a single module at `-O2` or `-O3` with the default CPU and no runtime context, host adapter, profiling, LTO or fixed-entry contracts. An unproven call keeps its separate result. If the final machine code requires an unverified helper, the compiler rebuilds the module with ordinary calls and omits `record_reuse`. The [ordinary ABI](../spec/11-runtime-interop.md#aggregate-abi), [stack obligations](native-stack.md) and [mandatory update guarantees](heap-updates.md#checked-update) remain in force. Host inputs stay read-only and resource permissions stay unchanged.
 
+### Tracing fields through private calls
+
+The [fixed-capacity table](../tests/record_reuse/live.ebi) holds two groups of eight entries in six `u64()` fields. Each group has a word for control bytes, one for keys and one for values. In `put/3`, a single call to `locate/3` determines whether the key exists and which group to use. The call to `group/2` reads that group. The final call to `replace_group/3` writes the chosen fields back to the same temporary.
+
+On a hit, the control and key words come from the same positions in the same version of the table. The compiler follows their origins through the private calls and uses the evaluated branch condition to omit both stores. Reading from a different version or choosing the destination with an unrelated condition loses that proof. Equal field values alone cannot justify omitting a store.
+
+The compiler recognizes a private reader and a final writer that use the same boolean selector. A second boolean selects between two constructions of the record passed to the writer. That value must have a single flat record type at the join. A union of record types keeps a separate result, even if its alternatives have the same physical layout. The [interleaved example](../tests/record_reuse/weave.ebi) uses different field widths, a different parameter order and reversed clauses.
+
+| Path through a selected update | Writes to the table |
+|---|---|
+| Replace an existing key, including in a full table | One value word in the selected group |
+| Insert a new key | The control, key and value words in the selected group |
+| Missing key in a full table | None. The call raises `full` before committing any field. |
+
+```sh
+build/no-gc/ebi build tests/record_reuse/live.ebi -O3 --no-inline \
+    --emit-llvm --opt-report -o build/record-table
+llvm-objdump-21 -dr --no-show-raw-insn build/record-table/live.o
+llvm-readelf-21 --stack-sizes build/record-table/live.o
+```
+
+Follow the address passed to `empty/0` and both calls to `put/3` in `live.before.ll`, then check `live.ll` and the disassembly. In `latest/2` and `saved/2`, both updates use the original 48-byte temporary. The saved byte in `saved/2` is independent. In `both/2` and `alias_old/2`, the second update uses a separate result so the first table remains readable. Count the helper's group and lookup temporaries separately when measuring stack use.
+
 ## CPU selection for integer reductions
 
 ```sh

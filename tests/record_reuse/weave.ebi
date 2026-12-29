@@ -1,0 +1,104 @@
+%% Select two nonadjacent fields. In both helpers the selector comes first,
+%% the base record comes last, and the true clause precedes the false one.
+-module(weave).
+-export([woven/2, selector/2, index/2, version/2, late/2]).
+-record(tray, {left :: u16(), right :: u16(), first :: u32(), last :: u32()}).
+-layout(tray, native).
+-record(pair, {n :: u16(), v :: u32()}).
+-layout(pair, native).
+
+-spec seed(u8()) -> #tray{}.
+seed(B) -> #tray{left=256+B, right=1024+B, first=70000+B, last=90000+B}.
+
+-spec get(boolean(), #tray{}) -> #pair{}.
+get(true, T) -> #pair{n=T#tray.right, v=T#tray.first};
+get(false, T) -> #pair{n=T#tray.left, v=T#tray.last}.
+
+-spec write(boolean(), #pair{}, #tray{}) -> #tray{}.
+write(true, P, T) -> T#tray{right=P#pair.n, first=P#pair.v};
+write(false, P, T) -> T#tray{left=P#pair.n, last=P#pair.v}.
+
+%% Only the false branch inherits n. Aliases preserve both the selected
+%% pair and the payload flowing from the join into the final call.
+-spec update(u8(), #tray{}, u8()) -> #tray{}.
+update(S, T, B) ->
+    P = get(S =:= 1, T),
+    Q = P,
+    Next = case B =:= 0 of
+        false -> Q#pair{v=80000+B};
+        true -> #pair{n=42, v=80000+B}
+    end,
+    Saved = Next,
+    write(S =:= 1, Saved, T).
+
+-spec woven(u8(), u8()) -> #tray{}.
+woven(S, B) ->
+    T = seed(B),
+    R = update(S, T, B),
+    R.
+
+%% Same comparison but an independent operand selects the destination.
+-spec redirect(u8(), #tray{}, u8()) -> #tray{}.
+redirect(S, T, B) ->
+    P = get(S =:= 1, T),
+    Next = case B =:= 0 of
+        false -> P#pair{v=80000+B};
+        true -> #pair{n=42, v=80000+B}
+    end,
+    write(B =:= 1, Next, T).
+
+-spec selector(u8(), u8()) -> #tray{}.
+selector(S, B) ->
+    T = seed(B),
+    R = redirect(S, T, B),
+    R.
+
+%% Each arm supplies n from a different field of the same width.
+-spec crossed(boolean(), #tray{}) -> #pair{}.
+crossed(true, T) -> #pair{n=T#tray.left, v=T#tray.first};
+crossed(false, T) -> #pair{n=T#tray.right, v=T#tray.last}.
+
+-spec project(u8(), #tray{}, u8()) -> #tray{}.
+project(S, T, B) ->
+    P = crossed(S =:= 1, T),
+    Next = case B =:= 0 of
+        false -> P#pair{v=80000+B};
+        true -> #pair{n=42, v=80000+B}
+    end,
+    write(S =:= 1, Next, T).
+
+-spec index(u8(), u8()) -> #tray{}.
+index(S, B) ->
+    T = seed(B),
+    R = project(S, T, B),
+    R.
+
+%% Two versions have identical field values for B=1 only.
+-spec revise(u8(), #tray{}, u8()) -> #tray{}.
+revise(S, T, B) ->
+    Other = T#tray{left=257, right=1025},
+    P = get(S =:= 1, Other),
+    Next = case B =:= 0 of
+        false -> P#pair{v=80000+B};
+        true -> #pair{n=42, v=80000+B}
+    end,
+    write(S =:= 1, Next, T).
+
+-spec version(u8(), u8()) -> #tray{}.
+version(S, B) ->
+    T = seed(B),
+    R = revise(S, T, B),
+    R.
+
+%% A writer that returns successfully can still precede an outer failure.
+-spec checked(u8(), #tray{}, u8()) -> #tray{}.
+checked(S, T, B) ->
+    R = update(S, T, B),
+    1 div B,
+    case S of 0 -> erlang:error(badarg); _ -> R end.
+
+-spec late(u8(), u8()) -> #tray{}.
+late(S, B) ->
+    T = seed(B),
+    R = checked(S, T, B),
+    R.

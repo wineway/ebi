@@ -4,11 +4,15 @@
 
 #include <llvm/ADT/ArrayRef.h>
 
+#include <tuple>
+
 namespace llvm {
 class CallInst;
 class Function;
 class Module;
 class StoreInst;
+class StructType;
+class Value;
 } // namespace llvm
 
 namespace ebi::aot {
@@ -16,21 +20,30 @@ namespace ebi::aot {
 // or previous specialization can create a proof for another LLVM module.
 class RecordReuseIR {
     using Site = std::pair<const RuntimeFunction*, const RuntimeExpr*>;
+    using Emitted = std::tuple<const RuntimeFunction*, const RuntimeExpr*, const llvm::Function*>;
     using Stores = std::vector<llvm::StoreInst*>;
     const llvm::Module* emission{};
     std::string layout, target;
     bool matchesEmission(const llvm::Module&) const;
     std::set<Site> tuples, statuses;
-    std::map<Site, llvm::CallInst*> calls;
-    std::map<std::pair<Site, unsigned>, Stores> arguments;
+    std::map<Emitted, llvm::CallInst*> calls;
+    std::map<Emitted, llvm::Value*> choices;
+    std::map<std::pair<Emitted, unsigned>, Stores> arguments;
     std::map<const llvm::Function*, std::vector<Stores>> commits;
+    std::map<const llvm::Function*, std::vector<const RuntimeExpr*>> constructions;
+    std::map<const RuntimeFunction*, std::set<const llvm::Function*>> implementations;
+    bool fixedTuple(const RuntimeFunction&, const llvm::Function&) const;
+    bool chain(const RuntimeModule&, const llvm::Module&, const RecordReuseSite&, llvm::StructType*,
+               bool local) const;
 
 public:
     void bind(const llvm::Module&);
     void recordTuple(const RuntimeFunction&, const RuntimeExpr&);
     void recordStatus(const RuntimeFunction&, const RuntimeExpr&);
     void noteCall(const RuntimeFunction&, const RuntimeExpr&, llvm::CallInst&);
-    void noteCommit(const RuntimeFunction&, llvm::Function&, llvm::ArrayRef<llvm::StoreInst*>);
+    void noteChoice(const RuntimeFunction&, const RuntimeExpr&, llvm::Function&, llvm::Value&);
+    void noteCommit(const RuntimeFunction&, llvm::Function&, llvm::ArrayRef<llvm::StoreInst*>,
+                    const RuntimeExpr* construction);
     void noteArgument(const RuntimeFunction&, const RuntimeExpr&, unsigned,
                       llvm::ArrayRef<llvm::StoreInst*>);
     SuspensionMap suspension(const RuntimeProgram&, const llvm::Module&) const;

@@ -1,6 +1,7 @@
 #include "ebi/pipeline.hpp"
 #include "emitter.hpp"
 #include "record_reuse_ir.hpp"
+#include "runtime_visit.hpp"
 
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Verifier.h>
@@ -50,6 +51,15 @@ void diagnose(const std::string& module, const RecordReusePlan& plan) {
                   << " origin=" << (s.origin ? s.origin->valueId : 0) << " writes=";
         for (auto field : s.writes)
             std::cout << field << ',';
+        if (s.chain) {
+            std::cout << " via=" << label(s.chain->helper->key) << " v" << s.chain->call->valueId;
+            for (unsigned side = 0; side < 2; ++side)
+                for (unsigned which = 0; which < 2; ++which) {
+                    std::cout << " [" << side << "][" << which << "]=";
+                    for (auto field : s.chain->writes[side][which])
+                        std::cout << field << ',';
+                }
+        }
         for (const auto& [edge, aliases] : s.byEdge) {
             std::cout << (edge == Edge::Exception ? " exception=" : " resume=");
             for (auto ref : aliases)
@@ -116,16 +126,39 @@ void decisions(const std::string& module, const RecordReusePlan& plan) {
               "mutually exclusive calls lost their shared origin");
     } else if (module == "wide") {
         selected("run", 0, {1});
+    } else if (module == "weave") {
+        selected("woven", 1, {0, 1, 2, 3});
+        const auto& c = single("woven").chain;
+        check(c && c->input == 2 && c->selector == 0 && c->payload == 1 && c->readerInput == 1 &&
+                  c->readerSelector == 0 && c->writes[0][0] == std::set<unsigned>{3} &&
+                  c->writes[0][1] == std::set<unsigned>{2} &&
+                  c->writes[1][0] == std::set<unsigned>{0, 3} &&
+                  c->writes[1][1] == std::set<unsigned>{1, 2},
+              "wrong reversed selector or payload mapping");
+        for (std::string caller : {"selector", "index", "version", "late"})
+            check(!single(caller).reason.empty() && !single(caller).chain,
+                  "accepted unrelated fields or a late failure in " + caller);
     } else {
         check(module == "live", "unknown fixture");
         for (std::string caller : {"latest", "saved", "both", "alias_old"}) {
             auto put = calls(plan, caller);
-            check(put.size() == 2 && !plan.at(put.front()).reason.empty() &&
-                      !plan.at(put.back()).reason.empty() &&
-                      plan.at(put.front()).liveAliases.empty() &&
-                      plan.at(put.back()).liveAliases.empty() ==
-                          (caller == "latest" || caller == "saved"),
-                  "wrong SwissTable observations in " + caller);
+            check(put.size() == 2, "lost table updates in " + caller);
+            const auto& start = plan.at(put.front());
+            const auto& next = plan.at(put.back());
+            bool last = caller == "latest" || caller == "saved";
+            check(start.reason.empty() && start.liveAliases.empty() && start.origin &&
+                      next.version == put.front() && next.reason.empty() == last &&
+                      next.liveAliases.empty() == last && (!last || start.origin == next.origin),
+                  "wrong table observations in " + caller);
+            const auto& c = start.chain;
+            check(start.input == 0 && start.writes == std::set<unsigned>{0, 1, 2, 3, 4, 5} && c &&
+                      next.chain && *c == *next.chain && c->input == 0 && c->selector == 1 &&
+                      c->payload == 2 && c->readerInput == 0 && c->readerSelector == 1 &&
+                      c->writes[0][0] == std::set<unsigned>{0, 1, 2} &&
+                      c->writes[0][1] == std::set<unsigned>{3, 4, 5} &&
+                      c->writes[1][0] == std::set<unsigned>{2} &&
+                      c->writes[1][1] == std::set<unsigned>{5},
+                  "wrong path-specific table fields in " + caller);
         }
     }
 }
@@ -233,6 +266,96 @@ void corrupt(const RuntimeProgram& runtime, const RuntimeModule& owner, const Re
           "target fact survived unknown helper");
 }
 
+// Each change remains type-correct. Verify the ordinary and private paths
+// against the same source evidence and restore each independent mutation.
+void corruptChain(const RuntimeProgram& runtime, const RuntimeModule& owner,
+                  const RecordReusePlan& plan, const RecordReuseIR& trace, llvm::Module& ir,
+                  bool local) {
+    auto* site = calls(plan, "latest").front();
+    const auto& s = plan.at(site);
+    const auto& chain = *s.chain;
+    auto* parent = ir.getFunction(symbol(owner.name, s.callee->key) + (local ? ".local" : ""));
+    auto* helper = ir.getFunction(local ? recordWriterSymbol(owner.name, chain)
+                                        : symbol(owner.name, chain.helper->key));
+    auto* reader = ir.getFunction(symbol(owner.name, chain.reader->key));
+    auto* locate = ir.getFunction(symbol(owner.name, {"locate", 3}));
+    auto callTo = [&](llvm::Function* target) -> llvm::CallInst* {
+        for (auto& inst : llvm::instructions(parent))
+            if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+                call && call->getCalledFunction() == target)
+                return call;
+        throw Error("missing direct call in private update");
+    };
+    auto valid = [&] {
+        return trace.valid(owner, ir, plan, local);
+    };
+    auto stale = plan;
+    auto forged = std::make_shared<RecordReuseChain>(chain);
+    stale.at(site).chain = forged;
+    forged->writes[1][0] = {1};
+    check(!trace.valid(owner, ir, stale, local), "accepted stale path-specific mask");
+    *forged = chain;
+    forged->choice = chain.project;
+    check(!trace.valid(owner, ir, stale, local), "accepted unrelated choice identity");
+
+    auto* writer = callTo(helper);
+    auto change = [&](llvm::Use& use, llvm::Value* replacement, const char* error) {
+        auto* saved = use.get();
+        use.set(replacement);
+        check(!valid(), error);
+        use.set(saved);
+    };
+    llvm::IRBuilder<> builder(writer);
+    change(writer->getArgOperandUse(local ? 1 : 2), builder.getInt8(0),
+           "accepted mismatched reader and writer selectors");
+    change(writer->getArgOperandUse(local ? 2 : 3), writer->getArgOperand(local ? 0 : 1),
+           "accepted aliased preparation and working slots");
+    auto* firstPhi = llvm::cast<llvm::PHINode>(&writer->getParent()->front());
+    auto* secondPhi = llvm::cast<llvm::PHINode>(firstPhi->getNextNode());
+    change(firstPhi->getOperandUse(0), secondPhi->getIncomingValue(0),
+           "accepted unrelated field at a payload join");
+    auto& store = first<llvm::StoreInst>(*reader);
+    change(store.getOperandUse(0), builder.getInt64(0), "accepted a lost projection");
+
+    if (local) {
+        change(writer->getArgOperandUse(3), builder.getFalse(), "accepted fabricated choice");
+        change(writer->getNextNode()->getOperandUse(0), builder.getInt32(BadArgument),
+               "accepted failure after a nested commit");
+        auto* branch = llvm::cast<llvm::BranchInst>(*helper->getArg(3)->user_begin());
+        branch->swapSuccessors();
+        check(!valid(), "accepted inverted writer choice");
+        branch->swapSuccessors();
+        auto& committed = first<llvm::StoreInst>(*helper);
+        change(committed.getOperandUse(0), builder.getInt64(0),
+               "accepted unprepared value in writer");
+    }
+
+    auto losesTuple = [&](const RecordReuseIR& witness) {
+        auto effects = witness.suspension(runtime, ir);
+        for (const Key& key : std::vector<Key>{{"locate", 3}, {"put", 3}}) {
+            const auto& effect = effects.at({owner.name, key});
+            check(!effect.noSuspend && !effect.work, "retained invalid tuple preflight evidence");
+        }
+    };
+    auto duplicate = trace;
+    visitTerms(s.callee->clauses, [&](const RuntimeNode& node) {
+        if (node->target && node->target->key == Key{"locate", 3})
+            duplicate.noteCall(*s.callee, *node, *callTo(locate));
+    });
+    losesTuple(duplicate);
+    auto& tuple = first<llvm::StoreInst>(*locate);
+    auto* dest = llvm::cast<llvm::GetElementPtrInst>(tuple.getPointerOperand());
+    dest->setOperand(2, builder.getInt32(1));
+    losesTuple(trace);
+    dest->setOperand(2, builder.getInt32(0));
+    auto* status = llvm::cast<llvm::ICmpInst>(callTo(locate)->getNextNode());
+    status->setPredicate(llvm::ICmpInst::ICMP_NE);
+    losesTuple(trace);
+    status->setPredicate(llvm::ICmpInst::ICMP_EQ);
+    check(valid() && trace.suspension(runtime, ir).at({owner.name, s.callee->key}).noSuspend,
+          "unable to restore nested evidence");
+}
+
 void probe(const char* file) {
     Program program;
     Options options;
@@ -258,11 +381,9 @@ void probe(const char* file) {
               std::ranges::none_of(rejected,
                                    [](const auto& item) { return item.second.reason.empty(); }),
           "missing facts authorized reuse");
-    const std::map<std::string, Key> roots{{"word", {"latest", 2}},
-                                           {"lanes", {"fragile", 3}},
-                                           {"live", {"group", 2}},
-                                           {"cascade", {"initial", 1}},
-                                           {"wide", {"run", 3}}};
+    const std::map<std::string, Key> roots{{"word", {"latest", 2}},     {"lanes", {"fragile", 3}},
+                                           {"live", {"put", 3}},        {"weave", {"woven", 2}},
+                                           {"cascade", {"initial", 1}}, {"wide", {"run", 3}}};
     const KeyedFunction key{owner.name, roots.at(owner.name)};
     auto effects = trace.suspension(runtime, baseline);
     check(!generic.at(key).noSuspend && !generic.at(key).work && effects.at(key).noSuspend &&
@@ -283,17 +404,24 @@ void probe(const char* file) {
     diagnose(owner.name, plan);
     decisions(owner.name, plan);
     check(trace.valid(owner, baseline, plan, false), "unverified ordinary plan");
-    if (owner.name == "live") {
-        check(!effects.at({"live", {"locate", 3}}).noSuspend &&
-                  !effects.at({"live", {"put", 3}}).noSuspend,
-              "fixed record witnesses covered an ordinary tuple");
-        return;
-    }
     RecordReuseIR actual;
     Emitter(runtime, owner, candidate, false, false, {.allowInline = false})
         .generate(&actual, &plan);
     check(!llvm::verifyModule(candidate, &llvm::errs()), "invalid local IR");
     check(actual.valid(owner, candidate, plan, true), "unverified private implementation");
+    if (owner.name == "live") {
+        auto actualEffects = actual.suspension(runtime, candidate);
+        for (const Key& fn : std::vector<Key>{{"locate", 3}, {"group", 2}, {"put", 3}}) {
+            const KeyedFunction target{owner.name, fn};
+            check(!generic.at(target).noSuspend && !generic.at(target).work &&
+                      effects.at(target).noSuspend && effects.at(target).work &&
+                      actualEffects.at(target).noSuspend &&
+                      actualEffects.at(target).work == effects.at(target).work,
+                  "wrong fixed construction evidence in " + label(fn));
+        }
+        corruptChain(runtime, owner, plan, trace, baseline, false);
+        corruptChain(runtime, owner, plan, actual, candidate, true);
+    }
     if (owner.name == "word") {
         auto* latest = calls(plan, "latest").front();
         auto refusal = [&] {
@@ -312,7 +440,7 @@ void probe(const char* file) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    check(argc == 6, "expected word, lanes, live, cascade and wide fixtures");
+    check(argc == 7, "expected word, lanes, live, cascade, wide and weave fixtures");
     for (int i = 1; i < argc; ++i)
         probe(argv[i]);
     return 0;

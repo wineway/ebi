@@ -15,6 +15,7 @@
 #include "variant_fusion.hpp"
 
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -96,16 +97,25 @@ void check(const llvm::Module& module, const Loc& loc) {
         fail(loc, "E_LLVM_IR: LLVM rejected generated IR\n" + details);
 }
 
-void optimize(llvm::Module& module, llvm::TargetMachine& machine, unsigned level,
+void optimize(llvm::Module& module, llvm::TargetMachine& machine, const Plan& plan,
               llvm::json::Object& report, const Loc& loc) {
     report["variant_fusion"] = llvm::json::Array{};
-    if (!level)
+    if (!plan.level)
         return;
     llvm::LoopAnalysisManager loops;
     llvm::FunctionAnalysisManager functions;
     llvm::CGSCCAnalysisManager scc;
     llvm::ModuleAnalysisManager modules;
     llvm::PassBuilder passes(&machine);
+    // Adjacent field initializers can become a call to memset. Keep the
+    // candidate inside the closed host graph. Both IR and machine checks
+    // still reject unverified helpers, including any added during codegen.
+    if (plan.recordTrial)
+        functions.registerPass([&] {
+            llvm::TargetLibraryInfoImpl library(module.getTargetTriple());
+            library.setUnavailable(llvm::LibFunc_memset);
+            return llvm::TargetLibraryAnalysis(std::move(library));
+        });
     passes.registerModuleAnalyses(modules);
     passes.registerCGSCCAnalyses(scc);
     passes.registerFunctionAnalyses(functions);
@@ -119,7 +129,7 @@ void optimize(llvm::Module& module, llvm::TargetMachine& machine, unsigned level
     const llvm::OptimizationLevel levels[] = {
         llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1, llvm::OptimizationLevel::O2,
         llvm::OptimizationLevel::O3};
-    auto pipeline = passes.buildPerModuleDefaultPipeline(levels[level]);
+    auto pipeline = passes.buildPerModuleDefaultPipeline(levels[plan.level]);
     pipeline.run(module, modules);
 }
 
@@ -805,7 +815,7 @@ public:
                     handoffChecks[optimized ? "after_sha256" : "before_sha256"] = digest(text);
             };
             snapshot(false);
-            optimize(module, *machine, plan.level, report, source.loc);
+            optimize(module, *machine, plan, report, source.loc);
             check(module, source.loc);
             if (!plan.fixedEntries.empty())
                 auditEntryContracts(source, plan.fixedEntries, module);

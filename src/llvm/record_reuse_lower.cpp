@@ -11,56 +11,106 @@ bool hasRecordUpdates(const RuntimeModule& module) {
     });
 }
 
-// A single private implementation per selected function. Preserve the checked
-// signature and value representation for every other call. Sorting by source
-// key keeps declarations and emitted bodies independent of pointer order.
+std::string recordWriterSymbol(const std::string& module, const RecordReuseChain& chain) {
+    return symbol(module, chain.helper->key) + ".local." + std::to_string(chain.call->valueId);
+}
+
+// Share one private implementation per selected function and one writer per
+// final call site. Their declarations and bodies have a stable source order.
 void Emitter::declareLocalUpdates() {
     std::map<Key, const RecordReuseSite*> selected;
     for (const auto& [_, site] : *recordPlan) {
         if (!site.reason.empty())
             continue;
         auto [it, fresh] = selected.try_emplace(site.callee->key, &site);
-        if (!fresh && (it->second->input != site.input || it->second->writes != site.writes))
+        const auto& prior = *it->second;
+        if (!fresh &&
+            (prior.input != site.input || prior.writes != site.writes ||
+             bool(prior.chain) != bool(site.chain) || (site.chain && *prior.chain != *site.chain)))
             return; // conflicting summaries cannot authorize a shared body
     }
 
-    for (const auto& [key, site] : selected) {
-        const auto& value = definitions.at({owner.name, key});
+    auto declareBody = [&](const RuntimeFunction& fn, const std::string& name,
+                           const RecordReuseSite* site, const RecordReuseChain* writer) {
+        auto found = definitions.find({owner.name, fn.key});
+        if (found == definitions.end() || localUpdates.contains(name))
+            return;
+        const auto& value = found->second;
         auto* ordinary = value.function;
-        const auto& fn = value.source;
-        if (&fn != site->callee || fn.exported || fn.checkedExport || value.tagged ||
-            value.imageOutput || value.variantOutput ||
-            ordinary->arg_size() != fn.inputs.size() + 1 || site->input >= fn.inputs.size() ||
-            !ordinary->getArg(site->input + 1)->getType()->isPointerTy())
-            continue;
+        const auto input = writer ? writer->input : site->input;
+        if (&value.source != &fn || fn.exported || fn.checkedExport || value.tagged ||
+            value.imageOutput || value.variantOutput || !ordinary->hasLocalLinkage() ||
+            ordinary->arg_size() != fn.inputs.size() + 1 || input >= fn.inputs.size() ||
+            !ordinary->getArg(input + 1)->getType()->isPointerTy())
+            return;
+
         // Argument zero is now a readable and writable working slot. Do not
         // copy any pointer, initialization or aliasing promises from either
         // ordinary parameter.
-        auto parameters = ordinary->getFunctionType()->params();
-        llvm::SmallVector<T*> args(parameters);
-        args.erase(args.begin() + site->input + 1);
+        llvm::SmallVector<T*> args(ordinary->getFunctionType()->params());
+        args.erase(args.begin() + input + 1);
+        if (writer)
+            args.push_back(b.getInt1Ty());
         auto* type = llvm::FunctionType::get(ordinary->getReturnType(), args, false);
-        auto* local = llvm::Function::Create(type, llvm::Function::InternalLinkage,
-                                             ordinary->getName() + ".local", output);
+        auto* local = llvm::Function::Create(type, llvm::Function::InternalLinkage, name, output);
         local->getArg(0)->setName("slot");
+        if (writer)
+            local->getArg(args.size() - 1)->setName("choice");
         local->addFnAttr(llvm::Attribute::NoUnwind);
         if (!allowInline)
             local->addFnAttr(llvm::Attribute::NoInline);
-        auto& body = localUpdates.emplace(key, value).first->second;
+        auto& body = localUpdates.emplace(name, value).first->second;
         body.function = local;
         body.update = site;
+        body.writer = writer;
+    };
+    for (const auto& [key, site] : selected) {
+        declareBody(*site->callee, symbol(owner.name, key) + ".local", site, nullptr);
+        if (const auto* chain = site->chain.get())
+            declareBody(*chain->helper, recordWriterSymbol(owner.name, *chain), nullptr, chain);
     }
+}
+
+// A terminal writer sees the very same working address. Its payload may
+// still refer to this frame, so keep the caller alive and return its status
+// directly. All argument evaluation and preparation has already happened.
+bool Emitter::forwardRecord(const RuntimeNode& node, const Definition& callee,
+                            std::vector<V*>& args) {
+    const auto& chain = *current->update->chain;
+    auto* slot = current->function->getArg(0);
+    if (chain.call != node.get() || chain.helper != &callee.source || !node->tail ||
+        !recordChoice || !recordChoice->getType()->isIntegerTy(1) || specialized() || active ||
+        runtimeContext || !owners.empty() || !afterScopes.empty() ||
+        args.size() != callee.source.inputs.size() || chain.input >= args.size() ||
+        args[chain.input] != slot)
+        return false;
+    auto writer = localUpdates.find(recordWriterSymbol(owner.name, chain));
+    if (writer == localUpdates.end() || writer->second.writer != &chain)
+        return false;
+
+    auto* target = writer->second.function;
+    args.erase(args.begin() + chain.input);
+    args.insert(args.begin(), slot);
+    args.push_back(recordChoice);
+    reportOperation(node, false);
+    tailEdges[current->function].push_back({target, node->loc});
+    auto* status = b.CreateCall(target, args);
+    status->setTailCallKind(llvm::CallInst::TCK_NoTail);
+    if (recordTrace)
+        recordTrace->noteCall(current->source, *node, *status);
+    returnStatus(status);
+    return true;
 }
 
 llvm::Function* Emitter::localUpdate(const RuntimeNode& call, const Definition& callee,
                                      std::vector<V*>& args, V*& slot, T* type) {
     const auto choice = recordPlan->find(call.get());
     if (choice == recordPlan->end() || !choice->second.reason.empty() || current->update ||
-        call->tail || specialized() || active || runtimeContext)
+        current->writer || call->tail || specialized() || active || runtimeContext)
         return callee.function;
 
     const auto& site = choice->second;
-    const auto local = localUpdates.find(callee.source.key);
+    const auto local = localUpdates.find(callee.function->getName().str() + ".local");
     if (site.caller != &current->source || site.callee != &callee.source ||
         local == localUpdates.end() || site.input >= args.size())
         return callee.function;
@@ -143,7 +193,9 @@ llvm::json::Object Emitter::generateWithReuse(const LoweringOptions& options) {
                after->second.work && after->second.work == before->second.work;
     };
     for (const auto& [_, site] : sites)
-        if (site.reason.empty() && (!stable(*site.caller) || !stable(*site.callee)))
+        if (site.reason.empty() &&
+            (!stable(*site.caller) || !stable(*site.callee) ||
+             (site.chain && (!stable(*site.chain->helper) || !stable(*site.chain->reader)))))
             return fallback("changed suspension or work evidence");
     for (const auto& [_, implementation] : local.localUpdates)
         result.implementations.insert(implementation.function->getName().str());

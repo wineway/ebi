@@ -504,8 +504,13 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
 
 void Emitter::clauses(const RuntimeClauses& choices, const Values& inputs, const Env& outer,
                       Status miss) {
-    dispatchClauses(choices, inputs, outer, miss,
-                    [&](size_t i, Env& local) { sequence(choices[i].body, local); });
+    dispatchClauses(choices, inputs, outer, miss, [&](size_t i, Env& local) {
+        // Dispatch has already matched this literal selector. Use its
+        // value, independently of the source order of the two rows.
+        if (current->writer && &choices == &current->source.clauses)
+            recordSelector = choices[i].patterns.at(current->writer->selector)->text == "true";
+        sequence(choices[i].body, local);
+    });
 }
 
 const Definition& Emitter::target(const RuntimeNode& node, bool resumable) const {
@@ -608,8 +613,8 @@ Emitter::arguments(const RuntimeNode& node, const Definition& callee, Env& env, 
             values.push_back(value.data);
         } else if (type->kind == K::Product && value.kind == Value::Aggregate) {
             auto* slot = temporary(storage(type, x->loc));
-            auto stores = storeFields(value, type, slot, x->loc);
-            if (recordTrace && !current->update && record(type))
+            auto stores = storeFields(prepareFields(value, type, x->loc), slot);
+            if (recordTrace && record(type))
                 recordTrace->noteArgument(current->source, *node, i, stores);
             values.push_back(slot);
         } else {
@@ -719,7 +724,10 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
         return {};
     auto& args = prepared->values;
     auto* dest = prepared->resultSlot;
-    if (terminal && forwardTail(node, callee, args, dest))
+    if (terminal && current->update && current->update->chain) {
+        if (!dest && forwardRecord(node, callee, args))
+            return {};
+    } else if (terminal && forwardTail(node, callee, args, dest))
         return {};
     if (terminal || specialization.through(node) != ReturnPath::Value) {
         // A specialized body may still need to release its inputs on
@@ -752,7 +760,7 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
     auto* status = b.CreateCall(targetFn, args);
     if (targetFn != callee.function)
         status->setTailCallKind(llvm::CallInst::TCK_NoTail);
-    if (recordTrace && !current->update)
+    if (recordTrace)
         recordTrace->noteCall(current->source, *node, *status);
     propagate(status, callee.tagged);
     if (callee.callerSlot())
@@ -1037,7 +1045,8 @@ Normal Emitter::emitExpression(const RuntimeNode& node, Env& env, bool resultUse
         tuple.fields = std::move(*fields);
         if (node->stack)
             return stackTuple(node, tuple.fields);
-        if (recordTrace && !current->update && declaredRecord)
+        tuple.construction = node.get();
+        if (recordTrace && !current->update && !current->writer)
             recordTrace->recordTuple(current->source, *node);
         return tuple;
     }
@@ -1106,12 +1115,26 @@ void Emitter::finish(const Value& value, const Loc& loc) {
         return;
     }
     if (current->payload->kind == K::Product) {
-        auto stores = storeFields(*result, current->payload, current->function->getArg(0), loc,
-                                  current->update);
-        if (recordTrace && record(current->payload))
-            recordTrace->noteCommit(current->source, *current->function, stores);
-        unwind();
-        returnStatus(b.getInt32(Success));
+        const auto fields = prepareFields(*result, current->payload, loc);
+        auto commit = [&](const std::set<unsigned>* writes) {
+            auto stores = storeFields(fields, current->function->getArg(0), writes);
+            if (recordTrace)
+                recordTrace->noteCommit(current->source, *current->function, stores,
+                                        result->construction);
+            unwind();
+            returnStatus(b.getInt32(Success));
+        };
+        if (const auto* writer = current->writer) {
+            // Every field has passed ordinary packing and range checks.
+            // Both paths from this point contain only stores and success.
+            auto* choice = current->function->getArg(current->function->arg_size() - 1);
+            auto* other = block("choice.false");
+            branch(choice, other);
+            commit(&writer->writes[true][recordSelector]);
+            b.SetInsertPoint(other);
+            commit(&writer->writes[false][recordSelector]);
+        } else
+            commit(current->update ? &current->update->writes : nullptr);
         return;
     }
     auto* physical = pack(*result, current->payload, loc);

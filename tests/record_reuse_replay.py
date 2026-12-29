@@ -26,6 +26,22 @@ def reject(source, output, name, mode="--verify-batch", inline=False, code="E_LL
     check(snapshot(output) == original, (mode, name, "modified submission"))
 
 
+def substitute(source, dest, other, inline=False):
+    original = snapshot(dest)
+    for suffix in ("before.ll", "ll", "s", "o"):
+        name = f"{source.stem}.{suffix}"
+        replacement = (other / name).read_bytes()
+        check(replacement != original[name], name)
+        (dest / name).write_bytes(replacement)
+        reject(source, dest, name, inline=inline)
+        if suffix == "o":
+            reject(source, dest, name, "--verify-only", inline)
+        elif suffix == "ll":
+            probe(source, dest, "--verify-only", inline=inline)
+        (dest / name).write_bytes(original[name])
+    probe(source, dest, "--verify-batch", inline=inline)
+
+
 def replay(root):
     source = root / WORD.name
     text = WORD.read_text()
@@ -49,24 +65,15 @@ def replay(root):
     source.write_text(text.replace("T#block{f=B}", "T#block{e=B}"))
     probe(source, other)
     source.write_text(text)
-    original = snapshot(dest)
-    for name in ("word.before.ll", "word.ll", "word.s", "word.o"):
-        replacement = (other / name).read_bytes()
-        check(replacement != original[name], name)
-        (dest / name).write_bytes(replacement)
-        reject(source, dest, name)
-        if name == "word.o":
-            reject(source, dest, name, "--verify-only")
-        elif name == "word.ll":
-            probe(source, dest, "--verify-only")
-        (dest / name).write_bytes(original[name])
+    substitute(source, dest, other)
 
     summary = dest / "word.opt.json"
-    report = json.loads(summary.read_text())
+    original = summary.read_bytes()
+    report = json.loads(original)
     report["record_reuse"][0]["instruction_bound"] = 0
     summary.write_text(json.dumps(report))
     reject(source, dest, summary.name)
-    summary.write_bytes(original[summary.name])
+    summary.write_bytes(original)
     probe(source, dest, "--verify-batch")
 
     stale(root, source, text, dest)
@@ -116,6 +123,57 @@ swapped(A,B) -> A*256+B.
             probe(source, old, mode, inline=inline)
 
 
+def chain(root):
+    source = root / "live.ebi"
+    text = WORD.with_name(source.name).read_text()
+    # Observe the control byte too. With a fixed key the two payload
+    # branches can produce identical values after inlining.
+    observed = text.replace("T#table.bv band 255.", "(T#table.bv bxor T#table.bc) band 255.")
+    for inline in (False, True):
+        # The same public calls now execute a different payload branch.
+        # Replay must still reject these bytes when the writer was inlined.
+        selected = root / f"chain-{inline}"
+        source.write_text(observed)
+        probe(source, selected, inline=inline)
+        evidence = json.loads((selected / "live.opt.json").read_text())["record_reuse"]
+        expected = {f"ebi_4_live_{name}_2" for name in ("latest", "saved", "both", "alias_old")}
+        check({row["symbol"] for row in evidence} == expected, evidence)
+        changed = root / f"flipped-{inline}"
+        source.write_text(observed.replace("case Found =:= 1", "case Found =:= 0"))
+        probe(source, changed, inline=inline)
+        check("put_3.local(" in (changed / "live.before.ll").read_text(), changed)
+        source.write_text(observed)
+        substitute(source, selected, changed, inline)
+
+    # Repeated nonzero bytes also invite a memset. Add a caller whose
+    # division introduces a machine helper on the path to the same writer.
+    fields = "ac=0,ak=0,av=0,bc=0,bk=0,bv=0"
+    mixed = text.replace(fields, fields.replace("=0", "=16#0101010101010101"))
+    mixed = mixed.replace("-export([", "-export([wide/3,") + """
+-spec wide(u128(),u128(),u8()) -> u128().
+wide(N,D,A) ->
+    T = put(empty(),3,A),
+    (N bxor D) bxor value(T).
+"""
+    source.write_text(mixed)
+    control = root / "chain-control"
+    probe(source, control)
+    proof = json.loads((control / "live.opt.json").read_text())["record_reuse"]
+    check(any(row["symbol"] == "ebi_4_live_wide_3" for row in proof), proof)
+    check("@llvm.memset." not in (control / "live.ll").read_text(), control)
+
+    source.write_text(mixed.replace("N bxor D", "N div D"))
+    ordinary = root / "chain-ordinary"
+    probe(source, ordinary)
+    probe(source, ordinary, "--verify-batch")
+    reject(source, control, "live.o", "--verify-only")
+    check("record_reuse" not in json.loads((ordinary / "live.opt.json").read_text()), ordinary)
+    check(".local" not in (ordinary / "live.before.ll").read_text(), ordinary)
+    check("@llvm.memset." in (ordinary / "live.ll").read_text(), ordinary)
+    elf = (ordinary / "live.o").read_bytes()
+    check(b"__udivti3" in elf and b".stack_sizes" not in elf, ordinary)
+
+
 def fallback(root):
     # Both operations are closed in LLVM IR. Only division introduces a
     # compiler-rt call during machine lowering on the baseline x86-64 target.
@@ -146,4 +204,5 @@ def fallback(root):
 
 with TemporaryDirectory() as tmp:
     replay(Path(tmp))
+    chain(Path(tmp))
     fallback(Path(tmp))

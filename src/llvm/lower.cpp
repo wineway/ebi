@@ -303,25 +303,27 @@ void Emitter::checkRecord(const Value& value, const Ty& type, const Loc& loc) {
 
 // Prepare and check all fields before publishing even the first one. A native
 // record's tag is implicit and the padding is neither read nor copied.
-llvm::SmallVector<llvm::StoreInst*> Emitter::storeFields(const Value& value, const Ty& type,
-                                                         V* destination, const Loc& loc,
-                                                         const RecordReuseSite* update) {
+Emitter::PreparedFields Emitter::prepareFields(const Value& value, const Ty& type, const Loc& loc) {
     if (value.kind != Value::Aggregate || value.fields.size() != type->args.size())
         reject(loc, "invalid flat aggregate result");
     auto* layout = llvm::cast<llvm::StructType>(storage(type, loc));
     if (record(type))
         checkRecord(value, type, loc);
-    std::vector<V*> fields;
+    PreparedFields fields{layout};
     for (unsigned i = 0; i < layout->getNumElements(); ++i)
-        fields.push_back(pack(value.fields[i + record(type)], physicalField(type, i), loc));
-    // The private implementation commits only changed columns. Even an
-    // inherited column has gone through the ordinary preparation above.
+        fields.values.push_back(pack(value.fields[i + record(type)], physicalField(type, i), loc));
+    return fields;
+}
+
+llvm::SmallVector<llvm::StoreInst*> Emitter::storeFields(const PreparedFields& fields,
+                                                         V* destination,
+                                                         const std::set<unsigned>* writes) {
     llvm::SmallVector<llvm::StoreInst*> stores;
-    for (unsigned i = 0; i < fields.size(); ++i) {
-        if (update && !update->writes.contains(i))
+    for (unsigned i = 0; i < fields.values.size(); ++i) {
+        if (writes && !writes->contains(i))
             continue;
-        auto* address = b.CreateStructGEP(layout, destination, i);
-        auto* store = b.CreateAlignedStore(fields[i], address, llvm::Align(1));
+        auto* address = b.CreateStructGEP(fields.layout, destination, i);
+        auto* store = b.CreateAlignedStore(fields.values[i], address, llvm::Align(1));
         if (recordTrace)
             stores.push_back(store);
     }
@@ -671,6 +673,7 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
 
 void Emitter::define(Definition& definition) {
     current = &definition;
+    recordChoice = nullptr;
     sequenceLengths.clear();
     owners.clear();
     auto& fn = definition.source;
@@ -702,9 +705,7 @@ void Emitter::define(Definition& definition) {
         auto type = scalarDomain(arg);
         // A private working slot occupies argument zero. It supplies the
         // old fields at the original position in source evaluation order.
-        auto* data = definition.update && definition.update->input == inputs.size()
-                         ? func->getArg(0)
-                         : func->getArg(n++);
+        auto* data = definition.slotInput(inputs.size()) ? func->getArg(0) : func->getArg(n++);
         if (writableSlice(arg)) {
             auto* offset = func->getArg(n++);
             auto* length = func->getArg(n++);
@@ -792,7 +793,9 @@ void Emitter::loop(const Reduction* proof, const Values& initial) {
     b.SetInsertPoint(head);
     loopArgs.clear();
     sequenceLengths.clear();
-    for (unsigned i = contextual ? 2 : 1; i < func->arg_size(); ++i) {
+    // The final discriminator of an acyclic writer is not a source input.
+    const auto end = func->arg_size() - (current->writer != nullptr);
+    for (unsigned i = contextual ? 2 : 1; i < end; ++i) {
         auto* phi = b.CreatePHI(func->getArg(i)->getType(), 2);
         phi->addIncoming(func->getArg(i), before);
         loopArgs.push_back(phi);
@@ -803,7 +806,7 @@ void Emitter::loop(const Reduction* proof, const Values& initial) {
         auto type = scalarDomain(arg);
         // Selected updates are acyclic. The slot stays with the caller
         // and cannot participate in a backedge or a tail handoff.
-        if (current->update && current->update->input == inputs.size()) {
+        if (current->slotInput(inputs.size())) {
             inputs.push_back(initial.at(inputs.size()));
             continue;
         }

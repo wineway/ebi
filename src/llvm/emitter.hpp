@@ -94,6 +94,8 @@ struct Value {
     // A handle column synthesized for a missing alternative has no
     // acquisition. Only the tag check can make this column unreachable.
     bool inactiveHandle{};
+    // Identify a direct constructor when checking its actual publication.
+    const RuntimeExpr* construction{};
     static Value bufferView(V* handle, V* start, V* size, bool writable) {
         Value result{BufferView, handle, false, size, {}, {}, start};
         result.writableBytes = writable;
@@ -165,6 +167,10 @@ struct Definition {
     std::vector<std::optional<NativeImage>> imageInputs;
     std::optional<NativeImage> imageOutput;
     const RecordReuseSite* update{};
+    const RecordReuseChain* writer{};
+    bool slotInput(unsigned input) const {
+        return writer ? writer->input == input : update && update->input == input;
+    }
     bool callerSlot() const { return slots && slots->callerSlot; }
 };
 
@@ -295,8 +301,11 @@ class Emitter {
     // A private update is usable only at the specific sites in this plan.
     RecordReuseIR* recordTrace{};
     const RecordReusePlan* recordPlan{};
-    std::map<Key, Definition> localUpdates;
+    std::map<std::string, Definition> localUpdates;
+    V* recordChoice{};
+    bool recordSelector{};
     void declareLocalUpdates();
+    bool forwardRecord(const RuntimeNode& node, const Definition& callee, std::vector<V*>& args);
     llvm::Function* localUpdate(const RuntimeNode& call, const Definition& callee,
                                 std::vector<V*>& args, V*& slot, T* type);
     std::map<KeyedFunction, const RuntimeFunction*> inlineBodies;
@@ -389,9 +398,13 @@ class Emitter {
                     ImageSource source);
     void mergeGuarded(Value& value, Block* before, Block* loaded);
     void checkRecord(const Value& value, const Ty& type, const Loc& loc);
-    llvm::SmallVector<llvm::StoreInst*> storeFields(const Value& value, const Ty& type,
-                                                    V* destination, const Loc& loc,
-                                                    const RecordReuseSite* update = nullptr);
+    struct PreparedFields {
+        llvm::StructType* layout;
+        std::vector<V*> values;
+    };
+    PreparedFields prepareFields(const Value& value, const Ty& type, const Loc& loc);
+    llvm::SmallVector<llvm::StoreInst*> storeFields(const PreparedFields& fields, V* destination,
+                                                    const std::set<unsigned>* writes = nullptr);
     Value bytes(const RuntimeNode& node);
     Value byteRootSize(const Value& value);
     llvm::AllocaInst* temporary(T* type);

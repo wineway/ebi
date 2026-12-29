@@ -11,12 +11,16 @@ from tempfile import TemporaryDirectory
 from llvm_cpu_dispatch import disassemble
 from llvm_entry_contracts import frames
 from llvm_host import check
+from record_reuse_machine import trace_tables
+from record_reuse_table import table_source
 from variant_local import command, function_ir
 
 
 EBI, CXX, OBJDUMP = sys.argv[1:]
 SRC = Path(__file__).resolve().parent / "record_reuse"
 WORD, ROW = "ebi_4_word_", "ebi_5_lanes_"
+LIVE, PROBE, WEAVE = "ebi_4_live_", "ebi_6_probes_", "ebi_5_weave_"
+TRAY = "{ i16, i16, i32, i32 }"
 BLOCK, LANES = "{ i64, i64, i64, i64, i64, i64 }", "{ i8, i32, i16 }"
 MODES = {"O0": ("-O0",), "O2": ("-O2",), "O3": ("-O3",), "direct": ("-O3", "--no-inline")}
 
@@ -141,12 +145,125 @@ def accesses(ir, name, expected):
     check(body.rfind("load ") < body.index("store "), body)
 
 
+def table_path(body, prefix, source, expected_local):
+    """Trace each logical version from its immediately preceding producer."""
+    [[seed, *inputs]] = calls(body, prefix + source)
+    check(not inputs or inputs[0] not in slots(body, BLOCK), body)
+    versions = [seed]
+    modes = []
+    for line in body.splitlines():
+        if "@" + prefix + "put_3" not in line:
+            continue
+        local = ".local(" in line
+        [args] = calls(line, prefix + "put_3" + (".local" if local else ""))
+        dest = args[0]
+        check(args == ([versions[-1]] if local else [dest, versions[-1]]), line)
+        check(local or dest not in versions, line)
+        versions.append(dest)
+        modes.append(local)
+    check(tuple(modes) == expected_local and slots(body, BLOCK) == set(versions), body)
+    return versions[1:]
+
+
+def check_live(ir, reuse, raw=True):
+    for name in ("latest", "saved", "both", "alias_old"):
+        body = function_ir(ir, LIVE + name + "_2")
+        keep = name in ("both", "alias_old")
+        versions = table_path(body, LIVE, "empty_0", (reuse, reuse and not keep))
+        reads = calls(body, LIVE + "value_1")
+        expected = versions[-1:] if name == "latest" else versions
+        check(len(reads) == len(expected), body)
+        if raw:
+            check([r[1] for r in reads] == expected, body)
+        check((body.index("@" + LIVE + "value_1") < body.rindex("@" + LIVE + "put_3"))
+              == (name == "saved"), body)
+
+
+def check_writer(ir, update, helper, layout, expected):
+    """Match the actual selected boolean and both destinations of each branch."""
+    parent = function_ir(ir, update)
+    match = re.search(r"(%[\w.]+) = notail call i32 @(" + re.escape(helper)
+                      + r"\.local\.\d+)\(ptr (%[\w.]+), .*i1 (%[\w.]+)\)\n  ret i32 \1\n", parent)
+    check(match, parent)
+    _, name, slot, choice = match.groups()
+    check("(ptr " + slot + "," in parent.splitlines()[0]
+          and parent.count("br i1 " + choice + ",") == 1, parent)
+    writer = function_ir(ir, name)
+    signature = writer.splitlines()[0]
+    check(signature.startswith("define internal i32 ") and "call " not in writer, writer)
+    slot, flag = re.search(r"\(ptr (%[\w.]+), .*i1 (%[\w.]+)\)", signature).groups()
+    fields = dict(re.findall(r"(%[\w.]+) = getelementptr .*" + re.escape(layout)
+                             + r", ptr " + slot + r", i32 0, i32 (\d+)", writer))
+    branches = re.findall(r"br i1 " + flag + r", label %([\w.]+), label %([\w.]+)", writer)
+
+    def stores(label):
+        block = writer.split("\n" + label + ":", 1)[1].split("\n\n", 1)[0]
+        check("ret i32 0" in block and "br " not in block and "load " not in block, block)
+        targets = re.findall(r"store i\d+ [^,]+, ptr (%[\w.]+)", block)
+        return sorted(int(fields[target]) for target in targets)
+
+    found = [(stores(yes), stores(no)) for yes, no in branches]
+    check(sorted(found) == sorted(expected), (name, found))
+    check(writer.count("store ") == sum(len(a) + len(b) for a, b in found), writer)
+
+
+def no_table_copy(ir, root, layout):
+    # Reject a full record temporary or bulk transfer in any reachable helper.
+    seen, todo = set(), [root]
+    while todo:
+        fn = todo.pop()
+        if fn not in seen:
+            seen.add(fn)
+            body = function_ir(ir, fn)
+            check(not slots(body, layout) and "llvm.mem" not in body, body)
+            todo.extend(re.findall(r"\bcall [^@\n]*@(ebi_[\w.]+)\(", body))
+
+
+def table_ir(directory):
+    for prefix, module in ((LIVE, "live"), (PROBE, "probes"), (WEAVE, "weave")):
+        ir = (directory / (module + ".before.ll")).read_text()
+        after = (directory / (module + ".ll")).read_text()
+        woven = module == "weave"
+        update = prefix + ("update_3.local" if woven else "put_3.local")
+        layout = TRAY if woven else BLOCK
+        helper = prefix + ("write_3" if woven else "replace_group_3")
+        expected = ([([1, 2], [2]), ([0, 3], [3])] if woven
+                    else [([2], [0, 1, 2]), ([5], [3, 4, 5])])
+        check_writer(ir, update, helper, layout, expected)
+        for text in (ir, after):
+            no_table_copy(text, update, layout)
+        if prefix == LIVE:
+            check_live(after, True, False)
+        elif prefix == PROBE:
+            borrowed = function_ir(ir, PROBE + "borrowed_3")
+            check(".local(" not in borrowed and len(calls(borrowed, PROBE + "put_3")) == 1,
+                  borrowed)
+            # The nested tuple returned by snapshot lacks fixed-storage
+            # evidence. In recover, a failed second call returns its old input.
+            for entry, expected in (("step_3", (True,)), ("ordered_4", (True,)),
+                                    ("chain_5", (True, True)), ("retain_3", (False,)),
+                                    ("recover_5", (True, False)), ("snapshot_5", (False, False))):
+                table_path(function_ir(ir, PROBE + entry), PROBE, "init_1", expected)
+        else:
+            body = function_ir(ir, WEAVE + "woven_2")
+            [[seed]] = calls(body, WEAVE + "seed_1")
+            check(calls(body, update) == [[seed]] and slots(body, TRAY) == {seed}, body)
+            for name, target in (("selector", "redirect"), ("index", "project"),
+                                 ("version", "revise"), ("late", "checked")):
+                body = function_ir(ir, WEAVE + name + "_2")
+                [[seed]] = calls(body, WEAVE + "seed_1")
+                [[dest, base]] = calls(body, WEAVE + target + "_3")
+                check(".local(" not in body and dest != base == seed
+                      and slots(body, TRAY) == {dest, seed}, body)
+
+
 def inspect_ir(root):
     for module in ("word", "lanes", "live"):
         ir = (root / f"O0/{module}.before.ll").read_text()
         report = json.loads((root / f"O0/{module}.opt.json").read_text())
         check(".local(" not in ir and "record_reuse" not in report, module)
     check_block((root / "O0/word.before.ll").read_text(), False)
+    check_live((root / "O0/live.before.ll").read_text(), False)
 
     # The private call must be selected before LLVM can inline it. The final
     # object may omit any private body that has no remaining calls.
@@ -154,8 +271,10 @@ def inspect_ir(root):
         out = root / mode
         check_block((out / "word.before.ll").read_text(), True)
         check_lanes((out / "lanes.before.ll").read_text())
+        check_live((out / "live.before.ll").read_text(), True)
         for module, prefix, entries in (
                 ("word", WORD, ("latest", "swapped")),
+                ("live", LIVE, ("latest", "saved", "both", "alias_old")),
                 ("lanes", ROW, ("saved", "chained", "checked", "kept", "shadow"))):
             report = json.loads((out / f"{module}.opt.json").read_text())
             names = sorted(row["symbol"] for row in report["record_reuse"])
@@ -380,3 +499,10 @@ if __name__ == "__main__":
         long_chain(directory)
         suspension(directory)
         boundary(directory)
+
+        direct = directory / "direct"
+        for source in (table_source(directory), SRC / "weave.ebi"):
+            command(EBI, "build", source, *MODES["direct"], "--emit-llvm", "--opt-report",
+                    "-o", direct)
+        table_ir(direct)
+        trace_tables(CXX, OBJDUMP, direct, SRC / "trace.cpp")
