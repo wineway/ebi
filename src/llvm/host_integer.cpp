@@ -37,6 +37,9 @@ Value Emitter::hostCall(const RuntimeNode& node) {
     status->setDoesNotThrow();
     auto [result, success] = readPayload(range({}, {}), type, dest, status, node->loc);
     require(success, AbiMismatch);
+    // Only the i128 carrier was checked here. A use of this result cannot
+    // inherit facts from a handwritten signature.
+    result.integerFacts.reset();
     hostCalls.push_back(llvm::json::Object{{"function", current->function->getName().str()},
                                            {"symbol", host->symbol},
                                            {"source", node->loc.str()},

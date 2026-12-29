@@ -13,13 +13,13 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
         reject(loc, "waiting calls require a process and an untagged result");
     for (const auto& input : callee.source.inputs) {
         auto domain = scalarDomain(input);
-        if (!simpleInt(domain) && domain->kind != K::Float && !booleanType(domain) &&
+        if (!integerDomain(domain) && domain->kind != K::Float && !booleanType(domain) &&
             !(processes && domain->kind == K::Pid))
             reject(loc, "waiting calls require numeric arguments or booleans");
     }
     T* type = nullptr;
     if (!callee.callerSlot()) {
-        if (!simpleInt(callee.payload) && callee.payload->kind != K::Float &&
+        if (!integerDomain(callee.payload) && callee.payload->kind != K::Float &&
             !booleanType(callee.payload))
             reject(loc, "waiting calls require a numeric, boolean or caller-slot result");
         type = storage(callee.payload, loc);
@@ -36,7 +36,7 @@ void Emitter::invoke(const RuntimeNode& call, const RuntimeNode& match, const Ru
     auto* out = current->function->getArg(0);
     bool tail = call->tail && !match && rest.empty() && afterScopes.empty() && !current->tagged &&
                 callee.callerSlot() == current->callerSlot() &&
-                equal(callee.payload, current->payload);
+                sameNativeType(callee.payload, current->payload);
     bool recursive = current->waitGroup && callee.waitGroup == current->waitGroup;
     llvm::json::Object info{{"source", loc.str()},
                             {"value_id", call->valueId},

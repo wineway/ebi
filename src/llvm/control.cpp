@@ -34,7 +34,7 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         const auto& type = value.type;
         if (!type || value.fields.size() != (type->kind == K::Union ? type->args.size() : 1))
             reject(pat->loc, "inconsistent variant columns");
-        return type->kind == K::Union ? type->args.at(index) : type;
+        return variantArm(type, index);
     };
     if (pat->op == Op::Var) {
         if (pat->text == "_")
@@ -76,19 +76,24 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
             pattern(p, value, env, failure);
         return;
     }
+    if (variantLayouts && value.kind == Value::Result && pat->op == Op::Tuple &&
+        !pat->args.empty() && pat->args.front()->op != Op::Atom) {
+        if (value.logical && statusUnion(value.logical))
+            return pattern(pat, asVariant(value, value.logical, pat->loc), env, failure);
+        return pattern(pat, logicalTuple(value, pat->loc), env, failure);
+    }
     if (value.kind == Value::Variant && (pat->op == Op::Tuple || pat->op == Op::Atom)) {
         const bool tuple = pat->op == Op::Tuple;
-        if (tuple && (pat->args.empty() || pat->args[0]->op != Op::Atom))
-            reject(pat->loc, "requires an explicit variant head");
-        const auto& tag = tuple ? pat->args[0]->text : pat->text;
+        bool literal = !tuple || (!pat->args.empty() && pat->args.front()->op == Op::Atom);
+        const auto& tag = tuple && literal ? pat->args.front()->text : pat->text;
         Ty domain = pat->type;
         if (domain && domain->kind == K::Adt)
-            domain = ty(K::Union, {}, layoutAlternatives(domain, pat->loc));
+            domain = ty(K::Union, {}, layoutAlternatives(domain, pat->loc, LayoutView::Runtime));
         std::vector<unsigned> selected;
         for (unsigned i = 0; i < value.fields.size(); ++i) {
             auto source = armType(i);
             auto alt = taggedAlternative(source);
-            if (!alt || alt->tuple != tuple || tag != alt->tag ||
+            if (!alt || alt->tuple != tuple || (literal && tag != alt->tag) ||
                 (tuple && pat->args.size() != alt->fields.size() + 1))
                 continue;
             // A template variable in an expanded bind is not a disjoint
@@ -101,16 +106,23 @@ void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Bloc
         }
         if (selected.empty())
             reject(pat->loc, "no matching variant head");
-        if (selected.size() > 1) {
-            auto fields = numericTuple(value, std::move(selected), failure, pat->loc);
-            for (size_t i = 1; i < pat->args.size(); ++i)
-                pattern(pat->args[i], fields.fields.at(i), env, failure);
-            return;
+        V* matched = nullptr;
+        for (auto i : selected) {
+            auto* test = b.CreateICmpEQ(value.data, b.getInt32(i));
+            matched = matched ? b.CreateOr(matched, test) : test;
         }
-        check(b.CreateICmpEQ(value.data, b.getInt32(selected.front())));
-        if (tuple)
-            for (size_t i = 1; i < pat->args.size(); ++i)
-                pattern(pat->args[i], value.fields.at(selected.front()).fields.at(i), env, failure);
+        check(matched);
+        if (tuple) {
+            for (size_t i = literal; i < pat->args.size(); ++i) {
+                const auto& arg = pat->args[i];
+                if (arg->op == Op::Var && arg->text == "_")
+                    continue;
+                if (selected.size() == 1)
+                    pattern(arg, value.fields.at(selected.front()).fields.at(i), env, failure);
+                else
+                    pattern(arg, tupleField(value, i, selected, pat->loc), env, failure);
+            }
+        }
         return;
     }
     if (pat->op == Op::Atom && value.kind == Value::Command && pat->text == "ok") {
@@ -319,6 +331,14 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
                                 constant(type->args.front()->name, x->loc), x->loc),
                         Length);
             values.insert(values.end(), {value.data, value.offset, value.length});
+        } else if (const auto& image = callee.imageInputs.at(i)) {
+            // Self-loop arguments are materialized together from decoded
+            // fields. Reusing a temporary across a rotation could overwrite
+            // another live input. Other synchronous calls can borrow a whole
+            // unchanged argument, subject to the final tail lifetime audit.
+            bool reuse = resultSlot && value.physical && value.imageType &&
+                         sameNativeType(value.imageType, image->type);
+            values.push_back(reuse ? value.physical : prepareImage(*image, value, x->loc));
         } else if (const auto& layout = callee.variantInputs.at(i)) {
             values.push_back(packVariant(value, *layout, x->loc));
         } else if (numericUnion(type)) {
@@ -394,7 +414,7 @@ std::optional<std::vector<V*>> Emitter::arguments(const RuntimeNode& node, const
 }
 
 std::pair<Value, V*> Emitter::readPayload(const Ty& payload, T* type, V* dest, V* status,
-                                          const Loc& loc) {
+                                          const Loc& loc, const NativeImage* image) {
     // A user error is a normal return with no initialized output. Even a
     // speculative load followed by a select would read an unwritten slot.
     V* success = status ? b.CreateIsNull(status) : b.getTrue();
@@ -402,12 +422,26 @@ std::pair<Value, V*> Emitter::readPayload(const Ty& payload, T* type, V* dest, V
     auto* done = status ? block("result.join") : nullptr;
     if (done) {
         auto* valid = block("result.success");
-        resultReads.push_back({loc, dest, status, before, valid, done, payload->kind == K::Product});
+        resultReads.push_back(
+            {loc, dest, status, before, valid, done, !image && payload->kind == K::Product});
         b.CreateCondBr(success, valid, done);
         b.SetInsertPoint(valid);
     }
-    V* scalar = payload->kind == K::Product ? dest : b.CreateLoad(type, dest);
-    auto result = unpack(payload, scalar, nullptr, loc);
+    auto decode = [&] {
+        if (image) {
+            // Keep the status audit's single guarded load. A prepared native
+            // image includes initialized padding and every inactive byte.
+            if (status) {
+                auto* copy = imageSlot(*image, loc);
+                b.CreateStore(b.CreateLoad(type, dest), copy);
+                dest = copy;
+            }
+            return readImage(*image, dest, b.getTrue(), loc, ImageSource::Prepared);
+        }
+        V* scalar = payload->kind == K::Product ? dest : b.CreateLoad(type, dest);
+        return unpack(payload, scalar, nullptr, loc);
+    };
+    auto result = decode();
     // Newly allocated children and transferred buffers are writable. A
     // borrowed function input gets its permission from its mode instead.
     if (result.kind == Value::Buffer)
@@ -416,21 +450,7 @@ std::pair<Value, V*> Emitter::readPayload(const Ty& payload, T* type, V* dest, V
         auto* valid = b.GetInsertBlock();
         b.CreateBr(done);
         b.SetInsertPoint(done);
-        auto merge = [&](V*& data) {
-            if (!data || llvm::isa<llvm::Constant>(data))
-                return;
-            auto* phi = b.CreatePHI(data->getType(), 2, "result.payload");
-            phi->addIncoming(data, valid);
-            phi->addIncoming(llvm::Constant::getNullValue(data->getType()), before);
-            data = phi;
-        };
-        auto join = [&](this auto&& self, Value& field) -> void {
-            merge(field.data);
-            merge(field.length);
-            for (auto& item : field.fields)
-                self(item);
-        };
-        join(result);
+        mergeGuarded(result, before, valid);
     }
     return {std::move(result), success};
 }
@@ -455,7 +475,12 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
         // never repeat argument effects or reserve the result slot twice.
         reportOperation(node, false);
     }
-    auto* type = callee.callerSlot() ? nullptr
+    const auto* image = callee.imageOutput ? &*callee.imageOutput : nullptr;
+    auto* slot = image ? imageSlot(*image, loc) : nullptr;
+    if (slot)
+        dest = slot;
+    auto* type = callee.callerSlot()    ? nullptr
+                 : slot                 ? slot->getAllocatedType()
                  : callee.variantOutput ? callee.variantOutput->storage
                                         : storage(callee.payload, loc);
     if (!dest)
@@ -472,8 +497,8 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
     if (callee.variantOutput)
         return unpackVariant(b.CreateLoad(type, dest), *callee.variantOutput, loc);
 
-    auto [result, success] = readPayload(callee.payload, type, dest,
-                                         callee.tagged ? status : nullptr, loc);
+    auto [result, success] =
+        readPayload(callee.payload, type, dest, callee.tagged ? status : nullptr, loc, image);
     acquire(result, success, dest);
     return callee.tagged ? Value::ok(status, result) : result;
 }
@@ -539,10 +564,9 @@ Normal Emitter::call(const RuntimeNode& node, Env& env) {
         if (name == "element" && node->args.size() == 2 && node->args[0]->op == Op::Int &&
             (args[1].kind == Value::Aggregate ||
              (variantLayouts && (args[1].kind == Value::Result || args[1].kind == Value::Variant)))) {
-            auto tuple = logicalTuple(args[1], loc);
             mpz_class i(node->args[0]->text);
-            if (i > 0 && i <= tuple.fields.size())
-                return tuple.fields.at(i.get_ui() - 1);
+            if (i > 0 && i.fits_ulong_p())
+                return tupleField(args[1], i.get_ui() - 1, {}, loc);
             reject(loc, "invalid projection");
         }
         if (args.size() == 1) {
@@ -631,7 +655,11 @@ Normal Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
         return {};
     auto value = emitExpression(node, env, resultUsed);
     if (value && value->kind == Value::Numeric)
-        return narrowNumeric(std::move(*value), node->type, node->loc);
+        value = narrowNumeric(std::move(*value), node->type, node->loc);
+    // A variable use carries the checked domain on this control-flow path.
+    // Keep it local to the use. Other clauses can still see the original.
+    if (value && node->type && (node->op == Op::Var || booleanType(node->type)))
+        refineValue(*value, node->type, node->loc);
     if (value && !value->logical)
         value->logical = node->type;
     return value;
@@ -768,20 +796,34 @@ void Emitter::finish(const Value& value, const Loc& loc) {
         return finish(Value::ok(value.data, atomValue("ok")), loc);
     if (value.kind == Value::Atom && current->command)
         return finish(Value::ok(b.getInt32(Success), value), loc);
+    if (current->tagged && (value.kind == Value::Variant || value.kind == Value::Aggregate))
+        return finish(asResult(value, loc), loc);
     auto* result = &value;
-    if (value.kind == Value::Result) {
+    if (value.kind == Value::Result && (current->tagged || !current->imageOutput)) {
         if (!current->tagged)
             reject(loc, "unexpected tagged result");
         if (value.fields.empty()) {
             stop(value.data);
             return;
         }
-        auto* failed = block("error.result");
-        branch(b.CreateIsNull(value.data), failed);
-        failBlock(failed, value.data);
+        if (auto* code = llvm::dyn_cast<llvm::ConstantInt>(value.data); !code || !code->isZero()) {
+            auto* failed = block("error.result");
+            branch(b.CreateIsNull(value.data), failed);
+            failBlock(failed, value.data);
+        }
         result = &value.fields.front();
     } else if (current->tagged)
         reject(loc, "missing Result tag");
+    if (const auto& image = current->imageOutput) {
+        auto* source = prepareImage(*image, *result, loc);
+        const auto bytes = image->layout.size.get_ui();
+        if (bytes)
+            b.CreateMemCpyInline(current->function->getArg(0), llvm::Align(1), source,
+                                 llvm::Align(image->layout.alignment), b.getInt64(bytes));
+        unwind();
+        returnStatus(b.getInt32(Success));
+        return;
+    }
     if (current->payload->kind == K::Product) {
         storeFields(*result, current->payload, current->function->getArg(0), loc);
         unwind();

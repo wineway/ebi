@@ -1,4 +1,5 @@
 #include "../runtime/ebi_runtime.h"
+#include "ebi/numbers.hpp"
 #include "emitter.hpp"
 #include "integer_division.hpp"
 #include "runtime_visit.hpp"
@@ -12,7 +13,9 @@ Value Emitter::constant(const std::string& text, const Loc& loc) {
     if (magnitude > 1024)
         reject(loc, "integer literal exceeds the prototype's SSA limit");
     auto width = static_cast<unsigned>(magnitude) + (number < 0);
-    return {Value::Int, b.getInt(llvm::APInt(width, text, 10)), number < 0};
+    Value result{Value::Int, b.getInt(llvm::APInt(width, text, 10)), number < 0};
+    result.integerFacts = integer(number);
+    return result;
 }
 
 V* Emitter::extend(const Value& value, unsigned width) {
@@ -65,13 +68,22 @@ Value Emitter::arithmetic(const std::string& op, const Value& lhs, const Value& 
     // computes magnitudes from the original operands, at their own widths.
     auto* left = wide ? lhs.data : extend(lhs, width);
     auto* right = wide ? rhs.data : extend(rhs, width);
+    // The operation computes its exact result at the widened SSA width.
+    // Reuse the checker's interval arithmetic on this pair of operands.
+    // A possibly failing operation still checks its own preconditions.
+    auto computed = [&](V* data) {
+        Value value{Value::Int, data, sign};
+        if (lhs.integerFacts && rhs.integerFacts)
+            value.integerFacts = integerResult(op, lhs.integerFacts, rhs.integerFacts);
+        return value;
+    };
     if (division) {
         require(b.CreateIsNotNull(right), BadArithmetic);
         // Keep the unreachable continuation of a literal zero free of poison.
         if (auto* d = llvm::dyn_cast<llvm::ConstantInt>(right); d && d->isZero())
             return {Value::Int, b.getIntN(width, 0), sign};
         if (wide)
-            return {Value::Int, wideDivision(b, lhs, rhs, op == "div", width, 128), sign};
+            return computed(wideDivision(b, lhs, rhs, op == "div", width, 128));
     }
     V* result{};
     if (op == "+")
@@ -92,7 +104,7 @@ Value Emitter::arithmetic(const std::string& op, const Value& lhs, const Value& 
         result = sign ? b.CreateSRem(left, right) : b.CreateURem(left, right);
     else
         reject(loc, "unsupported integer operation " + op);
-    return {Value::Int, result, sign};
+    return computed(result);
 }
 
 namespace {
@@ -168,6 +180,12 @@ V* Emitter::compare(const std::string& op, const Value& lhs, const Value& rhs, c
             return compareNumeric(op, lhs, rhs, loc);
     }
     if (lhs.kind != rhs.kind) {
+        if ((eq || ne) && (lhs.kind == Value::Atom || lhs.kind == Value::Bool) &&
+            (rhs.kind == Value::Atom || rhs.kind == Value::Bool)) {
+            auto* left = atomCode(lhs, loc);
+            auto* right = atomCode(rhs, loc);
+            return eq ? b.CreateICmpEQ(left, right) : b.CreateICmpNE(left, right);
+        }
         if (op == "=:=" || op == "=/=")
             return b.getInt1(ne);
         if ((lhs.kind == Value::Int && rhs.kind == Value::Float) ||
@@ -350,7 +368,7 @@ Value Emitter::cast(const RuntimeNode& node, const Value& value) {
         auto* valid =
             active && node.get() == active->conversion ? b.getTrue() : fits(value, type, node->loc);
         auto* data = b.CreateIntCast(value.data, dest, value.negative);
-        return Value::ok(status(valid), {Value::Int, data, signedInt(type)});
+        return Value::ok(status(valid), unpack(type, data, nullptr, node->loc));
     }
     if (type->kind == K::Float) {
         V* rounded{};

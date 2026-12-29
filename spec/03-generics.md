@@ -26,6 +26,8 @@ The target’s visibility, arity, parameter categories, and application result m
 
 When a formal parameter is a map with required constant keys, the compiler can infer type parameters from the corresponding fields of the argument. Match fields by key, allowing reordering and extra fields. Every reachable alternative of a union argument must satisfy the required key constraints. Check the whole argument after inference. Unknown keys, missing keys, or incompatible values cannot establish a successful match. This rule also applies to success values in [conditional matches](01-syntax.md#versions) and branches that return the original value.
 
+Substitution can place a union directly inside another union. In a runtime value position, enumerate adjacent structural alternatives in source order, including alternatives introduced by a type argument. For example, substituting `none | {some,u8()}` for `A` in `A | empty` yields three alternatives. Keep each tuple and constructor field as a separate position. Preserve explicit layouts and usage restrictions, and retain the original checked applications, constructor bindings, contracts and proof terms. Do not discard duplicates or use this representation step to resolve overlaps.
+
 <a id="generic-consistency"></a>
 
 ### Inferring and checking a shared type parameter
@@ -140,6 +142,8 @@ The first length specializations accept two integer vectors with the same length
 When one vector is empty and the other is nonempty, an ordinary definition may omit that row only if Rocq proves `False` from the row's original facts `N = 0` and `N > 0` about the same length. A total definition checks those facts inside the corresponding match branch. Both checks apply to the general definition and every requested instance.
 
 All versions preserve the original function body, clause order, arity, input domain, and resource constraints. Specialization makes no guarantees about vectorization, loop unrolling, or zero allocation. V1 and V2 provide no separate `template` syntax, partial specialization rules for user-supplied replacement implementations, or arbitrary compile-time program generation. The empty list `[]` belongs to several list types at once and still matches according to ordinary function clause semantics.
+
+A finite, non-indexed inductive with a resolved constructor layout can supply an ordinary concrete type argument when its parameters and instantiated fields have no dependent obligations. Inspect the constructor declarations in addition to the visible type arguments. Recheck the instance with its original nominal identity. This classification does not erase proofs or infer any index.
 
 Check a concrete instance against the same requirements as its fully substituted source signature. Reusing an instance must preserve map field requirements, numeric formats, layout identities, callback permissions and the origins of returned resources. A partial instance keeps the constraints on its unresolved parameters. Enabling or disabling partial specialization and loading the definition through a checked package must preserve the call's type, permissions, effects and cleanup obligations.
 

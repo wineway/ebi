@@ -137,7 +137,7 @@ void Emitter::planCalls() {
             if (alt->kind != K::Product || alt->args[0]->name != "ok")
                 return false;
             const auto& field = alt->args[1];
-            return !simpleInt(field) && !booleanType(field) && field->kind != K::Float &&
+            return !integerDomain(field) && !booleanType(field) && field->kind != K::Float &&
                    field->kind != K::Atom && field->kind != K::Literal;
         });
     };
@@ -399,6 +399,7 @@ std::optional<Value> Emitter::lowerBind(const BindVariant& plan, const Values& i
     auto* failed = b.GetInsertBlock();
     b.CreateBr(join);
     b.SetInsertPoint(join);
-    return mergeValues({*returned, *forwarded}, {from, failed}, plan.output, loc);
+    return mergeValues({*returned, *forwarded}, std::vector<Block*>{from, failed}, plan.output,
+                       loc);
 }
 } // namespace ebi::aot

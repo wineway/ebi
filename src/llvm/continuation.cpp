@@ -234,6 +234,7 @@ void Emitter::Continuation::resume(llvm::Function* fn, const std::function<void(
         // Only logical fields cross a wait. A private physical operand
         // belongs to the old invocation, even if its layout is unchanged.
         value.physical = nullptr;
+        value.imageType.reset();
         if (auto* view = emitter.resident->projection(value)) {
             auto& address = addresses[value.data];
             if (!address)

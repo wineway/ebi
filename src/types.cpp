@@ -127,10 +127,13 @@ bool sameLayout(const Ty& a, const Ty& b) {
            x->mode==y->mode && x->alignment==y->alignment;
 }
 } // namespace
+bool sameTypeHead(const Ty& a, const Ty& b) {
+    return a && b && a->kind == b->kind && a->name == b->name && a->module == b->module &&
+           a->args.size() == b->args.size() && sameLayout(a, b);
+}
 bool equal(const Ty& a, const Ty& b) {
     if (a == b) return true;
-    if (!a || !b || a->kind != b->kind || a->name != b->name ||
-        a->module != b->module || a->args.size() != b->args.size() || !sameLayout(a,b))
+    if (!sameTypeHead(a, b))
         return false;
     for (size_t i = 0; i < a->args.size(); ++i)
         if (!equal(a->args[i],b->args[i]))
@@ -291,6 +294,10 @@ Ty erasedType(const Ty& t) {
 }
 
 bool simpleInt(const Ty& t) { return t->kind == K::Integer || t->kind == K::Range; }
+bool integerDomain(const Ty& t) {
+    return t && (simpleInt(t) || (t->kind == K::Union && !t->args.empty() &&
+                                  std::ranges::all_of(t->args, integerDomain)));
+}
 std::optional<mpz_class> lower(const Ty& t) {
     if (t->kind == K::Integer) return mpz_class(t->name);
     if (t->kind == K::Range && t->args[0]->kind == K::Integer)

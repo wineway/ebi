@@ -1,13 +1,10 @@
 #include "emitter.hpp"
 
 #include <algorithm>
+#include <llvm/IR/Constants.h>
 
 namespace ebi::aot {
 namespace {
-Ty armType(const Ty& type, unsigned index) {
-    return type->kind == K::Union ? type->args.at(index) : type;
-}
-
 bool knownSuccess(const Value& value) {
     auto* status = llvm::dyn_cast_or_null<llvm::ConstantInt>(value.data);
     return status && status->isZero();
@@ -17,10 +14,222 @@ bool sameHead(const VariantAlternative& lhs, const VariantAlternative& rhs) {
     return lhs.tag == rhs.tag && lhs.tuple == rhs.tuple && lhs.fields.size() == rhs.fields.size();
 }
 
-Ty logicalType(const Value& value) {
-    return value.logical ? value.logical : value.type;
-}
 } // namespace
+
+// Inferred joins can contain overlapping refinements of a constructor.
+// Share its local SSA columns, preserving the checked (correlated) union
+// separately. A declared ABI still needs disjoint alternatives.
+Ty Emitter::localShape(const Ty& domain, const Loc& loc) {
+    auto type = expandTupleHeads(domain);
+    if (type->kind == K::Adt)
+        return ty(K::Union, {}, layoutAlternatives(type, loc, LayoutView::Runtime));
+    if (type->kind != K::Union || type->layout || variantShape(type))
+        return type;
+    Types arms;
+    for (const auto& arm : type->args) {
+        auto shape = variantShape(arm);
+        if (!shape || shape->alternatives.size() != 1)
+            return type;
+        const auto& alt = shape->alternatives.front();
+        auto at = std::ranges::find_if(
+            arms, [&](const Ty& other) { return sameHead(alt, *variantAlternative(other)); });
+        if (at == arms.end())
+            arms.push_back(arm);
+        else if (alt.tuple) {
+            auto fields = (*at)->args;
+            for (size_t i = 1; i < fields.size(); ++i)
+                fields[i] = unionOf({fields[i], arm->args[i]});
+            *at = withArgs(*at, std::move(fields));
+        }
+    }
+    return arms.size() == 1 ? arms.front() : ty(K::Union, {}, std::move(arms));
+}
+
+// Narrow a copy at each use. The ordinal still indexes the physical
+// columns. Each live column retains its own intersection with the checked
+// path, even when no constructor has been eliminated entirely.
+void Emitter::refineValue(Value& item, const Ty& domain, const Loc& loc) {
+    if (item.kind == Value::Numeric &&
+        (integerDomain(domain) || numericUnion(domain) || domain->kind == K::Float)) {
+        item = numericColumn(std::move(item), domain, loc);
+        return;
+    }
+    // The status convention uses atom identifiers. An enum uses its
+    // declared order. Only a checked Boolean use can observe either as i1.
+    if (item.kind == Value::Variant && item.type && booleanType(domain)) {
+        V* bit = nullptr;
+        for (unsigned i = 0; i < item.fields.size(); ++i) {
+            const auto& arm = variantArm(item.type, i);
+            if (!booleanType(arm) || arm->kind != K::Literal || !subtype(arm, domain))
+                continue;
+            if (arm->name == "true")
+                bit = b.CreateICmpEQ(item.data, b.getInt32(i));
+            else if (!bit)
+                bit = b.getFalse();
+        }
+        if (!bit)
+            reject(loc, "no live Boolean constructor in " + show(item.type));
+        item = {Value::Bool, bit};
+    }
+    if ((item.kind == Value::Atom || item.kind == Value::Bool) && subtype(domain, ty(K::Atom))) {
+        if (item.kind == Value::Atom && booleanType(domain))
+            item = {Value::Bool, b.CreateICmpEQ(item.data, b.getInt32(atomId("true")))};
+        item.logical = domain;
+        return;
+    }
+    if (item.kind == Value::Int && item.integerFacts && integerDomain(domain)) {
+        item.integerFacts = meet(item.integerFacts, domain);
+        item.logical = domain;
+        return;
+    }
+    if (item.kind == Value::Aggregate && domain->kind == K::Product &&
+        domain->args.size() == item.fields.size()) {
+        for (size_t i = 0; i < item.fields.size(); ++i)
+            refineValue(item.fields[i], domain->args[i], loc);
+        item.logical = domain;
+        return;
+    }
+    if (item.kind != Value::Variant || !item.type || equal(item.type, domain) ||
+        domain->kind == K::Adt || domain->kind == K::Bottom || contains(domain, K::Var))
+        return;
+    Types arms;
+    std::vector<unsigned> selected;
+    for (unsigned i = 0; i < item.fields.size(); ++i) {
+        const auto& arm = variantArm(item.type, i);
+        auto intersection = meet(arm, domain);
+        if (intersection->kind == K::Bottom)
+            continue;
+        refineValue(item.fields[i], intersection, loc);
+        item.fields[i].logical = std::move(intersection);
+        selected.push_back(i);
+        arms.push_back(arm);
+    }
+    if (selected.empty())
+        reject(loc, "no live constructor for " + show(domain));
+    if (selected.size() == 1) {
+        auto chosen = std::move(item.fields[selected.front()]);
+        item = std::move(chosen);
+    } else if (selected.size() < item.fields.size()) {
+        Value narrowed{Value::Variant, b.getInt32(0), false, nullptr,
+                       ty(K::Union, {}, std::move(arms))};
+        for (unsigned i = 0; i < selected.size(); ++i) {
+            unsigned source = selected[i];
+            if (i)
+                narrowed.data = b.CreateSelect(b.CreateICmpEQ(item.data, b.getInt32(source)),
+                                               b.getInt32(i), narrowed.data);
+            narrowed.fields.push_back(std::move(item.fields[source]));
+        }
+        item = std::move(narrowed);
+    }
+    item.logical = domain;
+}
+
+// The Result status convention uses the same module-local identifier for
+// every atom, including the two atoms held in Boolean SSA columns.
+V* Emitter::atomCode(const Value& value, const Loc& loc) {
+    if (value.kind == Value::Atom)
+        return value.data;
+    if (value.kind == Value::Bool) {
+        auto* yes = b.getInt32(atomId("true"));
+        auto* no = b.getInt32(atomId("false"));
+        return b.CreateSelect(value.data, yes, no);
+    }
+    if (value.kind == Value::Variant && !value.fields.empty()) {
+        V* id = atomCode(value.fields.front(), loc);
+        for (unsigned i = 1; i < value.fields.size(); ++i) {
+            auto* next = atomCode(value.fields[i], loc);
+            id = b.CreateSelect(b.CreateICmpEQ(value.data, b.getInt32(i)), next, id);
+        }
+        return id;
+    }
+    reject(loc, "expected an atom for the native status");
+}
+
+// Restore the status convention when an ordinary tagged value flows to a
+// Result return. Only the success edge can subsequently publish the payload.
+Value Emitter::asResult(const Value& value, const Loc& loc) {
+    // Check the literal alternatives before translating the selected
+    // ordinal into a status. A computed tag is never itself a status.
+    if (auto heads = value.tupleHeadDomain(); heads && heads->kind == K::Union)
+        return asResult(asVariant(value, current->source.output, loc), loc);
+    Value result{Value::Result};
+    Values payloads;
+    std::vector<V*> selected;
+    auto status = [&](const Value& item, V* chosen) -> V* {
+        if (item.kind == Value::Atom && current->command && item.logical &&
+            item.logical->kind == K::Literal && item.logical->name == "ok") {
+            payloads.push_back(item);
+            selected.push_back(chosen);
+            return b.getInt32(Success);
+        }
+        if (item.kind != Value::Aggregate || item.fields.size() != 2)
+            reject(loc, "invalid native Result shape");
+        const auto& name = item.fields.front().logical;
+        if (!name || name->kind != K::Literal)
+            reject(loc, "a Result needs a known constructor");
+        if (name->name == "error")
+            return atomCode(item.fields[1], loc);
+        if (name->name != "ok" || current->command)
+            reject(loc, "invalid native Result success");
+        payloads.push_back(item.fields[1]);
+        selected.push_back(chosen);
+        return b.getInt32(Success);
+    };
+    if (value.kind == Value::Variant) {
+        for (unsigned i = 0; i < value.fields.size(); ++i) {
+            auto* chosen = b.CreateICmpEQ(value.data, b.getInt32(i));
+            auto* code = status(value.fields[i], chosen);
+            result.data = i ? b.CreateSelect(chosen, code, result.data) : code;
+        }
+    } else
+        result.data = status(value, b.getTrue());
+    if (!result.data)
+        reject(loc, "empty native Result");
+    if (payloads.size() > 1)
+        result.fields.push_back(mergeValues(payloads, JoinEdges(selected), current->payload, loc));
+    else
+        result.fields = std::move(payloads);
+    result.logical = value.logical;
+    return result;
+}
+
+// Pattern matching and element/2 can observe a column shared by several
+// constructors. Do not force unrelated columns to have a common format.
+Value Emitter::tupleField(const Value& value, size_t field, llvm::ArrayRef<unsigned> choices,
+                          const Loc& loc) {
+    if (value.kind == Value::Result && !value.fields.empty() && !knownSuccess(value)) {
+        auto type = value.domain();
+        if (!type || !statusUnion(type))
+            reject(loc, "missing Result shape in tuple projection");
+        return tupleField(asVariant(value, type, loc), field, choices, loc);
+    }
+    if (value.kind != Value::Variant) {
+        const auto& tuple = logicalTuple(value, loc);
+        if (field >= tuple.fields.size())
+            reject(loc, "invalid projection");
+        return tuple.fields[field];
+    }
+
+    Values column;
+    Types domains;
+    std::vector<V*> predicates;
+    auto add = [&](unsigned i) {
+        auto type = variantArm(value.type, i);
+        const auto& tuple = value.fields.at(i);
+        if (type->kind != K::Product || tuple.kind != Value::Aggregate ||
+            tuple.fields.size() != type->args.size() || field >= tuple.fields.size())
+            reject(loc, "tuple observation needs a proven alternative");
+        column.push_back(tuple.fields[field]);
+        domains.push_back(type->args[field]);
+        predicates.push_back(b.CreateICmpEQ(value.data, b.getInt32(i)));
+    };
+    if (choices.empty()) {
+        for (unsigned i = 0; i < value.fields.size(); ++i)
+            add(i);
+    } else
+        std::ranges::for_each(choices, add);
+    return mergeValues(column, JoinEdges(predicates), unionOf(std::move(domains)), loc);
+}
 
 Value Emitter::logicalTuple(const Value& value, const Loc& loc) {
     if (value.kind == Value::Aggregate)
@@ -36,16 +245,49 @@ Value Emitter::logicalTuple(const Value& value, const Loc& loc) {
     if (value.kind == Value::Variant && value.fields.size() == 1 &&
         value.fields.front().kind == Value::Aggregate)
         return value.fields.front();
-    if (value.kind == Value::Variant && value.fields.size() > 1)
-        return numericTuple(value, {}, nullptr, loc);
+    if (value.kind == Value::Variant && value.fields.size() > 1) {
+        const auto arity = value.fields.front().fields.size();
+        if (std::ranges::all_of(value.fields, [&](const Value& item) {
+                return item.kind == Value::Aggregate && item.fields.size() == arity;
+            })) {
+            Value tuple{Value::Aggregate};
+            for (size_t i = 0; i < arity; ++i)
+                tuple.fields.push_back(tupleField(value, i, {}, loc));
+            return tuple;
+        }
+    }
     reject(loc, "tuple observation needs a proven alternative");
+}
+
+// A declared aggregate can also occupy local SSA columns. Its native
+// image verifies every explicit layout and constructor, independently of
+// eligibility for scalar-slot calls.
+std::optional<VariantShape> Emitter::columnShape(const Ty& type, const Loc& loc) {
+    if (auto shape = variantShape(type))
+        return shape;
+    if (!type || type->kind != K::Union || type->args.empty())
+        return {};
+    auto declared = [](this auto&& self, const Ty& t) -> bool {
+        return t->layout || std::ranges::any_of(t->args, self);
+    };
+    if (!declared(type))
+        return {};
+    VariantShape shape{{}, type->application};
+    for (const auto& arm : type->args) {
+        auto alt = taggedAlternative(arm);
+        if (!alt)
+            return {};
+        shape.alternatives.push_back(std::move(*alt));
+    }
+    imageLayout(type, loc);
+    return shape;
 }
 
 // Adapt an already evaluated value to the consumer's complete shape. This
 // is also used on incoming edges immediately before their terminators: no
-// memory loads, checked conversions, resource operations or branches here.
+// payload loads, checked conversions, resource operations or branches here.
 Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
-    auto shape = variantShape(type);
+    auto shape = columnShape(type, loc);
     if (!shape)
         reject(loc, "requires an unambiguous closed variant shape");
     const auto& arms = shape->alternatives;
@@ -57,9 +299,11 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
             return {Value::Callback, nullptr, false, nullptr, field};
         // A preceding literal pattern can split one integer domain into
         // disjoint intervals. They still share one local integer column.
-        if (simpleInt(field) || (tupleScope && field->kind == K::Union &&
-                                 std::ranges::all_of(field->args, simpleInt)))
-            return {Value::Int, b.getInt1(false)};
+        if (integerDomain(field)) {
+            Value absent{Value::Int, b.getInt1(false)};
+            absent.integerFacts = ty(K::Bottom);
+            return absent;
+        }
         if (field->kind == K::Float)
             return {Value::Float, llvm::Constant::getNullValue(storage(field, loc))};
         // Only the outer tag is observable here. The join supplies zeros
@@ -74,10 +318,19 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
             bytes.literalBytes = true;
             return bytes;
         }
-        if (field->kind == K::Literal || field->kind == K::Atom ||
-            (field->kind == K::Union && subtype(field, ty(K::Atom))))
+        if (field->kind == K::Literal)
+            return atomValue(field->name);
+        if (field->kind == K::Atom)
             return {Value::Atom, b.getInt32(0)};
-        if (field->kind == K::Product && !field->layout && !record(field)) {
+        if (field->kind == K::Adt)
+            return self(self, localShape(field, loc));
+        if (field->kind == K::Union && columnShape(field, loc)) {
+            Value sum{Value::Variant, b.getInt32(0), false, nullptr, field};
+            for (const auto& arm : field->args)
+                sum.fields.push_back(self(self, arm));
+            return sum;
+        }
+        if (field->kind == K::Product) {
             Value tuple{Value::Aggregate, nullptr, false, nullptr, field};
             for (const auto& child : field->args)
                 tuple.fields.push_back(self(self, child));
@@ -86,80 +339,19 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
         reject(loc, "no inactive representation for " + show(field));
     };
 
-    // Tag and arity are sufficient only when they identify one alternative.
-    // With disjoint payloads, require the checked source to establish which.
-    auto index = [&](const VariantAlternative& candidate, const Ty& source) -> unsigned {
-        std::optional<unsigned> found;
-        for (unsigned i = 0; i < arms.size(); ++i) {
-            if (!sameHead(arms[i], candidate))
-                continue;
-            if (source && !(tupleScope && contains(source, K::Var)) &&
-                !subtype(source, armType(type, i)))
-                continue;
-            if (found)
-                reject(loc, "ambiguous variant edge for " + candidate.tag);
-            found = i;
-        }
-        if (!found)
-            reject(loc, "cannot forward " + candidate.tag + " into " + show(type));
-        return *found;
-    };
-
-    std::map<unsigned, Value> present;
-    if (value.kind == Value::Variant) {
-        auto source = variantShape(value.type);
-        if (!source || source->alternatives.size() != value.fields.size())
-            reject(loc, "invalid variant alternative count");
-        if (value.type == type)
-            return value;
-        for (unsigned i = 0; i < value.fields.size(); ++i) {
-            unsigned target = index(source->alternatives[i], armType(value.type, i));
-            if (!present.emplace(target, value.fields[i]).second)
-                reject(loc, "non-injective variant conversion");
-            result.data = !result.data ? b.getInt32(target)
-                                       : b.CreateSelect(b.CreateICmpEQ(value.data, b.getInt32(i)),
-                                                        b.getInt32(target), result.data);
-        }
-    } else if (value.kind == Value::Result && !value.fields.empty() && !knownSuccess(value)) {
-        unsigned ok = index({"ok", true, {Ty{}}}, {});
-        unsigned error = index({"error", true, {Ty{}}}, {});
-        present.emplace(ok, Value{Value::Aggregate, nullptr, false, nullptr, armType(type, ok),
-                                  {atomValue("ok"), value.fields[0]}});
-        present.emplace(error, Value{Value::Aggregate, nullptr, false, nullptr, armType(type, error),
-                                     {atomValue("error"), {Value::Atom, value.data}}});
-        result.data = b.CreateSelect(b.CreateIsNull(value.data), b.getInt32(ok), b.getInt32(error));
-    } else {
-        auto item = value.kind == Value::Result ? logicalTuple(value, loc) : value;
-        bool tuple = item.kind == Value::Aggregate;
-        if ((tuple && (item.fields.empty() || item.data)) ||
-            (!tuple && item.kind != Value::Atom && item.kind != Value::Bool))
-            reject(loc, "unsupported variant representation");
-        auto literal = logicalType(tuple ? item.fields.front() : item);
-        auto source = logicalType(item);
-        if ((!literal || literal->kind != K::Literal) && source && variantAlternative(source))
-            literal = tuple ? source->args.front() : source;
-        if (!literal || literal->kind != K::Literal)
-            reject(loc, "variant constructor requires a literal head");
-        Types fields(tuple ? item.fields.size() - 1 : 0);
-        unsigned target = index({literal->name, tuple, std::move(fields)},
-                                variantAlternative(source) ? source : Ty{});
-        present.emplace(target, std::move(item));
-        result.data = b.getInt32(target);
-    }
-
+    if (value.kind == Value::Variant && sameNativeType(value.type, type) &&
+        value.fields.size() == arms.size())
+        return value;
+    auto targets =
+        type->kind == K::Union ? llvm::ArrayRef<Ty>(type->args) : llvm::ArrayRef<Ty>(type);
+    auto [ordinal, present] = selectVariant(value, targets, loc);
+    result.data = ordinal;
     for (unsigned i = 0; i < arms.size(); ++i) {
         const auto& alt = arms[i];
-        if (auto it = present.find(i); it != present.end()) {
-            auto& item = it->second;
-            if (alt.tuple) {
-                if (item.kind != Value::Aggregate || item.fields.size() != alt.fields.size() + 1)
-                    reject(loc, "invalid variant payload arity");
-                item.type = armType(type, i);
-            }
-            item.logical = armType(type, i);
-            result.fields.push_back(std::move(item));
-        } else if (alt.tuple) {
-            Value tuple{Value::Aggregate, nullptr, false, nullptr, armType(type, i),
+        if (auto it = present.find(i); it != present.end())
+            result.fields.push_back(std::move(it->second));
+        else if (alt.tuple) {
+            Value tuple{Value::Aggregate,    nullptr, false, nullptr, variantArm(type, i),
                         {atomValue(alt.tag)}};
             for (const auto& field : alt.fields)
                 tuple.fields.push_back(zero(zero, field));
@@ -167,316 +359,6 @@ Value Emitter::asVariant(const Value& value, const Ty& type, const Loc& loc) {
         } else
             result.fields.push_back(atomValue(alt.tag));
     }
-    return result;
-}
-
-Value Emitter::mergeValues(const Values& values, const std::vector<Block*>& exits,
-                           const Ty& expected, const Loc& loc, bool localProduct) {
-    if (values.empty() || values.size() != exits.size())
-        reject(loc, "incomplete selection edges");
-    const auto& first = values.front();
-    auto all = [&](Value::Kind kind) {
-        return std::ranges::all_of(values, [&](const Value& v) { return v.kind == kind; });
-    };
-    // Inactive edges carry inert bits and no function target. In particular
-    // they must never use a capture defined in a different predecessor.
-    auto blank = [&](auto&& self, const Value& item) -> Value {
-        if (item.kind == Value::Callback)
-            return {Value::Callback, nullptr, false, nullptr, item.type};
-        if (tupleScope && item.kind == Value::Bytes && item.literalBytes) {
-            Value bytes = item;
-            bytes.data = llvm::Constant::getNullValue(b.getPtrTy());
-            bytes.length = b.getInt64(0);
-            return bytes;
-        }
-        if (item.kind != Value::Int && item.kind != Value::Float && item.kind != Value::Bool &&
-            item.kind != Value::Atom && item.kind != Value::Result && item.kind != Value::Variant &&
-            item.kind != Value::Aggregate && item.kind != Value::Command &&
-            item.kind != Value::Numeric)
-            reject(loc, "selection retains a branch-local resource");
-        if (item.data && item.data->getType()->isPointerTy())
-            reject(loc, "selection retains branch-local storage");
-        Value value{item.kind, item.data ? llvm::Constant::getNullValue(item.data->getType()) : nullptr,
-                    item.negative, nullptr, item.type};
-        value.logical = item.logical;
-        for (const auto& field : item.fields)
-            value.fields.push_back(self(self, field));
-        return value;
-    };
-    if (all(Value::Callback)) {
-        auto target = std::ranges::find_if(values, [](const Value& value) {
-            return value.callback || value.closure;
-        });
-        if (target == values.end())
-            return first;
-        for (const auto& item : values) {
-            if (!item.callback && !item.closure)
-                continue;
-            if (target->closure && item.closure && target->closure->source == item.closure->source)
-                continue;
-            if (target->closure || item.closure)
-                reject(loc, "cannot merge different local callback targets");
-            if (!target->callback || !item.callback ||
-                target->callback->module != item.callback->module ||
-                target->callback->key != item.callback->key)
-                reject(loc, "requires a known, capture-free callback target");
-        }
-        if (!target->closure || std::ranges::all_of(values, [&](const Value& item) {
-                return item.closure == target->closure;
-            }))
-            return *target;
-
-        auto closure = std::make_shared<LocalClosure>();
-        closure->source = target->closure->source;
-        for (const auto& [binding, field] : target->closure->captures) {
-            Values column;
-            for (const auto& item : values)
-                column.push_back(item.closure ? item.closure->captures.at(binding)
-                                              : blank(blank, field));
-            closure->captures.emplace(binding, mergeValues(column, exits, logicalType(field), loc));
-        }
-        auto result = *target;
-        result.closure = std::move(closure);
-        return result;
-    }
-    if (values.size() == 1 && (variantLayouts || specialized()))
-        return first;
-
-    if (tupleScope && all(Value::Bytes)) {
-        auto* data = b.CreatePHI(b.getPtrTy(), values.size(), "tuple.bytes");
-        auto* length = b.CreatePHI(b.getInt64Ty(), values.size(), "tuple.length");
-        for (size_t i = 0; i < values.size(); ++i) {
-            if (!values[i].literalBytes)
-                reject(loc, "tuple selection retains borrowed binary storage");
-            data->addIncoming(values[i].data, exits[i]);
-            length->addIncoming(values[i].length, exits[i]);
-        }
-        auto result = first;
-        result.data = data;
-        result.length = length;
-        return result;
-    }
-
-    // BindingMerge has no separate declared type. Recover it from the
-    // narrowed bindings, independently of the branch expression's result.
-    auto edgeType = [&] {
-        Types alternatives;
-        for (const auto& value : values) {
-            if (!logicalType(value))
-                reject(loc, "missing selection edge type");
-            alternatives.push_back(logicalType(value));
-        }
-        return unionOf(std::move(alternatives));
-    };
-
-    // Local, unboxed tuples keep a separate SSA column for every field.
-    // Recurse at the original boundaries, including the zero-field tuple.
-    auto tuple = expected;
-    if (tupleScope && !tuple && logicalType(first) &&
-        std::ranges::all_of(values, [&](const Value& item) {
-            return logicalType(item) && equal(logicalType(first), logicalType(item));
-        }))
-        tuple = logicalType(first);
-    if (localProduct && !tuple && all(Value::Aggregate))
-        tuple = edgeType();
-    auto logical = tuple;
-    bool localTuple = localProduct && all(Value::Aggregate) && tuple && !variantShape(tuple);
-    // An expression can return distinct refinements of the same unboxed tuple.
-    // Use a common column type for each field while keeping the checked
-    // union as the logical type. Tagged alternatives keep their own layout.
-    if (localTuple && tuple->kind == K::Union && !tuple->args.empty()) {
-        const auto arity = first.fields.size();
-        if (std::ranges::all_of(tuple->args, [&](const Ty& item) {
-                return item->kind == K::Product && !item->layout && item->name.empty() &&
-                       item->args.size() == arity;
-            })) {
-            Types fields;
-            for (size_t index = 0; index < arity; ++index) {
-                Types column;
-                for (const auto& product : tuple->args)
-                    column.push_back(product->args[index]);
-                fields.push_back(unionOf(std::move(column)));
-            }
-            tuple = ty(K::Product, {}, std::move(fields));
-        }
-    }
-    if ((tupleScope || localTuple) && all(Value::Aggregate) && tuple &&
-        tuple->kind == K::Product && !tuple->layout && tuple->name.empty()) {
-        for (const auto& item : values)
-            if (item.data || item.fields.size() != tuple->args.size() ||
-                (item.type && (item.type->layout || record(item.type))))
-                reject(loc, "incompatible local tuple fields");
-        Value joined{Value::Aggregate, nullptr, false, nullptr, tuple};
-        joined.logical = logical;
-        for (size_t field = 0; field < tuple->args.size(); ++field) {
-            Values column;
-            for (const auto& item : values)
-                column.push_back(item.fields[field]);
-            joined.fields.push_back(
-                mergeValues(column, exits, tuple->args[field], loc, localProduct));
-        }
-        return joined;
-    }
-
-    auto scalar = [&](const Values& column) -> Value {
-        const auto& item = column.front();
-        if (item.kind != Value::Int && item.kind != Value::Float && item.kind != Value::Atom &&
-            item.kind != Value::Bool && item.kind != Value::Command)
-            reject(loc, "selection requires scalar values or a single native record layout");
-        auto* format = item.data->getType();
-        bool sign{};
-        for (const auto& value : column) {
-            if (value.kind != item.kind ||
-                (item.kind != Value::Int && value.data->getType() != format))
-                reject(loc, "incompatible scalar selection");
-            sign |= value.negative;
-        }
-        if (std::ranges::all_of(column, [&](const Value& value) {
-                return value.data == item.data && value.negative == item.negative;
-            }))
-            return item;
-
-        // Keep exact integers until a checked conversion. An unsigned
-        // alternative needs an extra bit in a signed join.
-        if (item.kind == Value::Int) {
-            unsigned width{};
-            for (const auto& value : column)
-                width = std::max(width, value.width() + (sign && !value.negative));
-            if (width > Value::maxIntegerWidth)
-                reject(loc, "selection exceeds the prototype's SSA limit");
-            format = b.getIntNTy(width);
-        }
-        auto* phi = b.CreatePHI(format, column.size(), "selection.value");
-        for (size_t i = 0; i < column.size(); ++i) {
-            auto* data = column[i].data;
-            if (data->getType() != format) {
-                llvm::IRBuilderBase::InsertPointGuard saved(b);
-                b.SetInsertPoint(exits[i]->getTerminator());
-                data = extend(column[i], format->getIntegerBitWidth());
-            }
-            phi->addIncoming(data, exits[i]);
-        }
-        return {item.kind, phi, sign};
-    };
-
-    // The status and payload are separate SSA components. A failed bind
-    // never brings a success payload of the old type into the new join.
-    if ((variantLayouts || specialized()) && all(Value::Result)) {
-        Values statuses;
-        const Value* exemplar{};
-        for (const auto& value : values) {
-            statuses.push_back({Value::Int, value.data});
-            if (!value.fields.empty())
-                exemplar = &value.fields.front();
-        }
-        Value result{Value::Result, scalar(statuses).data};
-        result.logical = expected;
-        if (!exemplar)
-            return result;
-        Values payloads;
-        for (const auto& value : values)
-            payloads.push_back(value.fields.empty() ? blank(blank, *exemplar) : value.fields.front());
-        Ty payloadType;
-        if (tupleScope && expected && statusUnion(expected))
-            for (const auto& alt : expected->args)
-                if (alt->kind == K::Product && alt->args[0]->name == "ok")
-                    payloadType = alt->args[1];
-        result.fields.push_back(mergeValues(payloads, exits, payloadType, loc));
-        return result;
-    }
-
-    // Declared records keep their own layout, including physical field
-    // widths. Never reinterpret a record as a tuple with the same head.
-    if (first.kind == Value::Aggregate && first.type && record(first.type)) {
-        Ty common;
-        for (const auto& value : values) {
-            const auto& type = value.type;
-            if (value.kind != Value::Aggregate || !type || !record(type) || !type->layout ||
-                type->layout->mode != "native" || type->args.empty() ||
-                type->args.size() != value.fields.size() ||
-                type->layout->fieldStorage.size() + 1 != type->args.size())
-                reject(loc, "selection requires a declared native record");
-            Types physical{type->args.front()};
-            const auto& fields = type->layout->fieldStorage;
-            physical.insert(physical.end(), fields.begin(), fields.end());
-            auto layout = withArgs(type, std::move(physical));
-            if (common && !equal(common, layout))
-                reject(loc, "selection has different native record layouts");
-            common = layout;
-        }
-        storage(common, loc);
-        Value result{Value::Aggregate, nullptr, false, nullptr, common};
-        for (size_t field = 0; field < common->args.size(); ++field) {
-            Values column;
-            for (const auto& value : values)
-                column.push_back(value.fields[field]);
-            result.fields.push_back(scalar(column));
-        }
-        return result;
-    }
-
-    if (auto numeric = mergeNumeric(values, exits, expected, loc))
-        return std::move(*numeric);
-    bool atomUnion = variantLayouts && all(Value::Atom) &&
-                     std::ranges::any_of(values, [&](const auto& item) {
-                         return item.data != first.data;
-                     }) && (!expected || (expected->kind == K::Union && variantShape(expected)));
-    if (all(Value::Int) || all(Value::Float) || all(Value::Bool) || all(Value::Command) ||
-        (all(Value::Atom) && !atomUnion)) {
-        auto result = scalar(values);
-        result.logical = expected;
-        return result;
-    }
-    if (!variantLayouts && !tupleScope) {
-        if (first.kind == Value::Aggregate)
-            reject(loc, "selection requires a declared native record");
-        return scalar(values);
-    }
-    if (std::ranges::any_of(values, [](const Value& item) {
-            return item.kind != Value::Atom && item.kind != Value::Bool &&
-                   item.kind != Value::Result && item.kind != Value::Aggregate &&
-                   item.kind != Value::Variant;
-        })) {
-        if (first.kind == Value::Command)
-            reject(loc, "selection requires scalar values or a single native record layout");
-        return scalar(values);
-    }
-
-    auto type = expected ? expected : edgeType();
-    auto shape = variantShape(type);
-    if (!shape)
-        reject(loc, "selection requires a declared native record or a closed variant");
-    Values variants, indices;
-    for (size_t i = 0; i < values.size(); ++i) {
-        llvm::IRBuilderBase::InsertPointGuard saved(b);
-        b.SetInsertPoint(exits[i]->getTerminator());
-        variants.push_back(asVariant(values[i], type, loc));
-        indices.push_back({Value::Int, variants.back().data});
-    }
-    Value result{Value::Variant, scalar(indices).data, false, nullptr, type};
-    if (normalizeMonads && owners.empty() && afterScopes.empty())
-        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(result.data);
-            phi && phi->getParent() == b.GetInsertBlock())
-            phi->setMetadata("ebi.variant", llvm::MDNode::get(context, {}));
-    result.logical = type;
-    for (unsigned i = 0; i < shape->alternatives.size(); ++i) {
-        const auto& alt = shape->alternatives[i];
-        if (!alt.tuple) {
-            result.fields.push_back(atomValue(alt.tag));
-            continue;
-        }
-        Value arm{Value::Aggregate, nullptr, false, nullptr, armType(type, i),
-                  {atomValue(alt.tag)}};
-        for (unsigned j = 0; j < alt.fields.size(); ++j) {
-            Values column;
-            for (const auto& value : variants)
-                column.push_back(value.fields.at(i).fields.at(j + 1));
-            arm.fields.push_back(mergeValues(column, exits, alt.fields[j], loc));
-        }
-        result.fields.push_back(std::move(arm));
-    }
-    if (result.fields.size() == 1)
-        return result.fields.front();
     return result;
 }
 } // namespace ebi::aot

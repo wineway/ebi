@@ -1,7 +1,7 @@
 -module(abi_input).
 -export([read/1]).
 
-%% Private variant parameters cannot be exported as native parameters.
+%% A public parameter carries its own tag, including for the payload zero.
 -spec read(none | {ok, ebi:u8()}) -> ebi:u16().
 read(none) -> 256;
 read({ok, B}) -> B.

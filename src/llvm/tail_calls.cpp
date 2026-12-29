@@ -22,39 +22,114 @@ bool independent(const llvm::Value* pointer) {
 }
 } // namespace
 
-bool Emitter::compatibleTail(const Definition& callee) const {
+// The callee can have a stronger postcondition than the caller. Check
+// each operand in delivery order, from the producer to its destination.
+// Never infer compatibility from a shared LLVM type or total byte count.
+bool Emitter::refinedResult(const Definition& callee) {
+    if (current->callerSlot() || current->command)
+        return false;
+    const auto& source = callee.payload;
+    const auto& destination = current->payload;
+    if (!subtype(source, destination) || !preservesRecords(source, destination))
+        return false;
+
+    auto sameCarrier = [](const IntegerStorage& from, const IntegerStorage& to) {
+        return from.width == to.width && from.isSigned == to.isSigned &&
+               subtype(from.members, to.members);
+    };
+    const auto& loc = callee.source.loc;
+    auto fields = [&](this auto&& self, const Ty& from, const Ty& to) -> bool {
+        if (from->usageLimit != UsageLimit::None || to->usageLimit != UsageLimit::None)
+            return false;
+        if (integerDomain(from) || integerDomain(to)) {
+            if (from->layout || to->layout)
+                return sameNativeType(from, to);
+            return integerDomain(from) && integerDomain(to) && subtype(from, to) &&
+                   sameCarrier(integerStorage(from, loc), integerStorage(to, loc));
+        }
+        if (from->kind != to->kind)
+            return false;
+        if (numericUnion(from) || numericUnion(to)) {
+            if (!numericUnion(from) || !numericUnion(to) || !subtype(from, to))
+                return false;
+            const auto a = numericLayout(from, loc);
+            const auto target = numericLayout(to, loc);
+            return a.slot == target.slot && a.formats == target.formats &&
+                   (!a.integers || (target.integers && sameCarrier(*a.integers, *target.integers)));
+        }
+        if (from->kind == K::Literal || from->kind == K::Float || from->kind == K::Adt)
+            return sameNativeType(from, to);
+        // Compare declaration identity and the ordered children. A
+        // permutation of constructors changes the meaning of a tag.
+        if ((from->kind != K::Product && from->kind != K::Union) || !sameTypeHead(from, to))
+            return false;
+        if (record(from) && (!from->layout || !to->layout ||
+                             !std::ranges::equal(from->layout->fieldStorage,
+                                                 to->layout->fieldStorage, sameNativeType)))
+            return false;
+        return std::ranges::equal(from->args, to->args, self);
+    };
+    if (!fields(source, destination))
+        return false;
+
+    if (const auto& from = callee.variantOutput) {
+        const auto& to = *current->variantOutput;
+        return from->storage == to.storage && from->slots == to.slots &&
+               from->discriminant == to.discriminant && from->zeroArm == to.zeroArm;
+    }
+    if (callee.imageOutput) {
+        auto sameLayout = [](this auto&& self, const NativeImage& from,
+                             const NativeImage& to) -> bool {
+            return from.kind == to.kind && from.layout.size == to.layout.size &&
+                   from.layout.alignment == to.layout.alignment &&
+                   from.layout.offsets == to.layout.offsets &&
+                   std::ranges::equal(from.fields, to.fields, self);
+        };
+        return sameLayout(*callee.imageOutput, *current->imageOutput);
+    }
+    return storage(source, loc) == storage(destination, loc);
+}
+
+bool Emitter::compatibleTail(const Definition& callee) {
     // Every native result destination has LLVM type ptr. Check what the
     // callee writes and what its status means before forwarding that ptr.
     if (current->function->getFunctionType() != callee.function->getFunctionType() ||
         current->function->getCallingConv() != callee.function->getCallingConv() ||
         current->callerSlot() != callee.callerSlot() || current->tagged != callee.tagged ||
-        current->command != callee.command)
+        current->command != callee.command ||
+        current->imageOutput.has_value() != callee.imageOutput.has_value() ||
+        current->variantOutput.has_value() != callee.variantOutput.has_value())
         return false;
     const auto& type = current->payload;
-    // Numeric tags depend only on the format. Keep the full set of
-    // declared domains even when two payloads have the same width.
-    if (!equal(type, callee.payload) &&
-        !(numericUnion(type) && numericUnion(callee.payload) &&
-          std::ranges::is_permutation(type->args, callee.payload->args, equal)))
+    // A mixed number has format-based tags, independent of declaration
+    // order. Other variants have declaration-based ordinals.
+    const bool identical = sameNativeType(type, callee.payload);
+    const bool permutation =
+        !identical && numericUnion(type) && numericUnion(callee.payload) &&
+        std::ranges::is_permutation(type->args, callee.payload->args, sameNativeType);
+    const bool refined = !identical && !permutation && refinedResult(callee);
+    if (!identical && !permutation && !refined)
         return false;
     if (current->callerSlot())
         return true;
     if (current->tagged && !equal(current->source.output, callee.source.output)) {
-        // Only the already checked numeric payload may be permuted.
-        // Preserve the status convention and every error alternative.
+        // Only the successful payload can use the proof above. Preserve
+        // the status convention and every error alternative verbatim.
         auto success = [](const Ty& arm, const Ty& payload) {
             return arm->kind == K::Product && arm->args.size() == 2 &&
                    arm->args[0]->kind == K::Literal && arm->args[0]->name == "ok" &&
                    equal(arm->args[1], payload);
         };
         auto same = [&](const Ty& left, const Ty& right) {
-            return equal(left, right) || (success(left, type) && success(right, callee.payload));
+            return sameNativeType(left, right) ||
+                   (success(left, type) && success(right, callee.payload));
         };
-        if (!numericUnion(type) ||
+        if ((!refined && !numericUnion(type)) ||
             !std::ranges::equal(current->source.output->args, callee.source.output->args, same))
             return false;
     }
-    return simpleInt(type) || booleanType(type) || numericUnion(type) || type->kind == K::Float ||
+    return current->imageOutput || current->variantOutput || integerDomain(type) ||
+           booleanType(type) || numericUnion(type) || type->kind == K::Float ||
            type->kind == K::Literal || type->kind == K::Atom ||
            (type->kind == K::Product && !current->variantOutput && !callee.variantOutput);
 }

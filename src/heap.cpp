@@ -27,7 +27,7 @@ bool array(const Ty& t) {
 }
 
 bool sameStorage(const Ty& a, const Ty& b) {
-    return equal(layoutExtents(a), layoutExtents(b));
+    return equal(layoutType(a, LayoutView::Declared), layoutType(b, LayoutView::Declared));
 }
 
 // Traverse declarations, not just the surface type parameters. In particular,

@@ -1,0 +1,49 @@
+-module(aggregate_wait).
+-export([hold/2, read/2, wrap/2, through/3, produce/4]).
+
+-record(wide, {n :: u32(), flag :: boolean()}).
+-record(compact, {n :: u8(), flag :: boolean()}).
+-layout(wide, native).
+-layout(compact, native).
+-type entry() :: #wide{} | #compact{}.
+-layout(entry/0, native).
+
+-type item() :: none | {some, {i32(), {u8(), boolean()}}}.
+
+-spec wait(u8()) -> u8().
+wait(X) -> receive ready -> 1 div X end.
+
+-spec hold(item(), u8()) -> item().
+hold(V, D) ->
+    _ = wait(D),
+    V.
+
+-spec read(item(), u8()) -> i32().
+read(V, D) ->
+    _ = wait(D),
+    case V of
+        none -> -1;
+        {some, {X, {_, true}}} -> X;
+        {some, {_, {Y, false}}} -> Y
+    end.
+
+-spec wrap(item(), u8()) -> {ok, item()} | {error, rejected}.
+wrap(V,D) ->
+    R=case V of none -> {error, rejected}; _ -> {ok, V} end,
+    _ = wait(D),
+    R.
+
+-spec through(boolean(), entry(), entry()) -> entry().
+through(B, X, Y) ->
+    {ok, C} = ebi_heap:alloc(X),
+    V = case B of true -> X; false -> Y end,
+    ok = ebi_heap:store(C, V),
+    ebi_heap:take(C).
+
+-spec produce(boolean(), u32(), u8(), boolean()) -> entry().
+produce(B, X, Y, Flag) ->
+    V = case B of
+        true -> #wide{n=X, flag=Flag};
+        false -> #compact{n=Y, flag=Flag}
+    end,
+    through(B, V, V).

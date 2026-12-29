@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <numeric>
 
 namespace ebi::aot {
 namespace {
@@ -58,31 +57,19 @@ Emitter::NumericLayout Emitter::numericLayout(const Ty& type, const Loc& loc) {
     unsigned admitted = numericFormats(type);
     unsigned width = admitted & mask(Binary64) ? 64 : 32;
     T* integerType{};
-    bool isSigned{};
+    std::optional<IntegerStorage> integers;
     if (admitted & mask(Integer)) {
-        // Size the common carrier using the hull. The actual membership
-        // test below still checks every interval, including interior gaps.
-        std::optional<mpz_class> low, high;
-        for (const auto& arm : type->args) {
-            if (!simpleInt(arm))
-                continue;
-            auto bits = storage(arm, loc)->getIntegerBitWidth();
-            mpz_class limit = mpz_class(1) << (bits - signedInt(arm));
-            auto lo = lower(arm).value_or(-limit);
-            auto hi = upper(arm).value_or(limit - 1);
-            if (!low || lo < *low)
-                low = lo;
-            if (!high || hi > *high)
-                high = hi;
-        }
-        auto domain = range(low, high);
-        isSigned = signedInt(domain);
-        integerType = storage(domain, loc);
-        width = std::max(width, integerType->getIntegerBitWidth());
+        Types arms;
+        for (const auto& arm : type->args)
+            if (integerDomain(arm))
+                arms.push_back(arm);
+        integers = integerStorage(ty(K::Union, {}, std::move(arms)), loc);
+        integerType = b.getIntNTy(integers->width);
+        width = std::max(width, integers->width);
     }
     auto* padding = llvm::ArrayType::get(b.getInt8Ty(), width / 8 - 1);
     auto* slot = llvm::StructType::get(context, {b.getIntNTy(width), b.getInt8Ty(), padding});
-    return {slot, integerType, isSigned, admitted};
+    return {slot, integerType, admitted, std::move(integers)};
 }
 
 void Emitter::describeNumeric(llvm::json::Object& info, const Ty& type, const Loc& loc) {
@@ -106,7 +93,7 @@ void Emitter::describeNumeric(llvm::json::Object& info, const Ty& type, const Lo
         if (format == Integer) {
             entry["kind"] = "integer";
             entry["bits"] = layout.integer->getIntegerBitWidth();
-            entry["signed"] = layout.isSigned;
+            entry["signed"] = layout.integers->isSigned;
         } else {
             entry["kind"] = format == Binary32 ? "binary32" : "binary64";
             entry["bits"] = format == Binary32 ? 32 : 64;
@@ -114,14 +101,6 @@ void Emitter::describeNumeric(llvm::json::Object& info, const Ty& type, const Lo
         alternatives.push_back(std::move(entry));
     }
     info["alternatives"] = std::move(alternatives);
-}
-
-V* Emitter::fitsNumeric(const Value& integer, const Ty& type, const Loc& loc) {
-    V* valid = b.getFalse();
-    for (const auto& arm : type->args)
-        if (simpleInt(arm))
-            valid = b.CreateOr(valid, fits(integer, arm, loc));
-    return valid;
 }
 
 Emitter::EncodedNumeric Emitter::encodeNumeric(const Value& value, const Ty& type, const Loc& loc) {
@@ -140,8 +119,9 @@ Emitter::EncodedNumeric Emitter::encodeNumeric(const Value& value, const Ty& typ
         auto* selected = b.CreateICmpEQ(tag, b.getInt8(format));
         V* raw;
         if (format == Integer) {
-            auto* valid = fitsNumeric(*field, type, loc);
-            require(b.CreateSelect(selected, valid, b.getTrue()), IntegerLimit);
+            auto* valid = fitsStorage(*field, *layout.integers, field->integerFacts);
+            if (valid != b.getTrue())
+                require(b.CreateSelect(selected, valid, b.getTrue()), IntegerLimit);
             raw = b.CreateIntCast(field->data, layout.integer, field->negative);
         } else {
             raw =
@@ -177,9 +157,10 @@ Value Emitter::unpackNumeric(const Ty& type, V* tag, V* bits, const Loc& loc, bo
             valid = b.CreateAnd(valid, b.CreateICmpEQ(bits, canonical));
         }
         if (format == Integer) {
-            Value field{Value::Int, raw, layout.isSigned};
+            Value field{Value::Int, raw, layout.integers->isSigned};
             if (validate)
-                valid = b.CreateAnd(valid, fitsNumeric(field, type, loc));
+                valid = b.CreateAnd(valid, fitsStorage(field, *layout.integers, {}));
+            field.integerFacts = layout.integers->members;
             result.fields.push_back(field);
         } else {
             T* fp = format == Binary32 ? b.getFloatTy() : b.getDoubleTy();
@@ -201,8 +182,8 @@ Value Emitter::unpackNumeric(const Ty& type, V* tag, V* bits, const Loc& loc, bo
 // At a join, retain each scalar's precision and use only PHIs. Encoding a
 // predecessor here would truncate wide expressions or add a failing edge
 // in the middle of merging the other bindings from that predecessor.
-Normal Emitter::mergeNumeric(const Values& values, const std::vector<Block*>& exits,
-                             const Ty& expected, const Loc& loc) {
+Normal Emitter::mergeNumeric(const Values& values, JoinEdges exits, const Ty& expected,
+                             const Loc& loc) {
     std::array<const Value*, formats.size()> examples{};
     for (const auto& value : values) {
         if (value.kind == Value::Numeric) {
@@ -228,6 +209,8 @@ Normal Emitter::mergeNumeric(const Values& values, const std::vector<Block*>& ex
             continue;
         Value zero{exemplar->kind, llvm::Constant::getNullValue(exemplar->data->getType()),
                    exemplar->negative};
+        if (zero.kind == Value::Int)
+            zero.integerFacts = ty(K::Bottom);
         Values column;
         for (const auto& value : values) {
             auto* field = fieldOf(value, format);
@@ -238,51 +221,47 @@ Normal Emitter::mergeNumeric(const Values& values, const std::vector<Block*>& ex
     return result;
 }
 
-// Disjoint tuples such as {value, i32()} and {value, f64()} have the
-// same pattern head. Keep their private ABI until observation. Only
-// matching indices reach the field PHIs, in the original tuple order.
-Value Emitter::numericTuple(const Value& value, std::vector<unsigned> choices, Block* failure,
-                            const Loc& loc) {
-    auto shape = variantShape(value.type);
-    if (!shape || shape->alternatives.size() != value.fields.size() || value.fields.empty())
-        reject(loc, "invalid tuple alternatives");
-    if (choices.empty()) {
-        choices.resize(value.fields.size());
-        std::iota(choices.begin(), choices.end(), 0);
-    }
-    const auto& first = shape->alternatives[choices.front()];
-    for (auto index : choices) {
-        const auto& arm = shape->alternatives[index];
-        if (!arm.tuple || arm.tag != first.tag || arm.fields.size() != first.fields.size() ||
-            !std::ranges::all_of(arm.fields, numericFormats))
-            reject(loc, "tuple observation needs a proven alternative");
-    }
-    if (!failure) {
-        failure = block("tuple.invalid");
-        failBlock(failure, b.getInt32(NoMatch));
-    }
-    auto* join = block("tuple.join");
-    auto* dispatch = b.CreateSwitch(value.data, failure, choices.size());
-    std::vector<Block*> exits;
-    for (auto index : choices) {
-        auto* edge = block("tuple.arm");
-        dispatch->addCase(b.getInt32(index), edge);
-        b.SetInsertPoint(edge);
-        b.CreateBr(join);
-        exits.push_back(edge);
-    }
-    b.SetInsertPoint(join);
-    Value tuple{Value::Aggregate, nullptr, false, nullptr, {}, {atomValue(first.tag)}};
-    for (size_t i = 0; i < first.fields.size(); ++i) {
-        Values column;
-        Types domains;
-        for (auto index : choices) {
-            column.push_back(value.fields[index].fields.at(i + 1));
-            domains.push_back(shape->alternatives[index].fields[i]);
+// Classifying a disjoint constructor is a pure observation. The active
+// format and the integer domain jointly determine its membership.
+V* Emitter::numericMember(const Value& value, const Ty& type, const Loc& loc) {
+    const auto admitted = numericFormats(type);
+    V* test = nullptr;
+    for (const auto& field : value.fields) {
+        auto format = formatOf(field);
+        if (!(admitted & mask(format)))
+            continue;
+        auto* selected = b.CreateICmpEQ(value.data, b.getInt8(format));
+        if (format == Integer) {
+            auto domain = integerDomain(type) ? integerStorage(type, loc)
+                                              : *numericLayout(type, loc).integers;
+            auto* valid = fitsStorage(field, domain, field.integerFacts);
+            if (valid != b.getTrue())
+                selected = b.CreateAnd(selected, valid);
         }
-        tuple.fields.push_back(mergeValues(column, exits, unionOf(std::move(domains)), loc));
+        test = test ? b.CreateOr(test, selected) : selected;
     }
-    return tuple;
+    return test ? test : b.getFalse();
+}
+
+// Restrict an initialized column on a path where the selected constructor
+// establishes its format. Preserve each surviving format exactly.
+Value Emitter::numericColumn(Value value, const Ty& type, const Loc& loc) {
+    const auto admitted = numericFormats(type);
+    std::erase_if(value.fields,
+                  [&](const Value& field) { return !(admitted & mask(formatOf(field))); });
+    if (value.fields.empty())
+        reject(loc, "no matching numeric representation for " + show(type));
+    for (auto& field : value.fields) {
+        if (field.kind == Value::Int && field.integerFacts)
+            field.integerFacts = meet(field.integerFacts, type);
+    }
+    if (value.fields.size() == 1) {
+        auto scalar = std::move(value.fields.front());
+        scalar.logical = type;
+        return scalar;
+    }
+    value.logical = type;
+    return value;
 }
 
 Value Emitter::narrowNumeric(Value value, const Ty& type, const Loc& loc) {
@@ -291,21 +270,21 @@ Value Emitter::narrowNumeric(Value value, const Ty& type, const Loc& loc) {
         return value;
     // A guard can discard a kind. Only a checked conversion can change
     // the precision of a surviving alternative.
-    auto removed = std::erase_if(
-        value.fields, [&](const Value& field) { return !(admitted & mask(formatOf(field))); });
-    if (removed) {
-        if (value.fields.empty())
-            reject(loc, "no matching numeric representation for " + show(type));
-        V* activeTag = b.getFalse();
-        for (const auto& field : value.fields)
-            activeTag =
-                b.CreateOr(activeTag, b.CreateICmpEQ(value.data, b.getInt8(formatOf(field))));
-        require(activeTag, BadArgument);
-        if (value.fields.size() == 1) {
-            auto field = value.fields.front();
-            field.logical = type;
-            return field;
+    if (std::ranges::any_of(value.fields, [&](const Value& field) {
+            return !(admitted & mask(formatOf(field)));
+        })) {
+        V* activeTag = nullptr;
+        for (const auto& field : value.fields) {
+            auto format = formatOf(field);
+            if (!(admitted & mask(format)))
+                continue;
+            auto* test = b.CreateICmpEQ(value.data, b.getInt8(format));
+            activeTag = activeTag ? b.CreateOr(activeTag, test) : test;
         }
+        if (!activeTag)
+            reject(loc, "no matching numeric representation for " + show(type));
+        require(activeTag, BadArgument);
+        return numericColumn(std::move(value), type, loc);
     }
     value.logical = type;
     return value;

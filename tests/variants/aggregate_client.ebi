@@ -1,0 +1,48 @@
+-module(aggregate_client).
+-export([take/1, flip/1, split/1, project/1, observe/1, any/1, head/1,
+         enum/1, bool/1, wrap/1, status_tag/1, reorder/1]).
+
+-type refined() :: {v, 0} | {v, 1..255} | none.
+-type nested() :: {v, {a, u8()}} | {v, {b, u16()}}.
+-type two() :: {a, i32()} | {b, u8()}.
+-type response() :: {ok, u8()} | {error, a} | {error, b}.
+-type packet() :: none | {some, {u8(), {i32(), boolean()}}}.
+
+-spec take(refined()) -> u16().
+take(X) -> aggregate_peer:take(X).
+
+-spec flip(refined()) -> none | {v, 1..255} | {v, 0}.
+flip(X) -> aggregate_peer:relay(X).
+
+-spec split(nested()) -> u16().
+split({v, Y}) -> case Y of {a, N} -> N; {b, N} -> N end.
+
+-spec project(nested()) -> u16().
+project(V) -> case element(2, V) of {a, N} -> N; {b, N} -> N end.
+
+-spec observe(two()) -> i32().
+observe({K, N}) -> case K of a -> N; b -> 42 end.
+
+-spec any(two()) -> i32().
+any({_, N}) -> N.
+
+-spec head({a, i32()} | {b, none}) -> a | b.
+head(V) -> element(1, V).
+
+-spec enum(a | b | c) -> a | b | c.
+enum(X) -> aggregate_peer:shuffle(X).
+
+-spec bool(boolean()) -> a | false | true.
+bool(X) -> choose(X).
+
+-spec choose(a | false | true) -> a | false | true.
+choose(X) -> X.
+
+-spec wrap(response()) -> {stored, response()}.
+wrap(X) -> {stored, aggregate_peer:response(X)}.
+
+-spec status_tag(response()) -> ok | error.
+status_tag(X) -> element(1, aggregate_peer:response(X)).
+
+-spec reorder(packet()) -> packet().
+reorder(X) -> aggregate_peer:relay(aggregate_peer:reorder(X)).

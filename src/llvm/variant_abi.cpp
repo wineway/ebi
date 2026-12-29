@@ -25,7 +25,7 @@ V* slotCast(llvm::IRBuilder<>& b, V* value, T* destination) {
 
 // A bare atom has no fields to preserve. Reserve zero only if the other
 // alternative has one byte whose checked domain excludes zero.
-std::optional<unsigned> zeroAlternative(const VariantShape& shape) {
+std::optional<unsigned> zeroAlternative(const VariantShape& shape, const Loc& loc) {
     if (shape.alternatives.size() != 2)
         return {};
     for (unsigned i : {0u, 1u}) {
@@ -33,8 +33,10 @@ std::optional<unsigned> zeroAlternative(const VariantShape& shape) {
         if (shape.alternatives[i].tuple || !other.tuple || other.fields.size() != 1)
             continue;
         const auto& field = other.fields.front();
-        auto lo = lower(field), hi = upper(field);
-        if (lo && hi && *lo >= 1 && *lo <= *hi && *hi <= 255)
+        if (!integerDomain(field))
+            continue;
+        auto domain = integerStorage(field, loc);
+        if (domain.width == 8 && !subtype(integer(0), domain.members))
             return i;
     }
     return {};
@@ -61,7 +63,7 @@ std::optional<VariantLayout> Emitter::variantLayout(const Ty& type, const Loc& l
     for (const auto& alternative : layout.shape.alternatives) {
         std::vector<T*> fields;
         for (const auto& field : alternative.fields) {
-            if (!simpleInt(field) && field->kind != K::Float && !booleanType(field) &&
+            if (!integerDomain(field) && field->kind != K::Float && !booleanType(field) &&
                 field->kind != K::Literal)
                 return {};
             fields.push_back(storage(field, loc));
@@ -82,7 +84,7 @@ std::optional<VariantLayout> Emitter::variantLayout(const Ty& type, const Loc& l
                     std::max(slots[i]->getScalarSizeInBits(), field->getScalarSizeInBits()));
         }
     }
-    layout.zeroArm = zeroAlternative(layout.shape);
+    layout.zeroArm = zeroAlternative(layout.shape, loc);
     auto n = layout.shape.alternatives.size();
     if (n > 1 && !layout.zeroArm) {
         layout.discriminant = slots.size();
@@ -97,11 +99,16 @@ V* Emitter::packVariant(const Value& value, const VariantLayout& layout, const L
     // compares every union arm and field in order. A subtype check here
     // could silently swap discriminants or change the zero encoding.
     if (value.kind == Value::Variant && value.physical &&
-        value.physical->getType() == layout.storage && equal(value.type, layout.type))
+        value.physical->getType() == layout.storage && sameNativeType(value.type, layout.type))
         return value.physical;
     ++variantPacks;
     auto logical = asVariant(value, layout.type, loc);
     const auto& alternatives = layout.shape.alternatives;
+    if (layout.discriminant && layout.storage->isIntegerTy()) {
+        // No physical payload slots. Only the checked ordinal crosses.
+        require(b.CreateICmpULT(logical.data, b.getInt32(alternatives.size())), NoMatch);
+        return b.CreateZExtOrTrunc(logical.data, layout.storage);
+    }
     auto encode = [&](unsigned index) -> V* {
         // Every physical slot has a defined value, even on a no-payload
         // path. Only the active path may check and convert logical fields.
@@ -171,7 +178,7 @@ Value Emitter::unpackVariant(V* physical, const VariantLayout& layout, const Loc
             logical.fields.push_back(tag);
             continue;
         }
-        auto type = layout.type->kind == K::Union ? layout.type->args.at(i) : layout.type;
+        auto type = variantArm(layout.type, i);
         Value tuple{Value::Aggregate, nullptr, false, nullptr, type, {tag}};
         auto* activeArm = b.CreateICmpEQ(index, b.getInt32(i));
         for (unsigned j = 0; j < arm.fields.size(); ++j) {

@@ -382,7 +382,7 @@ def execute(host, tools, src, name, level, *options):
         args = [host.ebi, "build", src / f"{module}.ebi", *FLAGS, f"-O{level}", *options, "-o", out]
         if module == VALUES and not modes["layout"]:
             error = host.run(*args, error="E_LLVM_UNSUPPORTED")
-            check("bind_option.ebi:" in error and "requires a scalar or {ok, T} | {error, Reason}" in error,
+            check("bind_option.ebi:" in error and "private tagged layout disabled for none | {ok, ebi:i32()}" in error,
                   error)
             (out / "legacy.txt").write_text(error)
             report[module] = {"diagnostic_only": error.strip()}

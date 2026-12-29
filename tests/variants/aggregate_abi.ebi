@@ -1,0 +1,246 @@
+-module(aggregate_abi).
+-export([round/1, make/3, bounce/3, read/1, discard/1, nested/1, mixed/1, unwrap/2,
+         joined/3, direct/1, bindings/3, caught/2, turn/2, tiny/1, unit/1, arity/1,
+         create/2, reason/2, pass/1, read_input/1, box/1, finite/1, real/1,
+         event/3, record/3, record_branch/3, parity/2, rotate/3,
+         many_ok/1, coalesce/1, empty/1, empty_read/1, number/1,
+         narrow/1, record_status/1, pick_status/3, shared/2, pick_pair/3,
+         pick_width/3, read_width/1, reverse_width/1, read_pair/1, join_reason/3, as_bool/2, merge_input/2]).
+
+-record(left, {a :: u32()}).
+-record(right, {a :: u32()}).
+-record(byte_row, {a :: u8()}).
+-layout(left, native).
+-layout(right, native).
+-layout(byte_row, native).
+-type pair() :: #left{} | #right{}.
+-layout(pair/0, native).
+-type widths() :: #left{} | #byte_row{}.
+
+-record(ok, {value :: u16()}).
+-layout(ok, native).
+-type event_status() :: #ok{} | {error, boolean()}.
+-type wide() :: off | {a, u8()} | {b, u8()}.
+-type small() :: off | {a, 1..255} | {b, 1..255}.
+-record(row, {key :: u16(), payload :: {i32(), u8()}}).
+-layout(row, native).
+-type event() :: none | #row{} | {outer, #row{}}.
+-layout(event/0, native).
+-type option(A) :: none | {some, A}.
+-type tiny() :: option(u8()).
+-type item() :: none | {some, {i32(), {u8(), boolean()}}} | {more, tiny(), -4..-1 | 1..9}.
+-type numeric() :: option(1..5 | 7..10 | f64()).
+-type result(A) :: {ok, A} | {error, bad}.
+-type response() :: {ok, u32()} | {error, boolean()}.
+-type heads() :: v | {v} | {v, u8()} | {v, {u8(), boolean()}, i32()}.
+
+-spec relay(A) -> A.
+relay(X) -> X.
+
+-spec round(item()) -> item().
+round(X) -> relay(X).
+
+-spec make(u8(), i32(), u8()) -> item().
+make(0, _, _) -> none;
+make(1, X, Y) -> {some, {X, {Y, X > 0}}};
+make(2, _, _) -> {more, none, -4};
+make(_, _, Y) -> {more, {some, Y}, 1}.
+
+-spec bounce(u8(), i32(), u8()) -> item().
+bounce(F, X, Y) -> round(make(F, X, Y)).
+
+-spec read(item()) -> i32().
+read(none) -> 0;
+read({some, {X, {_, true}}}) -> X;
+read({some, {_, {Y, false}}}) -> Y;
+read({more, none, K}) -> K;
+read({more, {some, Z}, _}) -> Z.
+
+-spec discard(item()) -> u8().
+discard(_) -> 37.
+
+-spec nested({u8(), {i32(), tiny()}}) -> {u8(), {i32(), tiny()}}.
+nested(X) -> relay(X).
+
+-spec mixed(item()) -> result(item()).
+mixed(none) -> {error, bad};
+mixed(X) -> {ok, X}.
+
+-spec unwrap(item(), item()) -> item().
+unwrap(X, D) ->
+    case mixed(X) of {ok, V} -> V; {error, bad} -> D end.
+
+-spec joined(u8(), i32(), u8()) -> item().
+joined(F, X, Y) ->
+    V = case F of
+        0 -> none;
+        1 -> {some, {X, {Y, X > 0}}};
+        2 -> {more, none, -4};
+        _ -> {more, {some, Y}, 1}
+    end,
+    round(V).
+
+-spec direct(i32()) -> i32().
+direct(X) ->
+    V = case X of 11 -> none; 44 -> {ok, -3}; 55 -> {ok, 22}; _ -> {ok, X} end,
+    case V of none -> 0; {ok, Y} -> Y end.
+
+-spec bindings(boolean(), item(), item()) -> {item(), item()}.
+bindings(B, X, Y) ->
+    U = if B -> V = X, Y; true -> V = Y, X end,
+    {V, U}.
+
+-spec caught(u8(), item()) -> item().
+caught(X, D) ->
+    V = try {some, {7 div X, {X, true}}} catch error:badarith -> D after ok end,
+    round(V).
+
+-spec turn(u32(), item()) -> item().
+turn(0, X) -> X;
+turn(N, X) -> turn(N-1, X).
+
+-spec tiny(tiny()) -> tiny().
+tiny(X) -> relay(X).
+
+-spec unit({{}, {u8(), {}}}) -> {{}, {u8(), {}}}.
+unit(X) -> relay(X).
+
+-spec arity(heads()) -> i32().
+arity(v) -> -1;
+arity({v}) -> -2;
+arity({v, X}) -> X;
+arity({v, {X, true}, _}) -> X;
+arity({v, {_, false}, Y}) -> Y.
+
+-spec create(u8(), boolean()) -> response().
+create(0, B) -> {error, B};
+create(X, _) -> {ok, X}.
+
+-spec reason(u8(), boolean()) -> u32().
+reason(X, B) ->
+    case create(X, B) of {ok, Y} -> Y; {error, false} -> 42; {error, true} -> 43 end.
+
+-spec pass(response()) -> response().
+pass(R) -> R.
+
+-spec read_input(response()) -> u32().
+read_input(R) ->
+    case R of {ok, X} -> X; {error, false} -> 10; {error, true} -> 20 end.
+
+-spec box(response()) -> {stored, response()}.
+box(R) -> {stored, relay(R)}.
+
+-spec finite(option(f64())) -> u8().
+finite(_) -> 99.
+
+-spec real(option(f64())) -> option(f64()).
+real(X) -> relay(X).
+
+-spec event(boolean(), event(), event()) -> event().
+event(B, X, Y) ->
+    V = case B of true -> X; false -> Y end,
+    relay(V).
+
+-spec record(boolean(), #row{}, #row{}) -> #row{}.
+record(B, X, Y) ->
+    V = case B of true -> X; false -> Y end,
+    relay(V).
+
+-spec record_branch(boolean(), #row{}, #row{}) -> event().
+record_branch(B, X, Y) ->
+    V = case B of true -> X; false -> {outer, Y} end,
+    event(B, V, V).
+
+-spec parity(u32(), item()) -> item().
+parity(N, X) -> even(N, X).
+
+-spec even(u32(), item()) -> item().
+even(0, X) -> X;
+even(N, X) -> odd(N-1, X).
+
+-spec odd(u32(), item()) -> item().
+odd(0, _) -> none;
+odd(N, X) -> even(N-1, X).
+
+-spec rotate(u32(), item(), item()) -> item().
+rotate(0, X, _) -> X;
+rotate(N, X, Y) -> rotate(N-1, Y, X).
+
+-spec many_ok(u8()) -> {ok, 0} | {ok, 1..255} | {error, bad}.
+many_ok(X) ->
+    V = case X of 0 -> {ok, 0}; 1 -> {error, bad}; _ -> {ok, X} end,
+    V.
+
+-spec coalesce(u8()) -> result({u8(), u8()}).
+coalesce(X) ->
+    V = case X of 0 -> {ok, {0, 1}}; 1 -> {error, bad}; _ -> {ok, {1, X}} end,
+    V.
+
+-spec empty(boolean()) -> result({yes}).
+empty(true) -> {ok, {yes}};
+empty(false) -> {error, bad}.
+
+-spec empty_read(boolean()) -> u8().
+empty_read(B) ->
+    case empty(B) of {ok, {yes}} -> 1; {error, bad} -> 2 end.
+
+-spec number(numeric()) -> numeric().
+number(X) -> relay(X).
+
+-spec narrow(wide()) -> small().
+narrow(X) ->
+    case X of
+        {a, 0} -> off;
+        {b, 0} -> off;
+        _ -> forward(X)
+    end.
+
+-spec forward(small()) -> small().
+forward(X) -> X.
+
+-spec record_status(event_status()) -> event_status().
+record_status(X) -> X.
+
+-spec pick_status(boolean(), #ok{}, boolean()) -> event_status().
+pick_status(B, X, Y) ->
+    V = case B of true -> X; false -> {error, Y} end,
+    record_status(V).
+
+-spec shared(boolean(), u32()) -> boolean().
+shared(B, A) ->
+    X = case B of true -> #left{a=A}; false -> #right{a=A} end,
+    element(2, X) =:= A.
+
+-spec pick_pair(boolean(), u32(), u32()) -> pair().
+pick_pair(B, A, D) ->
+    X = case B of true -> #left{a=A}; false -> #right{a=D} end,
+    relay(X).
+
+-spec read_pair(pair()) -> u32().
+read_pair(V) -> element(2, V).
+
+-spec pick_width(boolean(), u32(), u8()) -> widths().
+pick_width(B, X, Y) ->
+    V = case B of true -> #left{a=X}; false -> #byte_row{a=Y} end,
+    V.
+
+-spec read_width(widths()) -> u32().
+read_width(V) -> element(2, V).
+
+-spec reverse_width(widths()) -> #byte_row{} | #left{}.
+reverse_width(V) -> V.
+
+-spec join_reason(u8(), boolean(), boolean()) -> {stored, response()}.
+join_reason(X, B, K) ->
+    R = case K of true -> create(X,B); false -> {error,B} end,
+    {stored, R}.
+
+-spec as_bool(missing | true | false, boolean()) -> boolean().
+as_bool(X, B) ->
+    V = case X of missing -> B; _ -> X end,
+    V.
+
+-spec merge_input(response(), boolean()) -> response().
+merge_input(R, B) ->
+    V = case B of true -> R; false -> create(0,B) end,
+    V.

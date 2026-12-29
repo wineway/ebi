@@ -40,8 +40,6 @@ test(B,A) -> """
     for reason, body in (
             ("incompatible scalar selection",
              "X=case B of true -> A; false -> false end, is_integer(X)"),
-            ("selection has different native record layouts",
-             "X=case B of true -> #left{a=A}; false -> #right{a=A} end, element(2,X) =:= A"),
             ("selection retains a branch-local resource",
              "C=case B of true -> {ok,T}=ebi_heap:alloc(A), T; "
              "false -> {ok,U}=ebi_heap:alloc(A), U end, ebi_heap:take(C) =:= A"),
@@ -54,6 +52,15 @@ test(B,A) -> """
         source.write_text(header + body + ".\n")
         run(EBI, "build", source, "--backend", "llvm", "-o", root / "unsupported",
             reject="E_LLVM_UNSUPPORTED: llvm/linux-x86_64 " + reason)
+
+    # Distinct tags can be projected after a join. They cannot be
+    # substituted for one another in a cell of a single record type.
+    source.write_text(header + """{ok,C}=ebi_heap:alloc(#left{a=A}),
+    X=case B of true -> #left{a=A}; false -> #right{a=A} end,
+    ok=ebi_heap:store(C,X), ok=ebi_heap:free(C), true.
+""")
+    run(EBI, "build", source, "-o", root / "unsupported",
+        reject="E_HEAP_STORAGE: record does not have the declared cell layout")
 
 
 def selections(level):

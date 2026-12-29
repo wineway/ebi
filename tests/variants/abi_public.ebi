@@ -1,7 +1,7 @@
 -module(abi_public).
 -export([choose/2]).
 
-%% A private representation must never become an external calling convention.
+%% Publish the selected payload using the public constructor ordinals.
 -spec choose(ebi:u8(), ebi:u8()) -> none | {ok, ebi:u8()}.
 choose(0, _) -> none;
 choose(_, B) -> {ok, B}.

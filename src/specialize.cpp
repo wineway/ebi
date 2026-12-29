@@ -1,6 +1,7 @@
 #include "ebi/specialize.hpp"
 #include "ebi/checker.hpp"
 #include "ebi/generic_resources.hpp"
+#include "ebi/layout.hpp"
 #include "ebi/tuple_expansion.hpp"
 
 #include <algorithm>
@@ -68,8 +69,10 @@ bool closed(const Ty& type) {
 }
 
 bool needsDependentInstantiation(const Signature& sig) {
-    return std::ranges::any_of(sig.inputs, dependent) || dependent(sig.output) ||
-           !sig.constructors.empty();
+    auto needs = [&](const Ty& type) {
+        return requiresIndexEvidence(type, sig.loc);
+    };
+    return std::ranges::any_of(sig.inputs, needs) || needs(sig.output) || !sig.constructors.empty();
 }
 
 void validate(Program& program, Function& f, SpecializationRequest& request) {
@@ -104,7 +107,8 @@ void validate(Program& program, Function& f, SpecializationRequest& request) {
         } catch (const Error& error) {
             invalid(binding.loc, f, error.what());
         }
-        if (!closed(binding.type) || dependent(binding.type) || ghost(binding.type))
+        if (!closed(binding.type) || requiresIndexEvidence(binding.type, binding.loc) ||
+            ghost(binding.type))
             invalid(binding.loc, f, "expected a concrete runtime type for " + binding.name);
         bindings.emplace(binding.name, binding.type);
     }
@@ -258,8 +262,8 @@ void Checker::automaticInstance(const Node& call, const Signature& sig, const Su
         if (it == types.end())
             continue;
         const auto& t = it->second;
-        if (!closed(t) || dependent(t) || t->kind == K::Bottom || t->kind == K::Any ||
-            contains(t, K::Fun))
+        if (!closed(t) || requiresIndexEvidence(t, call->loc) || t->kind == K::Bottom ||
+            t->kind == K::Any || contains(t, K::Fun))
             continue;
         concrete.emplace(name, t);
     }

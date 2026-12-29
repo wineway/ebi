@@ -31,17 +31,31 @@ Ty layoutLength(const Ty& t) {
     return n;
 }
 
-Ty layoutExtents(const Ty& type) {
-    if (!contains(type, K::Calc))
+Ty layoutType(const Ty& type, LayoutView view) {
+    if (!contains(type, K::Calc) && (view == LayoutView::Declared || !contains(type, K::Union)))
         return type;
-    // Substitution deliberately retains arithmetic in proof obligations.
-    // Use a separate view for physical types, reducing only closed lengths.
-    auto visit = [](auto&& self, const Ty& t) -> Ty {
+    // Raw substitutions remain intact for proof replay, contracts and
+    // specialization. A type argument can itself be a union. Only adjacent
+    // structural layers share an ordinal space. Do not use unionOf here:
+    // even duplicate alternatives must reach the normal overlap checks.
+    auto visit = [](this auto&& self, const Ty& t, bool runtime) -> Ty {
         if (!t || t->args.empty())
             return t;
-        Types args = t->args;
-        for (auto& arg : args)
-            arg = self(self, arg);
+        bool values =
+            runtime && (t->kind == K::Union || t->kind == K::Product || t->kind == K::Fun);
+        auto structural = [](const Ty& u) {
+            return u && u->kind == K::Union && !u->layout && u->usageLimit == UsageLimit::None &&
+                   !u->args.empty();
+        };
+        Types args;
+        args.reserve(t->args.size());
+        for (const auto& field : t->args) {
+            auto arg = self(field, values);
+            if (values && structural(t) && structural(arg))
+                args.insert(args.end(), arg->args.begin(), arg->args.end());
+            else
+                args.push_back(std::move(arg));
+        }
         if (arrayContainer(t) && args.size() == 2 && args.front()->kind == K::Calc) {
             auto length = layoutLength(args.front());
             if (length->kind == K::Integer)
@@ -49,10 +63,10 @@ Ty layoutExtents(const Ty& type) {
         }
         return withArgs(t, std::move(args));
     };
-    return visit(visit, type);
+    return visit(type, view == LayoutView::Runtime);
 }
 
-Types layoutAlternatives(const Ty& t, const Loc& use) {
+Types layoutAlternatives(const Ty& t, const Loc& use, LayoutView view) {
     if (t->kind == K::Union)
         return t->args;
     if (t->kind != K::Adt || !t->layout || t->layout->constructors.empty() ||
@@ -63,8 +77,26 @@ Types layoutAlternatives(const Ty& t, const Loc& use) {
         fields.emplace(t->layout->parameters[i], t->args[i]);
     Types arms;
     for (const auto& ctor : t->layout->constructors)
-        arms.push_back(layoutExtents(substitute(ctor, fields)));
+        arms.push_back(layoutType(substitute(ctor, fields), view));
     return arms;
+}
+
+// A nominal inductive is marked dependent even without any indices.
+// Only the declaration resolver can establish a finite constructor set.
+// Check its full instantiation, including parameters absent from fields.
+bool requiresIndexEvidence(const Ty& type, const Loc& loc) {
+    auto unresolved = [&](const Ty& child) {
+        return requiresIndexEvidence(child, loc);
+    };
+    if (type->kind == K::Adt) {
+        if (!type->layout || type->layout->constructors.empty() ||
+            std::ranges::any_of(type->args, unresolved))
+            return true;
+        return std::ranges::any_of(layoutAlternatives(type, loc), unresolved);
+    }
+    if (type->kind == K::Product || type->kind == K::Union)
+        return std::ranges::any_of(type->args, unresolved);
+    return dependent(type);
 }
 
 Ty layoutBranch(const Ty& arm) {
@@ -81,6 +113,36 @@ mpz_class roundUp(const mpz_class& n, unsigned alignment) {
     return ((n + alignment - 1) / alignment) * alignment;
 }
 
+} // namespace
+
+Layout productLayout(const std::vector<std::pair<std::string, Layout>>& fields, bool packed) {
+    Layout result;
+    for (const auto& [name, field] : fields) {
+        unsigned alignment = packed ? 1 : field.alignment;
+        result.size = roundUp(result.size, alignment);
+        result.offsets.emplace_back(name, result.size);
+        result.size += field.size;
+        result.alignment = std::max(result.alignment, alignment);
+    }
+    result.size = roundUp(result.size, result.alignment);
+    return result;
+}
+
+Layout sumLayout(const std::vector<Layout>& arms, bool packed) {
+    mpz_class payload = 0;
+    unsigned alignment = 1;
+    for (const auto& arm : arms) {
+        payload = std::max(payload, arm.size);
+        if (!packed)
+            alignment = std::max(alignment, arm.alignment);
+    }
+    unsigned bytes = runtime::tagBytes(arms.size());
+    auto start = roundUp(bytes, alignment);
+    alignment = std::max(packed ? 1u : bytes, alignment);
+    return {roundUp(start + payload, alignment), alignment, {{"tag", 0}, {"payload", start}}};
+}
+
+namespace {
 class Solver {
     const LayoutAbi& abi;
     const Loc& use;
@@ -91,7 +153,7 @@ class Solver {
 
     Layout aggregate(const Ty& t) const {
         const auto mode = t->layout ? t->layout->mode : "native";
-        Layout result;
+        std::vector<std::pair<std::string, Layout>> fields;
         size_t physical{};
         bool record = t->name.starts_with('#');
         if (record && (!t->layout || t->layout->fieldNames.size() + 1 != t->args.size() ||
@@ -101,26 +163,21 @@ class Solver {
         // in the declared native entity.
         for (size_t i = record ? 1 : 0; i < t->args.size(); ++i) {
             auto field = solve(record ? t->layout->fieldStorage[i - 1] : t->args[i]);
-            unsigned alignment = mode == "packed" ? 1 : field.alignment;
-            result.size = roundUp(result.size, alignment);
-            std::string name = record ? t->layout->fieldNames[i - 1] : std::to_string(i + 1);
-            result.offsets.emplace_back(name, result.size);
-            result.size += field.size;
-            result.alignment = std::max(result.alignment, alignment);
+            auto name = record ? t->layout->fieldNames[i - 1] : std::to_string(i + 1);
+            fields.emplace_back(std::move(name), field);
             if (field.size != 0)
                 ++physical;
         }
         if (mode == "transparent" && physical != 1)
             reject(t, "transparent layout requires exactly one storage field");
-        return result;
+        return productLayout(fields, mode == "packed");
     }
 
     Layout variant(const Ty& t) const {
         if (t->layout && (t->layout->mode == "transparent" || t->layout->mode == "c"))
             reject(t, "tagged alternatives require an explicit native tag");
         std::set<std::string> tags;
-        mpz_class payload = 0;
-        unsigned alignment = 1;
+        std::vector<Layout> arms;
         bool packed = t->layout && t->layout->mode == "packed";
         for (auto& branch : t->args) {
             auto arm = taggedAlternative(branch);
@@ -129,16 +186,9 @@ class Solver {
             auto data = layoutBranch(branch);
             if (packed && !data->layout)
                 data = withLayout(data, t->layout);
-            auto layout = solve(data);
-            payload = std::max(payload, layout.size);
-            if (!packed)
-                alignment = std::max(alignment, layout.alignment);
+            arms.push_back(solve(data));
         }
-        unsigned bytes = runtime::tagBytes(tags.size());
-        auto start = roundUp(bytes, alignment);
-        unsigned tagAlignment = packed ? 1 : bytes;
-        return {
-            start + payload, std::max(tagAlignment, alignment), {{"tag", 0}, {"payload", start}}};
+        return sumLayout(arms, packed);
     }
 
     Layout solve(const Ty& t) const {

@@ -25,6 +25,13 @@ foreach(suite backend drops heap_updates maybe_names update_contracts initializa
 endforeach()
 ebi_test(llvm_exception_values llvm_exception_values.py "${EBI_OBJDUMP}")
 ebi_test(llvm_numeric_union llvm_numeric_union.py)
+ebi_test(llvm_integer_domains llvm_integer_domains.py "${EBI_OBJDUMP}")
+set(aggregate_host)
+if(EBI_ENABLE_RUNTIME)
+    set(aggregate_host "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
+        "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")
+endif()
+ebi_test(llvm_aggregates llvm_aggregates.py "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}" ${aggregate_host})
 set(publication_probe)
 if(EBI_ENABLE_RUNTIME)
     set(publication_probe "$<TARGET_FILE:test_llvm_probe>")
@@ -285,7 +292,7 @@ if(EBI_ENABLE_RUNTIME)
     # These checks inspect local artifacts only. Avoid remote symbol lookups.
     set_tests_properties(llvm_cells llvm_updates PROPERTIES TIMEOUT 180)
     set_tests_properties(llvm_resources PROPERTIES TIMEOUT 240)
-    set_property(TEST llvm_cells llvm_updates llvm_resources llvm_stack stack_measurement
+    set_property(TEST llvm_cells llvm_updates llvm_resources llvm_stack stack_measurement stack_calls
         APPEND PROPERTY ENVIRONMENT "DEBUGINFOD_URLS=")
     ebi_test(native_library native_library.py "${CMAKE_CXX_COMPILER}" "$<TARGET_FILE:ebi_runtime>"
         "${EBI_SANITIZE}" "${CMAKE_EXE_LINKER_FLAGS}")

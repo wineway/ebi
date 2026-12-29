@@ -241,6 +241,9 @@ def scalars():
     yield "integer()", str(-(2**127)), -(2**127)
     yield "non_neg_integer()", str(2**127 - 1), 2**127 - 1
     yield "-7..3", "-3", -3
+    yield "1..127 | -128..-3", "-128", -128
+    yield "0..10 | 12..255", "255", 255
+    yield f"1 | {2**128 - 1}", str(2**128 - 1), 2**128 - 1
     yield "boolean()", "true", True
     yield "boolean()", "false", False
     yield "'Ready Now'", "'Ready Now'", "Ready Now"

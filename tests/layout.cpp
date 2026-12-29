@@ -94,6 +94,46 @@ void compareAliases(const fs::path& dir) {
            "packing lost while expanding an alias");
 }
 
+void constructorLayouts() {
+    // Exercise the full ordinal boundaries without compiling a 65k-arm
+    // program. The last arm contributes the maximum payload size.
+    for (auto [count, bytes] : {std::pair{256, 1u}, {257, 2u}, {65536, 2u}, {65537, 4u}}) {
+        std::vector<Layout> arms(count);
+        arms.back() = {1, 1};
+        auto layout = sumLayout(arms);
+        expect(layout.alignment == bytes && layout.offsets.at(1).second == bytes &&
+                   layout.size == 2 * bytes,
+               "ordinal width or trailing padding");
+        arms.back() = {16, 16};
+        layout = sumLayout(arms);
+        expect(layout.alignment == 16 && layout.offsets.at(1).second == 16 && layout.size == 32,
+               "payload alignment");
+        auto packed = sumLayout(arms, true);
+        expect(packed.alignment == 1 && packed.offsets.at(1).second == bytes &&
+                   packed.size == bytes + 16,
+               "packed sum");
+    }
+
+    auto inner = ty(K::Union, {}, {atom("a"), atom("b")});
+    auto outer = [&](Ty field) {
+        return ty(K::Union, {}, {field, atom("a")});
+    };
+    auto nested = outer(inner);
+    expect(layoutType(nested, LayoutView::Declared) == nested, "declared contract changed");
+    auto view = layoutType(nested, LayoutView::Runtime);
+    expect(view->args == Types{inner->args[0], inner->args[1], nested->args[1]},
+           "instantiating a union reordered or dropped alternatives");
+    auto explicitLayout = outer(withLayout(inner, std::make_shared<const LayoutSpec>()));
+    expect(layoutType(explicitLayout, LayoutView::Runtime) == explicitLayout,
+           "lost an explicit layout");
+    auto restricted = outer(restrictUsage(inner, UsageLimit::NoCopyOrSend));
+    view = layoutType(restricted, LayoutView::Runtime);
+    expect(view->args[0]->usageLimit == UsageLimit::NoCopyOrSend &&
+               view->args[1]->usageLimit == UsageLimit::NoCopyOrSend &&
+               view->args[2]->usageLimit == UsageLimit::None,
+           "lost a usage limit");
+}
+
 void compareProofs(const fs::path& dir) {
     auto path = dir / "proofs.ebi";
     auto compileProof = [&](const std::string& rhs) {
@@ -132,6 +172,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     expect(argc == 2, "expected the configured C++ compiler");
+    constructorLayouts();
     compareAliases(tmp.path());
     for (auto& target : {x86, s390}) {
         compareC(argv[1], target, tmp.path());

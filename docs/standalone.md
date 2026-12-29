@@ -20,7 +20,7 @@ Use the runtime archive built with this exact compiler. With an installed toolch
 
 ### Reading the output
 
-The first source module supplies the entry point. Supply all modules of the checked batch in the same order when replaying it. `main/0` must be public through `-export`. Its result can be a machine integer through 128 bits, a representable integer range, `integer()`, a finite `f32()` or `f64()`, a boolean or a single literal atom. The launcher uses the slot width and calling convention of that entry. It reads the result only when the status is zero.
+The first source module supplies the entry point. Supply all modules of the checked batch in the same order when replaying it. `main/0` must be public through `-export`. Its result can be a machine integer through 128 bits, a representable [integer domain](../spec/11-runtime-interop.md#integer-domain-abi) including disjoint intervals, `integer()`, a finite `f32()` or `f64()`, a boolean or a single literal atom. The launcher uses the slot width and calling convention of that entry. It reads the result only when the status is zero.
 
 | Exit code | Meaning |
 |---|---|

@@ -22,7 +22,7 @@ void visit(const RuntimeFunction& fn, Visitor visitor) {
 }
 
 bool scalar(const Ty& type) {
-    return simpleInt(type) || type->kind == K::Float ||
+    return integerDomain(type) || type->kind == K::Float ||
            (type->kind == K::Union && equal(type, boolean())) ||
            (type->kind == K::Literal && (type->name == "true" || type->name == "false"));
 }

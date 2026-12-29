@@ -2,6 +2,7 @@
 #include "../runtime/ebi_runtime.h"
 #include "binding.hpp"
 #include "ebi/contracts.hpp"
+#include "integer_domain.hpp"
 #include "lower.hpp"
 #include "runtime_identity.hpp"
 #include "standalone_image.hpp"
@@ -43,11 +44,10 @@ bool booleanResult(const Ty& result) {
 // Match the width of the actual native result slot. The extra format bits
 // let the launcher print the value without interpreting source type names.
 unsigned resultFormat(const Ty& result, int64_t bytes) {
-    if (simpleInt(result)) {
-        require(bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8 || bytes == 16,
-                "invalid standalone integer width");
-        auto lo = lower(result);
-        return unsigned(bytes * 8) | (!lo || *lo < 0 ? 0x100u : 0u);
+    if (integerDomain(result)) {
+        auto storage = integerStorage(result, result->loc);
+        require(bytes == storage.width / 8, "invalid standalone integer width");
+        return storage.width | (storage.isSigned ? 0x100u : 0u);
     }
     if (result->kind == K::Float) {
         require(bytes == (result->name == "f32" ? 4 : 8), "invalid standalone float width");
@@ -103,7 +103,7 @@ void validateStandaloneEntry(const RuntimeProgram& program) {
     const auto& fn = entry(program);
     auto result = scalarDomain(fn.output);
     if (modeType(fn.output) ||
-        !(simpleInt(result) || result->kind == K::Float || booleanResult(result) ||
+        !(integerDomain(result) || result->kind == K::Float || booleanResult(result) ||
           (result->kind == K::Literal && oneLine(result->name))))
         fail(fn.loc, "E_STANDALONE_ENTRY: main/0 requires an integer, float, boolean or literal "
                      "atom result, got " +

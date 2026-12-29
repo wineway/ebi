@@ -19,6 +19,12 @@ An unbounded endpoint in an integer range is a constant part of the domain. Neit
 
 `byte()` and `u8()` have the same value domain. The latter also fixes the machine format. The declaration `-type uint32() :: 0..4294967295.` constrains only the range. Explicit encodings and matching native ABIs use the specified number of significant bits. The encoding operation or ABI determines byte order. A type name alone cannot establish an ordinary value’s actual size, alignment, allocation, or register use.
 
+### Integer refinements
+
+An ordered match can split a single integer domain into several intervals. After a pattern for `11` fails on an `i32()`, the remaining domain is `-2147483648..10 | 12..2147483647`. The remaining value keeps its integer format. All intervals of that value share one integer representation, with no interval tag. Preserve every excluded value in type checking, specialization, matching and proofs. The extreme endpoints determine the range the storage must cover. Removing 11 from `integer()` gives two intervals with open ends. They share the [signed native limit](11-runtime-interop.md#integer-domain-abi) even though the second interval contains only positive values. The mathematical intervals remain unbounded.
+
+For an already established refinement, passing the same value, returning it or placing it in a constructor incurs no further runtime range test, including across a call without inlining. Evidence must hold on every incoming path that supplies an active value. The compiler must establish both membership in the destination domain and lossless representation of the value. A destination annotation alone establishes neither. Keep the original source tests, explicit checked operations and [validation of external inputs](11-runtime-interop.md#integer-domain-abi). Insufficient evidence at a static call remains a type error.
+
 ### Integer arithmetic and conversions
 
 ```erlang
@@ -130,9 +136,15 @@ Compute the tag, payload, and alignment separately for each algebraic data type 
 
 A closed set of alternatives distinguishes a bare atom from a tuple with a literal atom in its first position. Keep the tag, arity and field types of every alternative. Resolve a particular constructor in the context of its consumer. A shared tag and arity alone cannot identify an alternative when the payload domains overlap. Honor explicit record layouts and placement requirements independently.
 
+An ordinary tuple whose first field has a checked finite domain of atom literals can supply tagged alternatives. For example, `{K,N}` with `K` in `a | b` and `N` in `u8()` can supply `{a,u8()} | {b,u8()}`. Consider each possible literal head with its own field domains and arity. Prove coverage and declaration identity on every arm. An open atom domain, missing case or overlapping destination cannot establish this mapping. A tag never supplies a record declaration.
+
+Records with distinct tags can join as separate alternatives. Each retains its declaration, physical field storage and checked domains. A shared positional projection requires that position in every live alternative. Select the corresponding logical field of the active record. A projection cannot confer another record's identity. Storing a record in a slot or cell still requires the declared record at that position on every reachable path.
+
 A single known tuple such as `{ok,I}` may carry just `I` in a register. Its logical arity remains two, `element(1,{ok,I})` returns `ok`, and `is_integer({ok,I})` is false even if `I` is an integer. Preserve these observations for any tag. A control-flow join must preserve the selected value and each exported binding. Only a path that establishes the active alternative may read its fields.
 
-The representation of `none | {ok,1..255}` may reserve zero for `none`. In `none | {ok,u8()}`, all 256 byte values are legal payloads. The implementation must distinguish 257 cases. Across boundaries, require a [compatible representation](11-runtime-interop.md#variant-abi) or an explicit conversion that preserves all logical values.
+The representation of `none | {ok,1..255}` may reserve zero for `none`. In `none | {ok,u8()}`, all 256 byte values are legal payloads. The implementation must distinguish 257 cases. Across boundaries, require a compatible [published representation](11-runtime-interop.md#aggregate-abi) or [private calling convention](11-runtime-interop.md#variant-abi). Preserve every logical value when changing between them.
+
+A [native aggregate call](11-runtime-interop.md#aggregate-abi) can carry nested tuples and closed tagged alternatives. When two paths build the same constructor with different refinements, keep the checked domains on each incoming edge and join corresponding fields within that constructor. A join may share storage between paths without introducing new combinations of fields into the logical type. An exported binding has its own incoming values, independent of the value returned by its branch. Preserve any definite correlation between the tag and the fields on a subsequent match.
 
 <a id="cell-layout"></a>
 

@@ -72,7 +72,7 @@ The [`packet` module](10-library.md) distinguishes checked exports from host ent
 
 ## Implementation stages and open questions
 
-[Tagged tuple representations](04-numbers-layout.md#variants) preserve ordinary pattern matching. V1.3–V1.5 cover local representations, [static bind selection](03-generics.md#variant-bind), callback specialization and conditional matching. V1.6–V1.8 cover cleanup, suspension, [private calling conventions and artifact checks](11-runtime-interop.md#variant-abi). V2.5 checks that erasure preserves these observations.
+[Tagged tuple representations](04-numbers-layout.md#variants) preserve ordinary pattern matching. The [native aggregate ABI](11-runtime-interop.md#aggregate-abi) specifies constructor order, nested tuples, active fields and [integer domains](11-runtime-interop.md#integer-domain-abi). V1.3–V1.5 cover local representations, [static bind selection](03-generics.md#variant-bind), callback specialization and conditional matching. V1.6–V1.8 cover cleanup, suspension, [private calling conventions and artifact checks](11-runtime-interop.md#variant-abi). V2.5 checks that erasure preserves these observations.
 
 The [typed heap and update design](../docs/heap-updates.md) adds `ebi_heap:cell(T)` for use with ordinary `case`, binding versions written `X := E`, and conditional matching inside a block with `P ?= E`. The first controls storage and the second controls bindings. `in_place` and `no_copy` have independent acceptance criteria. Even if the syntax is available and the program runs, the compiler must check each mandatory guarantee against the selected target.
 

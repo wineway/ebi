@@ -1,5 +1,5 @@
 -module(finite).
--export([round/1]).
+-export([round/1, choose/3, inspect/1, paint/1]).
 -inductive([packet/2, color/0, item/1]).
 -record(sample,{count :: u32(), value :: f64()}).
 -layout(sample,native).
@@ -23,3 +23,18 @@ round(X) ->
     ok = ebi_heap:store(C,{one,{present,N}}),
     {one,{present,Y}} = ebi_heap:take(C),
     Y.
+
+-spec relay(A) -> A.
+relay(X) -> X.
+
+-spec choose(boolean(), item(u32()), item(u32())) -> item(u32()).
+choose(B, X, Y) ->
+    V = case B of true -> X; false -> Y end,
+    relay(V).
+
+-spec inspect(item(u32())) -> u64().
+inspect(absent) -> 4294967296;
+inspect({present, X}) -> X.
+
+-spec paint(color()) -> color().
+paint(X) -> relay(X).

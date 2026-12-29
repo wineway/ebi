@@ -58,7 +58,7 @@ Value Emitter::spawnProcess(const RuntimeNode& node, Env& env) {
     const auto& child = target(reference, true);
     const auto& payload = child.payload;
     if (child.callerSlot() || child.tagged || child.variantOutput ||
-        !(simpleInt(payload) || payload->kind == K::Float || booleanType(payload) ||
+        !(integerDomain(payload) || payload->kind == K::Float || booleanType(payload) ||
           payload->kind == K::Literal))
         reject(source->loc, "a spawned function must return a plain scalar");
     const auto count = reference->op == Op::Ref ? size_t{0} : reference->args.size();
@@ -73,7 +73,7 @@ Value Emitter::spawnProcess(const RuntimeNode& node, Env& env) {
     for (size_t i = 0; i < count; ++i) {
         const auto& arg = reference->args[i];
         auto domain = scalarDomain(child.source.inputs[i]);
-        if (modeType(child.source.inputs[i]) || !(domain->kind == K::Pid || simpleInt(domain) ||
+        if (modeType(child.source.inputs[i]) || !(domain->kind == K::Pid || integerDomain(domain) ||
                                                   domain->kind == K::Float || booleanType(domain)))
             reject(arg->loc, "spawn accepts only independent numeric, boolean and PID arguments");
         const bool variable =

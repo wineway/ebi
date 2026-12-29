@@ -1,0 +1,147 @@
+-module(integer_domains).
+-export([identity/1, discard/1, signed/1, unsigned/1, joint/1, rejoin/3,
+         option/1, result/1, scalar/1, endpoint/1, many/1, carried/1,
+         add1/1, increment/1, shifted/1, minus/1, neg/1, times/1, quotient/2,
+         wide_signed/1, wide_unsigned/1, unbounded/1, nonnegative/1,
+         nonzero/1, reverse_open/1, open_mixed/1, open_option/1,
+         reserved/1, explicit_tag/1,
+         changed_sign/1, changed_errors/1]).
+
+-type gap() :: -128..-2 | 1..4 | 17 | 19..127.
+-type high(A) :: A | 128..255.
+-type signed_gap() :: -170141183460469231731687303715884105728..-2
+                    | 2..170141183460469231731687303715884105727.
+-type unsigned_gap() :: 1 | 18446744073709551616..340282366920938463463374607431768211455.
+-type choice(A) :: none | {some,A}.
+-type outcome(A) :: {ok,A} | {error,missing}.
+
+-spec identity(gap()) -> gap().
+identity(X) -> relay(X).
+
+-spec discard(gap()) -> u8().
+discard(_) -> 9.
+
+-spec signed(-32768..-1 | 1..32767) -> -32768..-1 | 1..32767.
+signed(X) -> relay(X).
+
+-spec unsigned(high(0 | 2..127)) -> 0 | 2..255.
+unsigned(X) -> X.
+
+-spec joint(-2..-1 | 0..255) -> i16().
+joint(X) -> X.
+
+-spec rejoin(boolean(), -128..-2, 19..127) -> gap().
+rejoin(B,X,Y) ->
+    V = case B of true -> X; false -> Y end,
+    relay(V).
+
+-spec relay(A) -> A.
+relay(X) -> X.
+
+-spec some(A) -> choice(A).
+some(X) -> {some,X}.
+
+-spec success(A) -> outcome(A).
+success(X) -> {ok,X}.
+
+-spec choose(i32()) -> choice(i32()).
+choose(X) ->
+    case X of 11 -> none; _ -> some(X) end.
+
+-spec option(i32()) -> i32().
+option(X) ->
+    case choose(X) of none -> -1; {some,Y} -> Y end.
+
+-spec result(i32()) -> outcome(i32()).
+result(X) ->
+    case X of 11 -> {error,missing}; _ -> success(X) end.
+
+-spec scalar(i32()) -> i32().
+scalar(X) ->
+    case X of 11 -> -1; _ -> relay(X) end.
+
+-spec endpoint(i32()) -> i32().
+endpoint(X) ->
+    case X of -2147483648 -> 7; _ -> relay(X) end.
+
+-spec many(i32()) -> i32().
+many(X) ->
+    case X of 11 -> -1; 44 -> -3; 55 -> 22; _ -> relay(X) end.
+
+-spec carried(i32()) -> i32().
+carried(X) ->
+    case X of 0 -> 1; _ -> relay(X) end.
+
+%% Widened SSA operands still have the exact normal-return bounds
+%% established by the original arithmetic. Division retains its error.
+-spec add1(u8()) -> u16().
+add1(X) -> relay(X+1).
+
+-spec increment(i32()) -> i64().
+increment(X) -> relay(X+1).
+
+-spec shifted(1..5 | 7..10) -> 2..11.
+shifted(X) -> relay(X+1).
+
+-spec minus(u8()) -> i16().
+minus(X) -> relay(X-5).
+
+-spec neg(i32()) -> i64().
+neg(X) -> relay(-X).
+
+-spec times(u8()) -> i32().
+times(X) -> relay((X-100)*10).
+
+-spec quotient(i32(), i8()) -> i64().
+quotient(X, D) -> relay(X div D).
+
+-spec wide_signed(signed_gap()) -> signed_gap().
+wide_signed(X) -> relay(X).
+
+-spec wide_unsigned(unsigned_gap()) -> unsigned_gap().
+wide_unsigned(X) -> relay(X).
+
+%% The positive part of a split integer() shares the signed ceiling of
+%% the whole domain. Only a wholly nonnegative domain admits all u128 bits.
+-spec unbounded(integer()) -> integer().
+unbounded(X) -> case X of 11 -> -1; _ -> relay(X) end.
+
+-spec nonnegative(non_neg_integer()) -> non_neg_integer().
+nonnegative(X) -> case X of 11 -> 22; _ -> relay(X) end.
+
+-type nz() :: neg_integer() | pos_integer().
+-spec nonzero(nz()) -> nz().
+nonzero(X) -> relay(X).
+
+-spec reverse_open(pos_integer() | neg_integer()) -> nz().
+reverse_open(X) -> relay(X).
+
+-spec open_mixed(nz() | f64()) -> nz() | f64().
+open_mixed(X) -> X.
+
+-spec open_option(choice(nz())) -> choice(nz()).
+open_option(X) -> X.
+
+-spec reserved(i8()) -> i16().
+reserved(0) -> read_nonzero(none);
+reserved(X) -> read_nonzero(some(X)).
+
+-spec read_nonzero(choice(-128..-1 | 1..127)) -> i16().
+read_nonzero(none) -> 128;
+read_nonzero({some,X}) -> X.
+
+%% The nonzero byte can reserve zero in a private result. Its consumer
+%% accepts every byte and needs a real ordinal, even after refinement.
+-spec tagged(i8()) -> choice(i8()).
+tagged(0) -> none;
+tagged(X) -> some(X).
+
+-spec explicit_tag(i8()) -> i16().
+explicit_tag(X) ->
+    case tagged(X) of none -> 128; {some,Y} -> Y end.
+
+-spec changed_sign(0..127) -> i8().
+changed_sign(X) -> relay(X).
+
+-spec changed_errors(0..127) -> {ok,u8()} | {error,missing | other}.
+changed_errors(X) -> success(X).

@@ -1,0 +1,114 @@
+-module(aggregate_domains).
+-export([direct/1, scalar/1, mixed/1, reverse/1, wrapped/1, typed/1, data/1,
+         bool/1, nested/1, enum/1, correlated/2, variant/1, success/1, failure/1,
+         nested_result/1, reordered/1, same_formats/2, changed_width/2,
+         layer/1, inspect/1, wrap_layer/1, status/1, numeric_layer/1]).
+
+-type split() :: {v,0} | {v,1..255}.
+-type whole() :: {v,u8()}.
+-type result() :: {ok,0} | {ok,1..255} | {error,no}.
+
+-spec direct(u8()) -> split().
+direct(X) -> {v,X}.
+
+-spec pass(split()) -> split().
+pass(X) -> X.
+
+-spec scalar(u8()) -> split().
+scalar(X) -> pass({v,X}).
+
+-spec mixed(whole() | none) -> split() | none.
+mixed(X) -> X.
+
+-spec reverse(split()) -> whole().
+reverse(X) -> X.
+
+-spec wrapped(u8()) -> {box,split()}.
+wrapped(X) -> {box,{v,X}}.
+
+-spec existing(u8()) -> {ok,u8()} | {error,no}.
+existing(1) -> {error,no};
+existing(X) -> {ok,X}.
+
+-spec typed(u8()) -> result().
+typed(X) -> existing(X).
+
+-spec success(u8()) -> result().
+success(1) -> {error,no};
+success(X) -> {ok,X}.
+
+-spec failure(u8()) -> {box, ready | {error,a} | {error,b}}.
+failure(0) -> {box,{error,a}};
+failure(1) -> {box,{error,b}};
+failure(_) -> {box,ready}.
+
+-spec data({u8() | f64()}) -> {m,u8()} | {m,f64()}.
+data({X}) -> {m,X}.
+
+-spec bool(boolean()) -> {v,false} | {v,true}.
+bool(X) -> {v,X}.
+
+-spec nested({u8(),u8()}) -> {v,{0,u8()}} | {v,{1..255,u8()}}.
+nested(X) -> {v,X}.
+
+-spec enum(a | b | c) -> {v,a | c} | {v,b}.
+enum(X) -> {v,X}.
+
+-spec correlated(u8(),u8()) -> {v,0,0} | {v,0,1..255} | {v,1..255,u8()}.
+correlated(X,Y) -> {v,X,Y}.
+
+-spec variant(none | {some,u8()}) -> {v,none} | {v,{some,u8()}}.
+variant(X) -> {v,X}.
+
+-spec nested_result(0..127) -> {box,{u8(),u8()}}.
+nested_result(X) -> pair(X).
+
+-spec pair(0..127) -> {box,{0..127,u8()}}.
+pair(X) -> {box,{X,X}}.
+
+-spec reordered(u8()) -> {box,{v,1..255} | {v,0}}.
+reordered(X) -> wrapped(X).
+
+-spec same_formats(0..127, f64()) -> {box,u8() | f64()}.
+same_formats(X, F) -> numeric(X,F).
+
+-spec changed_width(0..127, f64()) -> {box,u16() | f64()}.
+changed_width(X, F) -> numeric(X,F).
+
+-spec numeric(0..127, f64()) -> {box,0..127 | f64()}.
+numeric(0, F) -> {box,F};
+numeric(X, _) -> {box,X}.
+
+%% Substitution introduces adjacent unions, also inside a tuple field.
+-type extra(A) :: A | empty.
+-type before(A) :: waiting | A.
+-type layer() :: before(extra(none | {some,u8()})).
+-type errors(A) :: {ok,u8()} | A.
+-type reply() :: errors({error,missing} | {error,bad}).
+-type both(A) :: A | f32().
+-type mixed_number() :: both(-2..-1 | 1..127 | f64()).
+
+-spec turn(layer()) -> layer().
+turn(X) -> X.
+
+-spec layer(layer()) -> layer().
+layer(X) -> turn(X).
+
+-spec inspect(layer()) -> u16().
+inspect(X) ->
+    case turn(X) of
+        waiting -> 256;
+        none -> 257;
+        {some,V} -> V;
+        empty -> 258
+    end.
+
+-spec wrap_layer(layer()) -> {v,layer()} | empty.
+wrap_layer(empty) -> empty;
+wrap_layer(X) -> {v,X}.
+
+-spec status(reply()) -> reply().
+status(X) -> X.
+
+-spec numeric_layer({mixed_number()}) -> {mixed_number()}.
+numeric_layer(X) -> X.

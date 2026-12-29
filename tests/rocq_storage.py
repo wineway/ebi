@@ -172,6 +172,7 @@ def protected_sites(case, out, model):
 
     abi = json.loads((work / "out" / f"{module}.abi.json").read_bytes())
     scalar = {"type": "ebi:u32()", "bytes": 4, "alignment": 4}
+    cell_scalar = {**scalar, "bits": 32, "signed": False}
     parameter = {**scalar, "passing": "scalar"}
     fn, = (row for row in abi["entries"] if row["function"] == name)
     assert fn["visibility"] == ("internal" if case == CELL_AFTER else "external")
@@ -187,7 +188,7 @@ def protected_sites(case, out, model):
         {("ebi_heap:" + op, site) for op, site in sites} | {("div", division), ("try/after", attempt)})
     for row in cells:
         assert row["identity"] == "u32" and row["logical_bytes"] == 4 and row["shape"] == "4"
-        assert row["payload"] == scalar
+        assert row["payload"] == cell_scalar, row
         assert "ebi_rt_v1_cell_" + row["operation"] in abi["runtime_imports"]
     events = [row for row in abi["ownership"] if row["function"] == name]
     assert {str(e["resource_id"]) for e in events} == {owner}

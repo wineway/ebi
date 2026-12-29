@@ -66,6 +66,9 @@ Ty unionOf(Types items, Loc loc = {});
 Ty meet(const Ty& a, const Ty& b);
 Ty subtract(const Ty& a, const Ty& b);
 bool subtype(const Ty& a, const Ty& b);
+// Compare the constructor, name, declaration and arity at one level.
+// Field domains and machine formats require separate checks.
+bool sameTypeHead(const Ty& a, const Ty& b);
 bool equal(const Ty& a, const Ty& b);
 // Additional representation checks at explicit native record boundaries.
 bool hasNativeRecord(const Ty& t);
@@ -75,6 +78,9 @@ bool contains(const Ty& t, K kind);
 bool dependent(const Ty& t);
 bool ghost(const Ty& t);
 bool simpleInt(const Ty& t);
+// One integer value, possibly restricted to several disjoint intervals.
+// lower() and upper() still refer to a single interval.
+bool integerDomain(const Ty& type);
 std::optional<mpz_class> lower(const Ty& t);
 std::optional<mpz_class> upper(const Ty& t);
 std::string show(const Ty& t);

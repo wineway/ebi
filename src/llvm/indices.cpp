@@ -114,7 +114,7 @@ void Emitter::validateIndices(const Values& inputs) {
         } else if (value.kind == Value::View && type->args.size() == 2) {
             auto expected = index(type->args[0]);
             require(compare("=:=", {Value::Int, value.length}, expected, fn.loc), Length);
-        } else if (dependent(type))
+        } else if (requiresIndexEvidence(type, fn.loc))
             unsupported(type);
     }
 

@@ -24,22 +24,24 @@ bool Emitter::booleanType(const Ty& type) {
 bool Emitter::statusUnion(const Ty& type) {
     if (type->kind != K::Union)
         return false;
-    bool success{}, failure{};
+    unsigned successes{};
+    bool failure{};
     for (const auto& alt : type->args) {
         if (alt->kind == K::Literal && alt->name == "ok") {
-            success = true;
+            ++successes;
             continue;
         }
-        if (alt->kind != K::Product || alt->args.size() != 2 || alt->args[0]->kind != K::Literal)
+        if (alt->kind != K::Product || record(alt) || alt->args.size() != 2 ||
+            alt->args[0]->kind != K::Literal)
             return false;
         if (alt->args[0]->name == "ok")
-            success = true;
+            ++successes;
         else if (alt->args[0]->name == "error" && subtype(alt->args[1], ty(K::Atom)))
             failure = true;
         else
             return false;
     }
-    return success && failure;
+    return successes == 1 && failure;
 }
 
 namespace {
@@ -48,25 +50,6 @@ bool plainName(const std::string& name) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                c == '_';
     });
-}
-
-unsigned bits(const Ty& type, const Loc& loc) {
-    auto lo = lower(type), hi = upper(type);
-    // The controlled ABI bounds dynamic integer inputs and storage to 128 bits.
-    // Expressions use widened SSA values and every store checks its range.
-    if (!lo || !hi) {
-        const bool isSigned = !lo || *lo < 0;
-        mpz_class limit = mpz_class(1) << (128 - isSigned);
-        if ((lo && (*lo < -limit || *lo >= limit)) || (hi && (*hi < -limit || *hi >= limit)))
-            fail(loc, "E_LLVM_RANGE: dynamic bound exceeds integer ABI for " + show(type));
-        return 128;
-    }
-    for (unsigned width : {8, 16, 32, 64, 128}) {
-        mpz_class bound = mpz_class(1) << (width - (*lo < 0));
-        if (*lo >= -bound && *hi < bound)
-            return width;
-    }
-    fail(loc, "E_LLVM_RANGE: no bounded integer ABI for " + show(type));
 }
 
 Ty physicalField(const Ty& type, size_t index) {
@@ -148,11 +131,6 @@ bool Emitter::record(const Ty& type) {
     return type->kind == K::Product && type->name.starts_with('#');
 }
 
-bool Emitter::signedInt(const Ty& type) {
-    auto lo = lower(type);
-    return !lo || *lo < 0;
-}
-
 T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
     if (processes && type->kind == K::Pid)
         return b.getInt64Ty();
@@ -160,8 +138,8 @@ T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
         return b.getInt64Ty();
     if (contextual && type->kind == K::Binary)
         return llvm::StructType::get(context, {b.getPtrTy(), b.getInt64Ty()});
-    if (simpleInt(type))
-        return b.getIntNTy(bits(type, loc));
+    if (integerDomain(type))
+        return b.getIntNTy(integerStorage(type, loc).width);
     if (type->kind == K::Float)
         return type->name == "f32" ? b.getFloatTy() : b.getDoubleTy();
     if (numericUnion(type))
@@ -200,7 +178,9 @@ T* Emitter::storage(const Ty& type, const Loc& loc, bool nativeABI) {
 
 Ty Emitter::resultType(const Ty& type, bool& tagged, const Loc& loc) {
     auto result = scalarDomain(type);
-    if (result->kind != K::Union || booleanType(result) || numericUnion(result))
+    if (result->kind != K::Union || !statusUnion(result) || result->layout ||
+        (!contextual &&
+         std::ranges::any_of(result->args, [](const Ty& arm) { return arm->kind == K::Literal; })))
         return result;
     Ty payload;
     for (const auto& alternative : result->args) {
@@ -227,8 +207,12 @@ Ty Emitter::resultType(const Ty& type, bool& tagged, const Loc& loc) {
 Value Emitter::unpack(const Ty& type, V* scalar, V* length, const Loc& loc) {
     if (processes && type->kind == K::Pid)
         return {Value::Process, scalar, false, nullptr, type};
-    if (simpleInt(type))
-        return {Value::Int, scalar, signedInt(type)};
+    if (integerDomain(type)) {
+        auto domain = integerStorage(type, loc);
+        Value result{Value::Int, scalar, domain.isSigned};
+        result.integerFacts = std::move(domain.members);
+        return result;
+    }
     if (type->kind == K::Float)
         return {Value::Float, scalar};
     if (numericUnion(type)) {
@@ -263,33 +247,6 @@ Value Emitter::unpack(const Ty& type, V* scalar, V* length, const Loc& loc) {
     reject(loc, "cannot unpack " + show(type));
 }
 
-V* Emitter::fits(const Value& value, const Ty& type, const Loc& loc) {
-    if (value.kind != Value::Int || !simpleInt(type))
-        reject(loc, "requires integer conversion to " + show(type));
-    auto width = std::max(value.width(), bits(type, loc)) + 1;
-    auto bound = mpz_class(1);
-    bound <<= bits(type, loc) - signedInt(type);
-    auto lo = lower(type).value_or(-bound);
-    auto hi = upper(type).value_or(bound - 1);
-    // The ABI already covers an unsigned cell field or write offset of the
-    // same width. Elide only the exact full-domain check. Refined ranges
-    // still need their own validation at the boundary and at the store.
-    if (current && current->source.contract) {
-        auto& update = current->source.contract->update;
-        if (update && update->checkedWrite && (update->cell || update->checkedWrite->offsetInput) &&
-            !value.negative && lo == 0 && hi == (mpz_class(1) << value.width()) - 1)
-            return b.getTrue();
-    }
-    auto* n = extend(value, width);
-    auto* low = b.getInt(llvm::APInt(width, lo.get_str(), 10));
-    auto* high = b.getInt(llvm::APInt(width, hi.get_str(), 10));
-    // Builder calls append instructions. Sequence them explicitly so the
-    // host C++ compiler's argument order cannot change a rechecked batch.
-    auto* aboveLower = b.CreateICmpSGE(n, low);
-    auto* belowUpper = b.CreateICmpSLE(n, high);
-    return b.CreateAnd(aboveLower, belowUpper);
-}
-
 V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
     if (numericUnion(type)) {
         auto [tag, bits, slot] = encodeNumeric(value, type, loc);
@@ -301,14 +258,24 @@ V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
     auto* format = storage(type, loc);
     if (processes && value.kind == Value::Process && type->kind == K::Pid)
         return value.data;
-    if (value.kind == Value::Int && simpleInt(type)) {
-        require(fits(value, type, loc), IntegerLimit);
+    if (value.kind == Value::Int && integerDomain(type)) {
+        require(fitsStorage(value, integerStorage(type, loc), value.integerFacts), IntegerLimit);
         return b.CreateIntCast(value.data, format, value.negative);
     }
     if (value.kind == Value::Float && value.data->getType() == format)
         return value.data;
-    if (value.kind == Value::Bool && booleanType(type))
-        return b.CreateZExt(value.data, format);
+    if (booleanType(type)) {
+        if (value.kind == Value::Bool)
+            return b.CreateZExt(value.data, format);
+        if (value.kind == Value::Atom) {
+            // Status reasons store the identity of the atom. Decode only
+            // the two Boolean atoms when materializing a Boolean column.
+            auto* yes = b.CreateICmpEQ(value.data, b.getInt32(atomId("true")));
+            auto* no = b.CreateICmpEQ(value.data, b.getInt32(atomId("false")));
+            require(b.CreateOr(yes, no), BadArgument);
+            return b.CreateZExt(yes, format);
+        }
+    }
     if (value.kind == Value::Atom && (type->kind == K::Literal || type->kind == K::Atom))
         return value.data;
     if (value.kind == Value::Cell && heapCell(type) && equal(value.type, type))
@@ -323,6 +290,15 @@ V* Emitter::pack(const Value& value, const Ty& type, const Loc& loc) {
     reject(loc, "cannot represent a value as " + show(type));
 }
 
+// The tag does not identify a declaration across modules. Check identity
+// before omitting the tag from either form of native record storage.
+void Emitter::checkRecord(const Value& value, const Ty& type, const Loc& loc) {
+    if (!value.type || !record(value.type) || !preservesRecords(value.type, type))
+        reject(loc, "requires the declared native record " + show(type));
+    require(compare("=:=", value.fields.front(), atomValue(type->args.front()->name), loc),
+            BadArgument);
+}
+
 // Prepare and check all fields before publishing even the first one. A native
 // record's tag is implicit and the padding is neither read nor copied.
 void Emitter::storeFields(const Value& value, const Ty& type, V* destination, const Loc& loc) {
@@ -330,8 +306,7 @@ void Emitter::storeFields(const Value& value, const Ty& type, V* destination, co
         reject(loc, "invalid flat aggregate result");
     auto* layout = llvm::cast<llvm::StructType>(storage(type, loc));
     if (record(type))
-        require(compare("=:=", value.fields.front(), atomValue(type->args.front()->name), loc),
-                BadArgument);
+        checkRecord(value, type, loc);
     std::vector<V*> fields;
     for (unsigned i = 0; i < layout->getNumElements(); ++i)
         fields.push_back(pack(value.fields[i + record(type)], physicalField(type, i), loc));
@@ -374,6 +349,8 @@ void Emitter::validateInputs(const Values& inputs) {
     for (size_t i = 0; i < inputs.size(); ++i) {
         const auto& value = inputs[i];
         auto type = scalarDomain(fn.inputs[i]);
+        if (current->imageInputs.at(i))
+            continue; // readImage checked every active field during the initial load.
         if (value.kind == Value::View || value.kind == Value::Bytes) {
             auto* cell =
                 value.kind == Value::Bytes ? b.getInt8Ty() : storage(type->args.back(), fn.loc);
@@ -416,7 +393,16 @@ llvm::json::Object Emitter::describe(const Ty& input, const Loc& loc) {
     Object info{{"type", show(input)},
                 {"bytes", data.getTypeAllocSize(repr).getFixedValue()},
                 {"alignment", data.getABITypeAlign(repr).value()}};
-    if (numericUnion(type))
+    if (integerDomain(type) && type->kind == K::Union) {
+        const auto domain = integerStorage(type, loc);
+        info["passing"] = "scalar";
+        info["bits"] = domain.width;
+        info["signed"] = domain.isSigned;
+        Array intervals;
+        for (const auto& arm : type->args)
+            intervals.push_back(show(arm));
+        info["domains"] = std::move(intervals);
+    } else if (numericUnion(type))
         describeNumeric(info, type, loc);
     else if (type->kind == K::Product) {
         auto* layout = data.getStructLayout(llvm::cast<llvm::StructType>(repr));
@@ -446,7 +432,7 @@ llvm::json::Object Emitter::describe(const Ty& input, const Loc& loc) {
         info["stride"] = 1;
     } else if (handle(type)) {
         if (heapCell(type))
-            info["cell"] = describeCell(type->args.front(), loc);
+            info["cell"] = describeImage(imageLayout(type->args.front(), loc, ImageUse::Cell), loc);
         info["passing"] = "opaque handle";
         info["ownership"] = takes(input) ? "consumed" : "borrowed";
     } else if (view(type)) {
@@ -472,7 +458,7 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
         for (auto input : function.inputs) {
             while (modeType(input))
                 input = input->args.front();
-            if (!dependent(input))
+            if (!requiresIndexEvidence(input, loc))
                 continue;
             if (view(input) && !dependent(input->args.back()))
                 continue;
@@ -499,6 +485,14 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
     auto payload = callerSlot ? slots->slotType
                    : resultLayout ? function.output
                                   : resultType(function.output, tagged, loc);
+    auto aggregate = [&](const Ty& type) {
+        if (!variantLayouts && !function.exported && type->kind == K::Union)
+            reject(loc, "private tagged layout disabled for " + show(type));
+        return imageLayout(type, loc);
+    };
+    std::optional<NativeImage> resultImage;
+    if (!callerSlot && !resultLayout && needsImage(payload))
+        resultImage = aggregate(payload);
     if (!callerSlot && view(payload) && (payload->name != "slice" || function.exported))
         reject(loc, "returning a view requires a checked entry and a borrowed slice");
     if (contextual && function.contract) {
@@ -531,7 +525,9 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
         params.push_back(b.getPtrTy());
     llvm::json::Array args;
     std::vector<std::optional<VariantLayout>> argumentLayouts;
+    std::vector<std::optional<NativeImage>> argumentImages;
     for (const auto& raw : function.inputs) {
+        auto& image = argumentImages.emplace_back();
         auto type = scalarDomain(raw);
         if (writableSlice(raw)) {
             // Only checked code can construct this descriptor. In particular
@@ -566,6 +562,15 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
         if (layout) {
             params.push_back(layout->storage);
             args.push_back(describeVariant(*layout));
+            continue;
+        }
+        if (!local && needsImage(type)) {
+            image = aggregate(type);
+            params.push_back(b.getPtrTy());
+            auto info = describeImage(*image, loc);
+            info["passing"] = "pointer";
+            info["stride"] = image->layout.size.get_ui();
+            args.push_back(std::move(info));
             continue;
         }
         if (type->kind == K::Atom)
@@ -611,11 +616,13 @@ void Emitter::declare(const RuntimeModule& module, const RuntimeFunction& functi
                    std::ranges::any_of(base(function.output)->args, [](const auto& t) {
                        return t->kind == K::Literal && t->name == "ok";
                    });
-    auto resultInfo = callerSlot ? describeStack(payload, loc)
+    auto resultInfo = callerSlot     ? describeStack(payload, loc)
                       : resultLayout ? describeVariant(*resultLayout)
+                      : resultImage  ? describeImage(*resultImage, loc)
                                      : describe(payload, loc);
-    definitions.emplace(key, Definition{function, fn, payload, tagged, boundary, command, slots,
-                                        0, std::move(argumentLayouts), std::move(resultLayout)});
+    definitions.emplace(key, Definition{function, fn, payload, tagged, boundary, command, slots, 0,
+                                        std::move(argumentLayouts), std::move(resultLayout),
+                                        std::move(argumentImages), std::move(resultImage)});
     resultInfo["passing"] = "caller-owned result slot";
     if (callerSlot)
         resultInfo["region"] = "caller stack";
@@ -678,6 +685,17 @@ void Emitter::define(Definition& definition) {
             inputs.push_back(unpackNumeric(type, data, bits, fn.loc, definition.boundary));
             continue;
         }
+        if (const auto& image = definition.imageInputs.at(inputs.size())) {
+            require(b.CreateIsNotNull(data), BadArgument);
+            // Read all active fields here, before user code, even when
+            // the first clause ignores the parameter. Private calls have
+            // already validated the prepared image.
+            auto source = definition.boundary ? ImageSource::Entry : ImageSource::Argument;
+            auto value = readImage(*image, data, b.getTrue(), fn.loc, source);
+            value.imageType = image->type;
+            inputs.push_back(std::move(value));
+            continue;
+        }
         if (definition.variantInputs.at(inputs.size())) {
             // The private parameter is decoded from the loop PHI below.
             inputs.push_back({Value::Variant, data});
@@ -686,8 +704,12 @@ void Emitter::define(Definition& definition) {
         V* length = (view(type) || type->kind == K::Binary) ? func->getArg(n++) : nullptr;
         if (type->kind == K::Product)
             require(b.CreateIsNotNull(data), BadArgument);
-        if (definition.boundary && booleanType(type))
-            require(b.CreateICmpULE(data, b.getInt8(1)), BadArgument);
+        if (definition.boundary && booleanType(type)) {
+            auto* valid = type->kind == K::Literal
+                              ? b.CreateICmpEQ(data, b.getInt8(type->name == "true"))
+                              : b.CreateICmpULE(data, b.getInt8(1));
+            require(valid, BadArgument);
+        }
         inputs.push_back(unpack(type, data, length, fn.loc));
     }
     if (definition.boundary)
@@ -712,7 +734,7 @@ void Emitter::define(Definition& definition) {
         auto* bounded = b.CreateICmpULE(array.length, b.getInt64(proof->lengthBound));
         auto* fallback = block("checked.loop");
         branch(b.CreateAnd(initial, bounded), fallback);
-        loop(&*proof);
+        loop(&*proof, inputs);
         b.SetInsertPoint(fallback);
         version["reason"] = "unsigned reduction from zero, immutable view, unit step";
         version["length_limit"] = proof->lengthBound;
@@ -723,11 +745,11 @@ void Emitter::define(Definition& definition) {
         version["reason"] = versionLoops ? "no verified reduction" : "versioning disabled";
     }
     versions.push_back(std::move(version));
-    loop(nullptr);
+    loop(nullptr, inputs);
     frame.finish(inputs);
 }
 
-void Emitter::loop(const Reduction* proof) {
+void Emitter::loop(const Reduction* proof, const Values& initial) {
     active = proof;
     const auto& fn = current->source;
     auto* func = current->function;
@@ -750,7 +772,7 @@ void Emitter::loop(const Reduction* proof) {
         auto type = scalarDomain(arg);
         V* data = loopArgs[n++];
         // Use the current iteration's witness, including on a self tail call.
-        if (arg->kind == K::Val && simpleInt(type))
+        if (arg->kind == K::Val && integerDomain(type))
             sequenceLengths.emplace(inputs.size(), loopArgs[n - 1]);
         if (writableSlice(arg)) {
             auto* offset = loopArgs[n++];
@@ -760,6 +782,10 @@ void Emitter::loop(const Reduction* proof) {
         }
         if (numericUnion(type)) {
             inputs.push_back(unpackNumeric(type, data, loopArgs[n++], fn.loc));
+            continue;
+        }
+        if (current->imageInputs.at(inputs.size())) {
+            inputs.push_back(loopImage(initial.at(inputs.size()), loopArgs[n - 1]));
             continue;
         }
         if (const auto& layout = current->variantInputs.at(inputs.size())) {
@@ -779,6 +805,9 @@ void Emitter::loop(const Reduction* proof) {
             acquire(inputs[i], b.getTrue());
     if (!indexedFold(inputs))
         clauses(fn.clauses, inputs, {});
+    for (size_t i = 0; i < inputs.size(); ++i)
+        if (const auto& image = current->imageInputs.at(i))
+            completeLoopImage(inputs[i], *image, fn.loc);
     preserveLoopInputs(inputs);
     owners.clear();
     active = nullptr;

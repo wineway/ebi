@@ -1,11 +1,14 @@
 #pragma once
 
 #include "ebi/stack_plan.hpp"
+#include "integer_domain.hpp"
 #include "lower.hpp"
+#include "native_image.hpp"
 #include "sequence_plan.hpp"
 #include "variant_abi.hpp"
 #include "variant_audit.hpp"
 
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/IR/IRBuilder.h>
 
@@ -59,7 +62,8 @@ struct Value {
     V* offset{};
     const TargetFunction* callback{};
     Ty logical;
-    // Only an unchanged, unpacked private variant may reuse its original bits.
+    // An unchanged private variant may reuse its original bits. For
+    // pointer-passed arguments imageType records the exact source layout.
     V* physical{};
     std::shared_ptr<const LocalClosure> closure;
     // Only immutable literal backing storage may cross a local tuple join.
@@ -73,6 +77,10 @@ struct Value {
     // A planned single-use stage holds its evaluated callback and input
     // until the matching reduction. It cannot be converted to a native view.
     const RuntimeExpr* deferred{};
+    // Facts about this particular active SSA value. A consumer's requested
+    // type or an unchecked host declaration does not establish membership.
+    Ty integerFacts;
+    Ty imageType;
     static Value bufferView(V* handle, V* start, V* size, bool writable) {
         Value result{BufferView, handle, false, size, {}, {}, start};
         result.writableBytes = writable;
@@ -81,12 +89,33 @@ struct Value {
     static Value ok(V* status, Value payload) {
         return {Result, status, false, nullptr, {}, {std::move(payload)}};
     }
+    const Ty& domain() const { return logical ? logical : type; }
+    Ty tupleHeadDomain() const {
+        if (kind != Aggregate || fields.empty())
+            return {};
+        if (const auto& head = fields.front().domain())
+            return head;
+        const auto& tuple = domain();
+        return tuple && tuple->kind == K::Product && !tuple->args.empty() ? tuple->args.front()
+                                                                          : Ty{};
+    }
     unsigned width() const { return data->getType()->getIntegerBitWidth(); }
 };
 // An absent normal edge means emission already terminated this path.
 // No tag, placeholder payload or closure is produced in the generated code.
 using Normal = std::optional<Value>;
 using Values = std::vector<Value>;
+
+// A join either has distinct CFG predecessors, or one set of initialized
+// SSA columns selected by mutually exclusive constructor predicates.
+struct JoinEdges {
+    llvm::ArrayRef<Block*> blocks;
+    llvm::ArrayRef<V*> predicates;
+    JoinEdges(const std::vector<Block*>& from) : blocks(from) {}
+    explicit JoinEdges(llvm::ArrayRef<V*> selected) : predicates(selected) {}
+    size_t size() const { return blocks.size() + predicates.size(); }
+};
+
 struct Env {
     std::map<unsigned, Value> names;
     // Earlier strict operands live across a later suspending try. They are
@@ -113,6 +142,8 @@ struct Definition {
     size_t waitGroup{}; // Strongly connected component of the waiting call graph.
     std::vector<std::optional<VariantLayout>> variantInputs;
     std::optional<VariantLayout> variantOutput;
+    std::vector<std::optional<NativeImage>> imageInputs;
+    std::optional<NativeImage> imageOutput;
     bool callerSlot() const { return slots && slots->callerSlot; }
 };
 
@@ -250,10 +281,18 @@ class Emitter {
     Value memory(const RuntimeNode& node, const Values& args);
     Value cell(const RuntimeNode& node, const Values& args);
     V* cellArray(const Ty& type, const Value& input, const Loc& loc);
-    llvm::json::Object describeCell(const Ty& payload, const Loc& loc);
-    void writeCellValue(const Ty& type, const Value& value, V* address, const Loc& loc);
-    void writeCellSum(const Ty& type, const Value& value, V* address, const Loc& loc);
-    Value readCellValue(const Ty& type, V* address, V* active, const Loc& loc);
+    static bool needsImage(const Ty& type);
+    NativeImage imageLayout(const Ty& type, const Loc& loc, ImageUse use = ImageUse::Call);
+    llvm::json::Object describeImage(const NativeImage& image, const Loc& loc);
+    llvm::AllocaInst* imageSlot(const NativeImage& image, const Loc& loc,
+                                ImageUse use = ImageUse::Call);
+    V* prepareImage(const NativeImage& image, const Value& value, const Loc& loc);
+    void writeImage(const NativeImage& image, const Value& value, V* address, const Loc& loc);
+    void writeSum(const NativeImage& image, const Value& value, V* address, const Loc& loc);
+    Value readImage(const NativeImage& image, V* address, V* live, const Loc& loc,
+                    ImageSource source);
+    void mergeGuarded(Value& value, Block* before, Block* loaded);
+    void checkRecord(const Value& value, const Ty& type, const Loc& loc);
     void storeFields(const Value& value, const Ty& type, V* destination, const Loc& loc);
     Value bytes(const RuntimeNode& node);
     Value byteRootSize(const Value& value);
@@ -269,14 +308,30 @@ class Emitter {
     bool literalError(const RuntimeNode& node);
     void collectErrorAtoms();
     Value atomValue(const std::string& name);
+    V* atomCode(const Value& value, const Loc& loc);
+    Value asResult(const Value& value, const Loc& loc);
     std::optional<VariantLayout> variantLayout(const Ty& type, const Loc& loc);
     V* packVariant(const Value& value, const VariantLayout& layout, const Loc& loc);
     Value unpackVariant(V* packed, const VariantLayout& layout, const Loc& loc);
     llvm::json::Object describeVariant(const VariantLayout& layout);
+    static const Ty& variantArm(const Ty& type, size_t i) {
+        return type->kind == K::Union ? type->args.at(i) : type;
+    }
+    static Ty expandTupleHeads(const Ty& type);
+    static Ty localShape(const Ty& type, const Loc& loc);
+    void refineValue(Value& item, const Ty& domain, const Loc& loc);
+    std::optional<VariantShape> columnShape(const Ty& type, const Loc& loc);
+    struct VariantSelection {
+        V* ordinal{};
+        std::map<unsigned, Value> arms;
+    };
+    V* memberOf(const Value& item, const Ty& source, const Ty& target, const Loc& loc);
+    std::pair<V*, Values> tupleAlternatives(const Value& value, const Ty& heads, const Loc& loc);
+    VariantSelection selectVariant(const Value& value, llvm::ArrayRef<Ty> targets, const Loc& loc);
     Value asVariant(const Value& value, const Ty& type, const Loc& loc);
     Value logicalTuple(const Value& value, const Loc& loc);
-    Value mergeValues(const Values& values, const std::vector<Block*>& exits, const Ty& type,
-                      const Loc& loc, bool localProduct = false);
+    Value mergeValues(const Values& values, JoinEdges exits, const Ty& type, const Loc& loc,
+                      bool localProduct = false);
     void planCalls();
     struct BindVariant {
         RuntimeNode site;
@@ -295,12 +350,11 @@ class Emitter {
     static bool booleanType(const Ty& type);
     static bool statusUnion(const Ty& type);
     static bool record(const Ty& type);
-    static bool signedInt(const Ty& type);
     struct NumericLayout {
         llvm::StructType* slot;
         T* integer;
-        bool isSigned;
         unsigned formats;
+        std::optional<IntegerStorage> integers;
     };
     struct EncodedNumeric {
         V* tag;
@@ -308,24 +362,26 @@ class Emitter {
         llvm::StructType* slot;
     };
     static bool numericUnion(const Ty& type);
+    V* numericMember(const Value& value, const Ty& type, const Loc& loc);
+    Value numericColumn(Value value, const Ty& type, const Loc& loc);
     NumericLayout numericLayout(const Ty& type, const Loc& loc);
     void describeNumeric(llvm::json::Object& info, const Ty& type, const Loc& loc);
-    V* fitsNumeric(const Value& integer, const Ty& type, const Loc& loc);
     EncodedNumeric encodeNumeric(const Value& value, const Ty& type, const Loc& loc);
     Value unpackNumeric(const Ty& type, V* tag, V* bits, const Loc& loc, bool validate = false);
-    Normal mergeNumeric(const Values& values, const std::vector<Block*>& exits, const Ty& expected,
-                        const Loc& loc);
-    Value numericTuple(const Value& value, std::vector<unsigned> choices, Block* failure,
-                       const Loc& loc);
+    Normal mergeNumeric(const Values& values, JoinEdges exits, const Ty& expected, const Loc& loc);
+    Value tupleField(const Value& value, size_t field, llvm::ArrayRef<unsigned> choices,
+                     const Loc& loc);
     Value narrowNumeric(Value value, const Ty& type, const Loc& loc);
     V* compareNumeric(const std::string& op, const Value& lhs, const Value& rhs, const Loc& loc);
     Value castNumeric(const RuntimeNode& node, const Value& value);
     T* storage(const Ty& type, const Loc& loc, bool nativeABI = false);
     Ty resultType(const Ty& type, bool& tagged, const Loc& loc);
     Value unpack(const Ty& type, V* scalar, V* length, const Loc& loc);
-    std::pair<Value, V*> readPayload(const Ty& payload, T* type, V* dest, V* status, const Loc& loc);
+    std::pair<Value, V*> readPayload(const Ty& payload, T* type, V* dest, V* status, const Loc& loc,
+                                     const NativeImage* image = nullptr);
     V* pack(const Value& value, const Ty& type, const Loc& loc);
     V* fits(const Value& value, const Ty& type, const Loc& loc);
+    V* fitsStorage(const Value& value, const IntegerStorage& storage, const Ty& facts);
     V* finite(V* value);
     void validateIndices(const Values& inputs);
     Normal indexedLiteral(const RuntimeNode& node, const Ty& type, Env& env);
@@ -335,7 +391,9 @@ class Emitter {
     void declare(const RuntimeModule& module, const RuntimeFunction& function);
     void define(Definition& definition);
     std::optional<Reduction> reduction();
-    void loop(const Reduction* proof);
+    void loop(const Reduction* proof, const Values& initial);
+    Value loopImage(Value value, llvm::PHINode* address);
+    void completeLoopImage(const Value& value, const NativeImage& image, const Loc& loc);
     void preserveLoopInputs(const Values& inputs);
     llvm::json::Object describe(const Ty& type, const Loc& loc);
 
@@ -404,7 +462,8 @@ class Emitter {
     std::optional<Value> directCall(const RuntimeNode& node, const Definition& callee, Env& env,
                                     bool terminal = false);
     void loopBack(const RuntimeNode& tail, Env& env);
-    bool compatibleTail(const Definition& callee) const;
+    bool refinedResult(const Definition& callee);
+    bool compatibleTail(const Definition& callee);
     bool forwardTail(const RuntimeNode& node, const Definition& callee, std::vector<V*>& args,
                      V* dest);
     std::optional<std::vector<V*>> arguments(const RuntimeNode& node, const Definition& target,

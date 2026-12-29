@@ -287,9 +287,44 @@ def check_record():
     assert read(Packet(255, -1024)) == -769
 
 
+def check_public(level):
+    class Option(c.Structure):
+        _fields_ = [("tag", BYTE), ("payload", BYTE)]
+
+    directory = WORK / "public" / f"O{level}"
+    producers, producer, _ = build("abi_public", directory / "out", level, ["--no-inline"])
+    readers, reader, _ = build("abi_input", directory / "in", level, ["--no-inline"])
+    output = producers["choose"]["payload"]
+    param = readers["read"]["parameters"][0]
+    assert output["passing"] == "caller-owned result slot"
+    assert param["passing"] == "pointer"
+    assert param == {**output, "passing": "pointer", "stride": c.sizeof(Option)}
+    assert output["bytes"] == c.sizeof(Option) and output["alignment"] == c.alignment(Option)
+    assert (output["tag_offset"], output["tag_bits"], output["payload_offset"]) == (0, 8, 1)
+    assert [(arm["ordinal"], arm["tag"], arm["arity"]) for arm in output["constructors"]] == [
+        (0, "none", 0), (1, "ok", 2)]
+    choose = getattr(producer, producers["choose"]["symbol"])
+    choose.argtypes = [c.POINTER(Option), BYTE, BYTE]
+    read = getattr(reader, readers["read"]["symbol"])
+    read.argtypes = [c.POINTER(SHORT), c.POINTER(Option)]
+    for n in range(257):
+        item = Option(255, 255)
+        present = n < 256
+        assert choose(item, present, n & 255) == 0
+        assert (item.tag, item.payload) == (int(present), n if present else 0)
+        if not present:
+            item.payload = 255  # An inactive input byte is irrelevant.
+        result = SHORT(999)
+        assert read(result, item) == 0 and result.value == n
+    for tag in range(2, 256):
+        result = SHORT(999)
+        assert read(result, Option(tag, 0)) == 2 and result.value == 999
+    assert read(result, None) == 2 and result.value == 999
+
+
 check_record()
-for module in ("abi_input", "abi_public"):
-    run(EBI, "build", SOURCE / (module + ".ebi"), "-o", WORK / module, error="E_LLVM_UNSUPPORTED")
+for level in range(4):
+    check_public(level)
 for normalization in (True, False):
     mode = "normalized" if normalization else "original"
     flags = ["--no-inline"] + ([] if normalization else ["--no-monad-normalization"])

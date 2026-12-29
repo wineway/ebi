@@ -1,0 +1,20 @@
+-module(aggregate_peer).
+-export_ebi([relay/1, take/1, shuffle/1, response/1, reorder/1]).
+
+-spec relay(T) -> T.
+relay(X) -> X.
+
+-spec take(none | {v, u8()}) -> u16().
+take(none) -> 256;
+take({v, X}) -> X.
+
+-spec shuffle(a | b | c) -> b | c | a.
+shuffle(X) -> X.
+
+-spec response({ok, u8()} | {error, a} | {error, b}) ->
+    {error, b} | {ok, u8()} | {error, a}.
+response(X) -> X.
+
+-spec reorder(none | {some, {u8(), {i32(), boolean()}}}) ->
+    {some, {u8(), {i32(), boolean()}}} | none.
+reorder(X) -> X.

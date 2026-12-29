@@ -193,10 +193,11 @@ def finite(ebi, root):
         subprocess.run([root / "host"], cwd=root, check=True, timeout=30)
     # A finite declaration still requires its prover. Unsupported fields
     # must be rejected even when no client selects their constructor.
+    module = source.read_text()
+    declarations = re.sub(r"(?m)^-export\(.*\)\.\n", "", module.split("-layout(color", 1)[0])
     for text, expected in [
-        (source.read_text(), "E_ROCQ_TOOL"),
-        (source.read_text().replace("{i16(),f32()}", "fun(() -> u32())")
-         .split("-layout(color", 1)[0].replace("-export([round/1]).", ""), "E_ROCQ_UNSUPPORTED"),
+        (module, "E_ROCQ_TOOL"),
+        (declarations.replace("{i16(),f32()}", "fun(() -> u32())"), "E_ROCQ_UNSUPPORTED"),
         ("-module(finite).\n-inductive([tree/1]).\n"
          "-type tree(A) :: {leaf,A} | {branch,tree(A),tree(A)}.\n", "E_ROCQ_UNSUPPORTED"),
     ]:

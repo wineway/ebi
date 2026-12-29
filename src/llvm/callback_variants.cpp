@@ -368,7 +368,13 @@ std::optional<Value> Emitter::emitCallback(const RuntimeNode& node, Env& env, bo
     // use the same checked clauses, including repeated calls and changed errors.
     auto incoming = owners;
     const auto& outputType = tupleScope && contains(fn.output, K::Var) ? callSite->type : fn.output;
-    auto result = bind ? lowerBind(*bind, inputs, {}, false) : selection(fn, inputs, outputType);
+    // A forwarding specialization preserves a tail position only through
+    // an unbroken chain of tail calls. Apply the same terminal lowering as
+    // a direct case when neither tuple adaptation nor cleanup is pending.
+    const bool finishBind = tailCall && !tupleScope && owners.empty() && afterScopes.empty() &&
+                            sameNativeType(outputType, current->source.output);
+    auto result =
+        bind ? lowerBind(*bind, inputs, {}, finishBind) : selection(fn, inputs, outputType);
     expanding.erase(key);
     if (owners != incoming)
         reject(loc, "callback specialization changed the caller's cleanup obligations");

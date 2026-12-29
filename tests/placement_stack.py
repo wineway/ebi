@@ -99,7 +99,9 @@ def evidence(dest, dump):
 
 def rejections(host, dest):
     source = host.out / "unsupported.ebi"
-    for field in ("ok", "boolean()"):
+    # Public fixed fields have their own representation. A stack hint
+    # elsewhere in this module cannot make open atoms representable.
+    for field in ("ok", "boolean()", "atom()"):
         source.write_text(f"""-module(unsupported).
 -export([read/1, placed/1]).
 -spec read({{{field}, u8()}}) -> u8().
@@ -107,8 +109,18 @@ read({{_, X}}) -> X.
 -spec placed(u8()) -> u8().
 placed(X) -> {{Y}} = stack:hint({{X}}), Y.
 """)
-        message = host.run(host.ebi, "build", source, "-o", dest, error="E_LLVM_UNSUPPORTED")
-        check("requires scalar aggregate fields" in message, message)
+        if field == "atom()":
+            message = host.run(host.ebi, "build", source, "-o", dest, error="E_LLVM_UNSUPPORTED")
+            check("no fixed native field representation for atom()" in message, message)
+            continue
+        folder = host.out / "aggregate"
+        host.run(host.ebi, "build", source, "-o", folder)
+        abi = json.loads((folder / "unsupported.abi.json").read_text())
+        reader = next(e for e in abi["entries"] if e["function"] == "unsupported:read/1")
+        param = reader["parameters"][0]
+        check(param["passing"] == "pointer" and param["offsets"] == [0, int(field != "ok")],
+              param)
+        check([s["symbol"] for s in abi["stack_sites"]] == ["ebi_11_unsupported_placed_1"], abi)
 
     def reject(body, reason):
         text = "-module(unsupported).\n" + dedent(body).strip() + "\n"

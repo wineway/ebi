@@ -44,7 +44,7 @@ class Lowering {
         auto out = std::make_shared<RuntimeExpr>(x->op, x->loc, x->text);
         out->module = x->module;
         out->fullExpression = full;
-        out->type = x->type ? layoutExtents(erasedType(x->type)) : Ty{};
+        out->type = x->type ? layoutType(erasedType(x->type), LayoutView::Runtime) : Ty{};
         out->valueId = x->valueId;
         out->binding = x->binding;
         if (auto it = variants.find(x->valueId); it != variants.end())
@@ -283,11 +283,12 @@ RuntimeProgram lower(Verified checked) {
             RuntimeFunction function{f.runtimeKey(), f.loc, f.exported, {}, key, f.checkedExport,
                                      f.requirements};
             for (auto& t : f.sig->inputs)
-                if (!ghost(t)) function.inputs.push_back(layoutExtents(t));
+                if (!ghost(t))
+                    function.inputs.push_back(layoutType(t, LayoutView::Runtime));
             // An exclusive view carries a runtime handle even in a module
             // that only reads it and never creates the original loan.
             out.needsMemory |= std::ranges::any_of(function.inputs, writableSlice);
-            function.output = layoutExtents(f.sig->output);
+            function.output = layoutType(f.sig->output, LayoutView::Runtime);
             function.requested = !f.specialization.requests.empty();
             function.instance = f.instanceOf != nullptr;
             if (auto* source = lengthTemplate(p, f))

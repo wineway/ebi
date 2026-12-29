@@ -1,0 +1,92 @@
+-module(aggregate_heads).
+-export([make/2, join/2, from_bool/2, unpack/1, pack/1, partition/2,
+         ordered/2, reply/2, expose/2, wrap/2, via/2, tags/2, aliases/1,
+         mixed/3, different/3, shared/3, alternate/3, alternative/3, observed/3]).
+
+-type key() :: a | b.
+-type entry() :: {a,u8()} | {b,u8()}.
+-type reason() :: missing | stale.
+-type status() :: {ok,reason()} | {error,reason()}.
+
+-spec make(key(), u8()) -> entry().
+make(K, X) -> {K, X}.
+
+-spec join(boolean(), u8()) -> entry().
+join(B, X) ->
+    K = case B of true -> a; false -> b end,
+    {K, X}.
+
+-spec from_bool(boolean(), u8()) -> {true,u8()} | {false,u8()}.
+from_bool(B, X) -> {B, X}.
+
+-spec unpack(entry()) -> {key(), u8()}.
+unpack({K, N}) -> {K, N}.
+
+-spec pack({key(), u8()}) -> entry().
+pack(X) -> X.
+
+-spec aliases(entry()) -> entry().
+aliases({K, N}) -> {K, N}.
+
+-spec partition(key(), u8()) -> {b,u8()} | {a,0} | {a,1..255}.
+partition(K, N) -> {K, N}.
+
+-spec label(boolean()) -> key().
+label(true) -> a;
+label(false) -> b.
+
+-spec byte_value(u8()) -> u8().
+byte_value(X) -> X.
+
+-spec ordered(boolean(), u8()) -> entry().
+ordered(B, X) -> {label(B), byte_value(X)}.
+
+-spec reply(ok | error, reason()) -> status().
+reply(K, R) -> {K, R}.
+
+-spec expose(ok | error, reason()) -> {saved,status()}.
+expose(K, R) -> {saved, reply(K,R)}.
+
+-spec wrap(key(), u8()) -> {saved,entry()}.
+wrap(K, N) -> {saved, {K,N}}.
+
+-spec receive_entry(entry()) -> u16().
+receive_entry({a,X}) -> X;
+receive_entry({b,_}) -> 256.
+
+-spec via(key(), u8()) -> u16().
+via(K, N) -> receive_entry({K,N}).
+
+-spec tags(b | c | a, u8()) -> {c,u8()} | {a,u8()} | {b,u8()}.
+tags(K, X) -> {K,X}.
+
+%% Distinct alternatives can carry fields that cannot share an SSA column.
+-spec mixed(boolean(), key(), u8()) -> entry() | {c,float()}.
+mixed(B, K, N) ->
+    X = case B of true -> {K,N}; false -> {c,1.0} end,
+    X.
+
+-spec different(boolean(), key(), u8()) -> entry() | {c,boolean(),u8()}.
+different(B, K, N) ->
+    X = case B of true -> {K,N}; false -> {c,B,N} end,
+    X.
+
+-spec shared(boolean(), key(), u8()) -> entry() | {a,{v,u8()}} | {b,{v,u8()}}.
+shared(B, K, N) ->
+    X = case B of true -> {K,N}; false -> {K,{v,N}} end,
+    X.
+
+-spec alternate(boolean(), key(), u8()) -> entry() | {c,{u8(),boolean()}}.
+alternate(B, K, N) ->
+    X = case B of true -> {K,N}; false -> {c,{N,B}} end,
+    X.
+
+-spec alternative(boolean(), ok | error, reason()) -> status().
+alternative(B, K, N) ->
+    X = case B of true -> {K,N}; false -> {error,missing} end,
+    X.
+
+-spec observed(boolean(), key(), u8()) -> u16().
+observed(B, K, N) ->
+    X = case B of true -> {K,N}; false -> {c,N} end,
+    case X of {a,X1} -> X1; {b,_} -> 256; {c,_} -> 257 end.

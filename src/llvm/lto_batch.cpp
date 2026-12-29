@@ -104,7 +104,7 @@ bool sameScalar(const llvm::Type* a, const llvm::Type* b) {
 
 bool compatible(const Export& target, const llvm::Function& copy) {
     auto scalar = [](const Ty& t) {
-        return simpleInt(t) || t->kind == K::Float || equal(t, boolean());
+        return integerDomain(t) || t->kind == K::Float || equal(t, boolean());
     };
     auto& fn = target.function;
     auto abi = [](const llvm::Function& f) {

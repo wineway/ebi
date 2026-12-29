@@ -64,6 +64,24 @@ def command(*args, rejection=None):
     return p
 
 
+def function_ir(ir, symbol):
+    match = re.search(rf"^define [^\n]*@{re.escape(symbol)}\(.*?^\}}", ir, re.M | re.S)
+    assert match, symbol
+    return match.group()
+
+
+def check_result_transfer(ir, symbol, forward):
+    """A single tail position must forward %out or use independent result storage."""
+    body = function_ir(ir, symbol)
+    calls = re.findall(r"(?:musttail )?call i32 @ebi[^(\n]+\(ptr ([^,)]+)", body)
+    assert len(calls) == 1, body
+    assert (calls[0] == "%out") == forward, body
+    assert ("musttail call" in body) == forward, body
+    if forward:
+        assert "alloca " not in body and " = load " not in body, body
+    return body
+
+
 def machine_code(tools, obj):
     """Use ELF function sizes to exclude alignment padding between x86 symbols."""
     dump = command(tools.objdump, "-drt", "--x86-asm-syntax=intel", obj).stdout
