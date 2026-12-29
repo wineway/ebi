@@ -24,6 +24,8 @@ class ClosedCalls {
     std::map<const IR*, bool> checked;
 
 public:
+    // Only bodies with a freshly checked counter and acyclic turn qualify.
+    llvm::SmallPtrSet<const IR*, 8> countdowns;
     bool operator()(const IR& root) {
         std::vector<std::pair<const IR*, bool>> todo{{&root, false}};
         while (!todo.empty()) {
@@ -42,9 +44,10 @@ public:
             if (fn->isDeclarationForLinker() || !fn->doesNotThrow() || fn->hasGC() ||
                 fn->hasPersonalityFn() || fn->isVarArg())
                 return false;
-            for (auto scc = llvm::scc_begin(fn); !scc.isAtEnd(); ++scc)
-                if (scc.hasCycle())
-                    return false;
+            if (!countdowns.contains(fn))
+                for (auto scc = llvm::scc_begin(fn); !scc.isAtEnd(); ++scc)
+                    if (scc.hasCycle())
+                        return false;
             todo.emplace_back(fn, true);
             for (const auto& instruction : llvm::instructions(fn)) {
                 if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
@@ -171,7 +174,7 @@ bool CommitPaths::complete(const IR& fn, const Call* forward) const {
 // Validate each complete success path using actual SSA operands. Even a
 // well-typed store of an equal-width neighbor cannot justify omitting a field.
 bool checkCommits(const IR& fn, Struct* type, const Groups& groups, const RecordReuseSite* update,
-                  bool local, llvm::ArrayRef<Store*> scratch) {
+                  bool local, llvm::ArrayRef<const Store*> scratch) {
     auto* dest = fn.getArg(0);
     auto* input = update && !local ? fn.getArg(1 + update->input) : nullptr;
     if (groups.empty() || !dest->getType()->isPointerTy() ||
@@ -205,6 +208,30 @@ bool checkCommits(const IR& fn, Struct* type, const Groups& groups, const Record
     return paths.complete(fn);
 }
 
+bool directAccess(const Value& root, const Value* ptr, const llvm::User* use, Struct* type,
+                  Accept accept) {
+    if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(use);
+        cmp && cmp->isEquality() && llvm::isa<llvm::ConstantPointerNull>(cmp->getOperand(1)))
+        return true;
+    if (auto* call = llvm::dyn_cast<Call>(use))
+        return accept(call, ptr);
+    auto pos = field(use, &root, type);
+    if (!pos)
+        return false;
+    for (auto* op : use->users()) {
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(op)) {
+            if (!load->isSimple() || load->getType() != type->getElementType(*pos) ||
+                !accept(load, ptr))
+                return false;
+        } else if (auto* store = llvm::dyn_cast<Store>(op)) {
+            if (store->getPointerOperand() != use || !accept(store, ptr))
+                return false;
+        } else
+            return false;
+    }
+    return true;
+}
+
 // A record pointer has a deliberately small set of uses. No storing the
 // address, pointer arithmetic into padding, opaque calls, or loop backedges.
 bool accesses(const Value& root, Struct* type, Accept accept) {
@@ -218,29 +245,8 @@ bool accesses(const Value& root, Struct* type, Accept accept) {
                 pending.push_back(phi);
                 continue;
             }
-            if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(use);
-                cmp && cmp->isEquality() &&
-                llvm::isa<llvm::ConstantPointerNull>(cmp->getOperand(1)))
-                continue;
-            if (auto* call = llvm::dyn_cast<Call>(use)) {
-                if (!accept(call, ptr))
-                    return false;
-                continue;
-            }
-            auto pos = field(use, &root, type);
-            if (!pos)
+            if (!directAccess(root, ptr, use, type, accept))
                 return false;
-            for (auto* op : use->users()) {
-                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(op)) {
-                    if (!load->isSimple() || load->getType() != type->getElementType(*pos) ||
-                        !accept(load, ptr))
-                        return false;
-                } else if (auto* store = llvm::dyn_cast<Store>(op)) {
-                    if (store->getPointerOperand() != use || !accept(store, ptr))
-                        return false;
-                } else
-                    return false;
-            }
         }
     }
     return true;
@@ -334,7 +340,7 @@ bool received(const Call& call, Struct* type) {
 }
 
 bool definition(const IR& fn, Struct* type, const Groups& groups, const RecordReuseSite* update,
-                bool local, llvm::ArrayRef<Store*> scratch) {
+                bool local, llvm::ArrayRef<const Store*> scratch) {
     if (fn.arg_empty() || (update && !local && 1 + update->input >= fn.arg_size()) ||
         !checkCommits(fn, type, groups, update, local, scratch))
         return false;
@@ -451,6 +457,18 @@ SuspensionMap RecordReuseIR::suspension(const RuntimeProgram& program,
     SuspensionFacts facts;
     if (matchesEmission(ir) && ir.getDataLayout().getPointerSizeInBits() == program.wordBits) {
         ClosedCalls closed;
+        std::map<const RuntimeFunction*, SuspensionFacts::Countdown> bounded;
+        for (const auto& module : program.modules)
+            for (const auto& fn : module.functions) {
+                if (!loops.contains(&fn))
+                    continue;
+                auto proof = recordCountdown(module, fn);
+                auto* body = ir.getFunction(symbol(module.name, fn.key));
+                if (proof && body && counted(fn, *body, *proof)) {
+                    closed.countdowns.insert(body);
+                    bounded[&fn] = {proof->iterations, proof->tail};
+                }
+            }
         std::set<const RuntimeFunction*> verified;
         // A fully loaded slot alone cannot establish the identity of its
         // call site. Duplicated or untraced calls lose the tuple proof.
@@ -472,6 +490,8 @@ SuspensionMap RecordReuseIR::suspension(const RuntimeProgram& program,
                                          [&](const IR* copy) { return closed(*copy); }))
                     continue;
                 verified.insert(&fn);
+                if (bounded.contains(&fn))
+                    facts.countdowns.emplace(&fn, bounded.at(&fn));
                 if (fixedTuple(fn, *body) && llvm::all_of(body->users(), [&](const auto* user) {
                         return witnessed.contains(user);
                     }))
@@ -538,7 +558,24 @@ bool RecordReuseIR::valid(const RuntimeModule& owner, const llvm::Module& ir,
         }
     }
 
+    // Verify each permutation as a whole before using any of its slots.
+    // Selection in either emission still needs the ordinary per-call proof.
     ClosedCalls closed;
+    std::map<const RuntimeFunction*, std::pair<const RecordReuseLoop*, Struct*>> layouts;
+    for (const auto& [node, site] : plan) {
+        if (!site.reason.empty() || !site.loop || layouts.contains(site.caller))
+            continue;
+        auto& [loop, type] = layouts[site.caller];
+        loop = site.loop.get();
+        auto* body = ir.getFunction(symbol(owner.name, site.caller->key));
+        auto proof = recordCountdown(owner, *site.caller);
+        if (body && proof && *proof == site.loop->countdown &&
+            counted(*site.caller, *body, *proof)) {
+            type = loopStorage(*site.caller, *body, plan, site, local);
+            if (type)
+                closed.countdowns.insert(body);
+        }
+    }
     std::map<const IR*, llvm::DominatorTree> dominators;
     auto validSite = [&](const RuntimeExpr* node, const RecordReuseSite& site) {
         if (!functions.contains(site.caller) || !functions.contains(site.callee) || !site.version ||
@@ -575,16 +612,28 @@ bool RecordReuseIR::valid(const RuntimeModule& owner, const llvm::Module& ir,
                       call->getAttributes().getParamAttrs(0).hasAttributes()))
             return false;
 
-        auto* slot =
-            llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(local ? 0 : 1 + site.input));
-        auto* type = slot ? llvm::dyn_cast<Struct>(slot->getAllocatedType()) : nullptr;
-        if (!slot || slot->getFunction() != from || !matches(*slot, type, output))
-            return false;
+        Struct* type{};
+        llvm::AllocaInst* slot{};
+        if (site.loop) {
+            auto [loop, physical] = layouts.at(site.caller);
+            type = physical;
+            if (!type || loop != site.loop.get() || !site.loop->updates.contains(node))
+                return false;
+        } else {
+            slot =
+                llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(local ? 0 : 1 + site.input));
+            type = slot ? llvm::dyn_cast<Struct>(slot->getAllocatedType()) : nullptr;
+            if (loops.contains(site.caller) || !slot || slot->getFunction() != from ||
+                !matches(*slot, type, output))
+                return false;
+        }
         if (site.chain) {
             if (!chain(owner, ir, site, type, local))
                 return false;
         } else if (!commits.contains(to) || !definition(*to, type, commits.at(to), &site, local))
             return false;
+        if (site.loop)
+            return true;
         if (!local) {
             auto* out = llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(0));
             if (!out || out == slot || !matches(*out, type, output))

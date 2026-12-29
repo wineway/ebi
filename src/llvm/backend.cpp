@@ -44,6 +44,7 @@ struct PreparedModule {
 
 struct RecordTrial {
     std::set<std::string> implementations;
+    std::map<std::string, uint64_t> countdowns;
     Options options;
 };
 
@@ -675,7 +676,8 @@ public:
                 translate(program, source, *ir, probe, plan->versionLoops && plan->level >= 2,
                           lowering, plan->host ? &*plan->host : nullptr);
             if (trial.applied)
-                plan->recordTrial.emplace(std::move(trial.implementations), options);
+                plan->recordTrial.emplace(std::move(trial.implementations),
+                                          std::move(trial.countdowns), options);
             if (!plan->handoff && !report.getArray("handoffs")->empty()) {
                 plan->handoff = source.loc;
                 for (auto& function : source.functions) {
@@ -880,8 +882,9 @@ public:
             if (const auto& trial = plan.recordTrial) {
                 auto copy = llvm::CloneModule(module);
                 generate(*copy, *machine, path, llvm::CodeGenFileType::ObjectFile);
-                recordBounds = recordReuseBounds(source, trial->implementations, *prepared.ir,
-                                                 module, *openObject(path).getBinary());
+                recordBounds =
+                    recordReuseBounds(source, trial->implementations, trial->countdowns,
+                                      *prepared.ir, module, *openObject(path).getBinary());
                 if (!recordBounds) {
                     // This single host object is still private staging data.
                     // Regenerate its entire batch with the same checks, but

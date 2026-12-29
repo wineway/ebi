@@ -35,7 +35,9 @@ endif()
 ebi_test(llvm_aggregates llvm_aggregates.py "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}" ${aggregate_host})
 ebi_test(llvm_record_reuse llvm_record_reuse.py "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}")
 ebi_test(record_reuse_table record_reuse_table.py "${EBI_BENCH_CLANG}")
-ebi_test(record_reuse_replay record_reuse_replay.py "$<TARGET_FILE:test_llvm_probe>")
+ebi_test(llvm_record_loops llvm_record_loops.py "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}")
+ebi_test(record_reuse_loops record_reuse_loops.py "${EBI_BENCH_CLANG}")
+ebi_test(record_reuse_replay record_reuse_replay.py "$<TARGET_FILE:test_llvm_probe>" "${EBI_OBJDUMP}")
 set(publication_probe)
 if(EBI_ENABLE_RUNTIME)
     set(publication_probe "$<TARGET_FILE:test_llvm_probe>")
@@ -117,6 +119,10 @@ add_test(NAME entry_measurement COMMAND "${Python3_EXECUTABLE}" -B
     --ebi "$<TARGET_FILE:ebi>" --cxx "${EBI_BENCH_CLANG}" --objdump "${EBI_OBJDUMP}"
     --output "${PROJECT_BINARY_DIR}/entry-measurement")
 set_tests_properties(entry_measurement PROPERTIES TIMEOUT 180 ENVIRONMENT "${compiler_env}")
+add_test(NAME record_reuse_measurement COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/benchmarks/native/record_reuse/measure.py" --smoke
+    --ebi "$<TARGET_FILE:ebi>" --cxx "${EBI_BENCH_CLANG}" --objdump "${EBI_OBJDUMP}")
+set_tests_properties(record_reuse_measurement PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 add_test(NAME cpu_measurement COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/benchmarks/native/dispatch.py" --smoke
     --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"

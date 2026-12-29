@@ -96,6 +96,33 @@ llvm-readelf-21 --stack-sizes build/record-table/live.o
 
 Follow the address passed to `empty/0` and both calls to `put/3` in `live.before.ll`, then check `live.ll` and the disassembly. In `latest/2` and `saved/2`, both updates use the original 48-byte temporary. The saved byte in `saved/2` is independent. In `both/2` and `alias_old/2`, the second update uses a separate result so the first table remains readable. Count the helper's group and lookup temporaries separately when measuring stack use.
 
+### Carrying records through a tail loop
+
+In [`turns.ebi`](../tests/record_reuse/turns.ebi), `exchange/3` updates the left record and gives the next iteration the old right record and the updated left record, in that order. For a nonzero count, the compiler initializes two independent working locations from the validated inputs before the loop, even when the host passes the same address twice. The backedge exchanges the two addresses together. Each update writes just the middle field. The host inputs stay read-only and the caller receives a separate result on success.
+
+```sh
+build/no-gc/ebi build tests/record_reuse/turns.ebi -O3 --no-inline \
+    --emit-llvm --opt-report -o build/record-loop
+llvm-objdump-21 -dr --no-show-raw-insn build/record-loop/turns.o
+python3 -c 'import json; print(json.load(open("build/record-loop/turns.opt.json"))["record_reuse"])'
+```
+
+Follow the `loop.slot` allocations and pointer PHIs in `turns.before.ll`. The backedge of `advance/2` carries one address, `exchange/3` swaps two and `ring/4` rotates three. Inspect the argument to the private `step/2` call in `turns.ll` and the object. With inlining enabled, LLVM may keep some fields in registers.
+
+The current implementation recognizes two clauses with an unconditional zero case and one direct self-tail call that subtracts one from an unsigned 8-, 16- or 32-bit counter. The parameters are machine integers and flat native records of the result type. Each carried record must map to exactly one next position, unchanged or after a verified private update. Each rotation must include an update. If one transfer loses its proof, the entire permutation keeps ordinary storage. Multiple backedges, mutual recursion and a live old version also keep the ordinary lowering.
+
+The initial zero case in `exchange/3` returns the left input directly. The compiler validates all arguments before testing the count. When the entire zero clause simply returns a record argument of the exact result type, the compiler can read the result from that input without initializing the working copies. A [checked expression or cleanup](../tests/record_reuse/zero.ebi) in the zero clause must still run.
+
+Argument order matters. In `earlier/3` the old middle field has already been read when the update begins. In `later/3` the final argument still needs that field. In `checked/4` a later argument can fail after a successful local update. Failure preserves the original status, prevents the next iteration and leaves the caller's result untouched.
+
+In [`meters.ebi`](../tests/record_reuse/meters.ebi), `act/3` alternates between channels in a panel with 16- and 32-bit fields. With inlining enabled, the loop keeps its private `adjust/3` call and LLVM can fold the verified `signal/2` reader into that update. This choice requires one eligible reader call and an update used only by verified loops. Shared updates and competing reader sites keep the ordinary inlining policy. With `--no-inline`, the calls remain separate.
+
+The compiler checks [progress and work](../spec/07-functions-effects.md#no-suspend) separately from [storage and lifetime](../spec/11-runtime-interop.md#record-reuse). It verifies the loop in ordinary and selected IR, checks the optimized loop bound and decodes the actual x86-64 control flow. The machine check must find a guarded decrement that accounts for every cycle. It checks register aliases and stack changes on every path back to the guard. A counter live across a call must use a register preserved by the compiler-generated System V calling convention. Only verified direct calls in the closed graph qualify. [Submitted objects and batches](../spec/11-runtime-interop.md#optimization-binding-and-publication) must match an independent build byte for byte.
+
+For a retained machine loop, `instruction_bound` charges the entire decoded body and all its call sites for each possible turn, including the final check. An 8-bit countdown can require 256 turns. The [stack bound](native-stack.md) counts simultaneously live frames and stays independent of the number of turns. A failed target check or an overflowing work bound withdraws the optimization. Mandatory entries that require acyclic code still require it.
+
+The [fixed-capacity benchmark](../benchmarks/native/record_reuse/README.md) compares Ebi builds with the [C++ implementation](../benchmarks/native/record_reuse/reference.cpp) using one update per call with inlining disabled and eight per batch with optimization enabled. It checks complete tables, including the previous version when requested. The [paired measurements](../benchmarks/native/record_reuse/pairs.py) separate overwrites, mixed insertions, cross-group hits, full-table failures and retained versions.
+
 ## CPU selection for integer reductions
 
 ```sh

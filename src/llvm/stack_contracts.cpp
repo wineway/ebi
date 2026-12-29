@@ -327,7 +327,10 @@ References references(const Claim& c, const Object& object, const Symbol& fn, ui
 // graph itself rather than rejecting every backward branch. Acyclicity
 // makes the size of the decoded body an upper bound on executed instructions.
 using Edges = std::map<uint64_t, std::vector<uint64_t>>;
-bool acyclic(const Edges& edges) {
+using Countdowns = std::map<std::string, uint64_t>;
+using Instructions = std::map<uint64_t, llvm::MCInst>;
+
+bool acyclic(const Edges& edges, std::vector<uint64_t>* order = nullptr) {
     std::map<uint64_t, size_t> degree;
     for (const auto& [point, successors] : edges) {
         degree.try_emplace(point, 0);
@@ -345,6 +348,8 @@ bool acyclic(const Edges& edges) {
     while (!ready.empty()) {
         auto point = ready.back();
         ready.pop_back();
+        if (order)
+            order->push_back(point);
         ++visited;
         for (auto target : edges.at(point))
             if (!--degree.at(target))
@@ -359,8 +364,129 @@ struct Code {
     const llvm::MCInstrAnalysis& analysis;
     const llvm::MCInstrInfo& instructions;
     const llvm::MCRegisterInfo& registers;
+    const Countdowns& countdowns;
     std::map<Address, Symbol> functions;
     std::set<Address> ambiguous;
+
+    // Cutting the continuation of a checked decrement must leave a DAG.
+    // DEC tests the result for zero. SUB by one can also test the input
+    // for zero via the borrow flag. Even an arbitrary initial register
+    // value permits at most 2^width visits to any one instruction.
+    uint64_t countdown(Edges& edges, const Instructions& code,
+                       const std::set<uint64_t>& branches) const {
+        auto step = code.end(), guard = code.end();
+        unsigned bits{}, continuation{};
+        for (auto it = code.begin(); it != code.end(); ++it) {
+            const auto& dec = it->second;
+            const auto op = instructions.getName(dec.getOpcode());
+            const unsigned width = op == "DEC8r" || op == "SUB8ri"      ? 8
+                                   : op == "DEC16r" || op == "SUB16ri8" ? 16
+                                   : op == "DEC32r" || op == "SUB32ri8" ? 32
+                                                                        : 0;
+            if (!width || std::next(it) == code.end())
+                continue;
+            const bool sub = op.starts_with("SUB");
+            if (sub && (dec.getNumOperands() != 3 || !dec.getOperand(2).isImm() ||
+                        dec.getOperand(2).getImm() != 1))
+                continue;
+            // Register allocation can schedule a reload between the
+            // decrement and the flag consumer. No jump may bypass either.
+            auto test = std::next(it);
+            while (test != code.end() && !branches.contains(test->first)) {
+                const auto move = instructions.getName(test->second.getOpcode());
+                if (move != "MOV64rm" && move != "MOV64rr" && move != "MOV64mr")
+                    break;
+                ++test;
+            }
+            if (test == code.end())
+                continue;
+            const auto& [pc, jump] = *test;
+            const auto branch = instructions.getName(jump.getOpcode());
+            if ((branch != "JCC_1" && branch != "JCC_4") || branches.contains(pc) ||
+                edges.at(pc).size() != 2 || jump.getNumOperands() != 2 ||
+                !jump.getOperand(1).isImm())
+                continue;
+            const auto cc = jump.getOperand(1).getImm();
+            // E/NE test zero. B/AE test borrow after SUB. The first
+            // successor is fallthrough and the second is the jump target.
+            if (cc != 4 && cc != 5 && !(sub && (cc == 2 || cc == 3)))
+                continue;
+            if (step != code.end())
+                return 0;
+            step = it;
+            guard = test;
+            bits = width;
+            continuation = cc == 5 || cc == 3;
+        }
+        if (step == code.end())
+            return 0;
+        const auto& dec = step->second;
+        if (dec.getNumOperands() < 2 || !dec.getOperand(0).isReg() || !dec.getOperand(1).isReg() ||
+            dec.getOperand(0).getReg() != dec.getOperand(1).getReg())
+            return 0;
+        const auto counter = dec.getOperand(0).getReg();
+        auto& next = edges.at(guard->first);
+        std::set<uint64_t> reachable{next[continuation]};
+        next.erase(next.begin() + continuation);
+        std::vector<uint64_t> order;
+        if (!acyclic(edges, &order))
+            return 0;
+
+        // A rotated loop can span disjoint address ranges. Check exactly
+        // those instructions on a path from continuation to decrement.
+        for (auto pc : order)
+            if (reachable.contains(pc))
+                reachable.insert(edges.at(pc).begin(), edges.at(pc).end());
+        if (!reachable.contains(step->first))
+            return 0;
+        bool preserved = false;
+        for (auto reg : registers.superregs_inclusive(counter)) {
+            llvm::StringRef name = registers.getName(reg);
+            if (name == "RSP")
+                return 0;
+            preserved |= name == "RBX" || name == "RBP" || name == "R12" || name == "R13" ||
+                         name == "R14" || name == "R15";
+        }
+        auto clobber = [&](llvm::MCRegister reg) {
+            if (!reg)
+                return false;
+            if (registers.regsOverlap(reg, counter))
+                return true;
+            for (auto parent : registers.superregs_inclusive(reg))
+                if (llvm::StringRef(registers.getName(parent)) == "RSP")
+                    return true;
+            return false;
+        };
+        std::set<uint64_t> loop{guard->first};
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            auto pc = *it;
+            if (!reachable.contains(pc) ||
+                !std::ranges::any_of(edges.at(pc), [&](auto to) { return loop.contains(to); }))
+                continue;
+            loop.insert(pc);
+            if (pc == step->first)
+                continue;
+            const auto& inst = code.at(pc);
+            // Only closed, compiler-generated C/Fast calls qualify. Their
+            // x86-64 ABI preserves RSP and the saved registers above. This
+            // decoder cannot certify arbitrary callee bytes. Submitted
+            // objects must also match an independent build byte for byte.
+            if (analysis.isCall(inst)) {
+                if (!preserved)
+                    return 0;
+                continue;
+            }
+            const auto& desc = instructions.get(inst.getOpcode());
+            if (desc.isVariadic() || desc.hasUnmodeledSideEffects() ||
+                desc.getNumDefs() > inst.getNumOperands() ||
+                std::ranges::any_of(desc.implicit_defs(), clobber))
+                return 0;
+            for (unsigned i = 0; i < desc.getNumDefs(); ++i)
+                if (!inst.getOperand(i).isReg() || clobber(inst.getOperand(i).getReg()))
+                    return 0;
+        }
+        return uint64_t{1} << bits;
+    }
 
     EntryBodies verify(const Claim& c) const {
         auto root = c.name();
@@ -404,6 +530,8 @@ struct Code {
             auto refs = references(c, object, fn, start);
             std::set<uint64_t> boundaries, branches;
             Edges edges;
+            const auto limit = c.recordReuse ? countdowns.find(name.str()) : countdowns.end();
+            Instructions loop;
             EntryBody body;
             bool end = false;
             for (uint64_t at = 0; at < length;) {
@@ -479,6 +607,8 @@ struct Code {
                                   "unverified constant load in " + name.str());
                     }
                 }
+                if (limit != countdowns.end())
+                    loop.emplace(start + at, std::move(inst));
                 at += n;
             }
             c.require(end && refs.imports.empty() && refs.constants.empty() &&
@@ -486,7 +616,13 @@ struct Code {
                           std::ranges::includes(boundaries, branches),
                       "unaccounted machine edge in " + name.str());
             if (c.fixed()) {
-                c.require(!edges.empty() && acyclic(edges), "unbounded machine path");
+                if (!acyclic(edges)) {
+                    c.require(limit != countdowns.end(), "unbounded machine path");
+                    body.iterations = countdown(edges, loop, branches);
+                    c.require(body.iterations && body.iterations <= limit->second,
+                              "unverified machine countdown");
+                }
+                c.require(!edges.empty(), "empty machine path");
                 body.instructions = edges.size();
                 c.require(bodies.emplace(name.str(), std::move(body)).second,
                           "ambiguous machine body " + name.str());
@@ -518,7 +654,8 @@ void auditStackContracts(const RuntimeProgram& program, const llvm::Module& modu
 
 namespace {
 std::map<std::string, EntryBodies> auditMachine(const std::vector<Claim>& required,
-                                                const Object& object) {
+                                                const Object& object,
+                                                const Countdowns& countdowns = {}) {
     if (required.empty())
         return {};
     const auto& c = required.front();
@@ -541,7 +678,7 @@ std::map<std::string, EntryBodies> auditMachine(const std::vector<Claim>& requir
     std::unique_ptr<llvm::MCInstrAnalysis> analysis(
         target->createMCInstrAnalysis(instructions.get()));
     c.require(decoder && analysis, "missing x86-64 instruction analysis");
-    Code code{object, *decoder, *analysis, *instructions, *registers};
+    Code code{object, *decoder, *analysis, *instructions, *registers, countdowns};
     for (const auto& item : object.symbols()) {
         Symbol fn(item);
         if (fn.getELFType() != llvm::ELF::STT_FUNC)
@@ -574,14 +711,15 @@ MachineEntries entryMachineBodies(const RuntimeModule& source, const EntryClosur
 }
 
 std::optional<MachineEntries> recordMachineBodies(const RuntimeModule& source,
-                                                 const EntryClosures& closures,
-                                                 const Object& object) {
+                                                  const EntryClosures& closures,
+                                                  const Object& object,
+                                                  const Countdowns& countdowns) {
     std::vector<Claim> required;
     for (const auto& fn : source.functions)
         if (auto root = closures.find({source.name, fn.key}); root != closures.end())
             required.emplace_back(source.name, fn, root->second, nullptr, true);
     try {
-        return auditMachine(required, object);
+        return auditMachine(required, object, countdowns);
     } catch (const UnsupportedRecordPath&) {
         return {};
     }

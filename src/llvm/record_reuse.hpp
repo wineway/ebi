@@ -21,6 +21,28 @@ struct RecordReuseChain {
 
 std::string recordWriterSymbol(const std::string& module, const RecordReuseChain& chain);
 
+// Source progress and storage are separate obligations. The bound includes
+// the final invocation at zero. Neither proof supplies target evidence.
+struct RecordCountdown {
+    unsigned counter{};
+    uint64_t iterations{};
+    const RuntimeExpr* tail{};
+    bool operator==(const RecordCountdown&) const = default;
+};
+
+std::optional<RecordCountdown> recordCountdown(const RuntimeModule&, const RuntimeFunction&);
+// Only for an already proven countdown with an unconditional zero row.
+std::optional<unsigned> recordZeroReturn(const RuntimeFunction&);
+
+struct RecordReuseLoop {
+    RecordCountdown countdown;
+    // Each next record parameter receives one current parameter's slot.
+    // An update replaces the version carried by that slot on success.
+    std::map<unsigned, unsigned> moves;
+    std::map<const RuntimeExpr*, unsigned> updates;
+    bool operator==(const RecordReuseLoop&) const = default;
+};
+
 // One entry per private update candidate. Input and physical field indices
 // start at zero. All identities are borrowed from one checked runtime tree.
 struct RecordReuseSite {
@@ -33,6 +55,7 @@ struct RecordReuseSite {
     std::map<Edge, LogicalRefs> byEdge;
     const RuntimeExpr* version{}; // logical value on entry to this call
     std::shared_ptr<const RecordReuseChain> chain;
+    std::shared_ptr<const RecordReuseLoop> loop;
 };
 
 using RecordReusePlan = std::map<const RuntimeExpr*, RecordReuseSite>;
@@ -53,5 +76,6 @@ struct RecordReuseResult {
     bool applied{};
     bool analyzeOnly{};
     std::set<std::string> implementations;
+    std::map<std::string, uint64_t> countdowns;
 };
 } // namespace ebi::aot

@@ -18,6 +18,7 @@ bool matches(const llvm::AllocaInst&, Struct*, const Ty&);
 const llvm::BranchInst* guard(const Call&);
 bool writes(const Store&, const Value&, Struct*, unsigned);
 using Accept = llvm::function_ref<bool(const llvm::Instruction*, const Value*)>;
+bool directAccess(const Value&, const Value*, const llvm::User*, Struct*, Accept);
 bool accesses(const Value&, Struct*, Accept);
 bool reader(const Call&, const Value*, Struct*);
 bool received(const Call&, Struct*);
@@ -32,5 +33,5 @@ struct CommitPaths {
 };
 
 bool definition(const IR&, Struct*, const Groups&, const RecordReuseSite* update = nullptr,
-                bool local = false, llvm::ArrayRef<Store*> scratch = {});
+                bool local = false, llvm::ArrayRef<const Store*> scratch = {});
 } // namespace ebi::aot::record_ir

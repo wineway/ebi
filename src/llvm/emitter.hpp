@@ -168,6 +168,7 @@ struct Definition {
     std::optional<NativeImage> imageOutput;
     const RecordReuseSite* update{};
     const RecordReuseChain* writer{};
+    const RecordReuseLoop* recordLoop{};
     bool slotInput(unsigned input) const {
         return writer ? writer->input == input : update && update->input == input;
     }

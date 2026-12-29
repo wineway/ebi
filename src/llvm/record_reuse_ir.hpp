@@ -7,9 +7,11 @@
 #include <tuple>
 
 namespace llvm {
+class BasicBlock;
 class CallInst;
 class Function;
 class Module;
+class PHINode;
 class StoreInst;
 class StructType;
 class Value;
@@ -32,6 +34,16 @@ class RecordReuseIR {
     std::map<const llvm::Function*, std::vector<Stores>> commits;
     std::map<const llvm::Function*, std::vector<const RuntimeExpr*>> constructions;
     std::map<const RuntimeFunction*, std::set<const llvm::Function*>> implementations;
+    struct Loop {
+        const RuntimeExpr* tail{};
+        llvm::BasicBlock* latch{};
+        std::vector<llvm::PHINode*> inputs;
+        bool duplicate{};
+    };
+    std::map<const RuntimeFunction*, Loop> loops;
+    bool counted(const RuntimeFunction&, const llvm::Function&, const RecordCountdown&) const;
+    llvm::StructType* loopStorage(const RuntimeFunction&, llvm::Function&, const RecordReusePlan&,
+                                  const RecordReuseSite&, bool local) const;
     bool fixedTuple(const RuntimeFunction&, const llvm::Function&) const;
     bool chain(const RuntimeModule&, const llvm::Module&, const RecordReuseSite&, llvm::StructType*,
                bool local) const;
@@ -41,6 +53,8 @@ public:
     void recordTuple(const RuntimeFunction&, const RuntimeExpr&);
     void recordStatus(const RuntimeFunction&, const RuntimeExpr&);
     void noteCall(const RuntimeFunction&, const RuntimeExpr&, llvm::CallInst&);
+    void noteLoop(const RuntimeFunction&, llvm::ArrayRef<llvm::PHINode*>);
+    void noteBackedge(const RuntimeFunction&, const RuntimeExpr&, llvm::BasicBlock&);
     void noteChoice(const RuntimeFunction&, const RuntimeExpr&, llvm::Function&, llvm::Value&);
     void noteCommit(const RuntimeFunction&, llvm::Function&, llvm::ArrayRef<llvm::StoreInst*>,
                     const RuntimeExpr* construction);
@@ -49,5 +63,6 @@ public:
     SuspensionMap suspension(const RuntimeProgram&, const llvm::Module&) const;
     bool valid(const RuntimeModule&, const llvm::Module&, const RecordReusePlan&, bool local,
                std::set<const RuntimeExpr*>* failed = nullptr) const;
+    void planLoopInlining(const RuntimeModule&, llvm::Module&, const RecordReusePlan&) const;
 };
 } // namespace ebi::aot

@@ -15,14 +15,17 @@ SIZES = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "xmmword": 16}
 SENTINEL = 0xa5a5a5a5a5a5a5a5
 
 
-def linked(objdump, image, objects):
+def linked(objdump, image, objects, *, exports=None):
     # Resolve the PC-relative constant-pool displacements in the linked image.
     # All direct calls have local targets and keep the same displacement.
     bodies = {}
     for obj in objects:
         code, public = disassemble(objdump, obj)
-        abi = json.loads(obj.with_suffix(".abi.json").read_text())
-        expected = {e["symbol"] for e in abi["entries"] if e["visibility"] == "external"}
+        if exports is not None and obj in exports:
+            expected = exports[obj]  # Separately compiled C++ reference.
+        else:
+            abi = json.loads(obj.with_suffix(".abi.json").read_text())
+            expected = {e["symbol"] for e in abi["entries"] if e["visibility"] == "external"}
         check(public == expected, (obj, public))
         check(bodies.keys().isdisjoint(code), obj)
         bodies.update(code)
@@ -46,41 +49,58 @@ def linked(objdump, image, objects):
     return result
 
 
-def access(op, args, regs):
+def accesses(op, args, regs):
     """Decode only the operand forms used by the pinned x86-64 profile."""
     if op in ("lea", "nop"):
-        return None
+        return ()
     if op in ("call", "push", "pop", "ret"):
         check("[" not in args, (op, args))
     if op in ("call", "push"):
-        return True, regs["rsp"] - 8, 8
+        return ((True, regs["rsp"] - 8, 8),)
     if op in ("ret", "pop"):
-        return False, regs["rsp"], 8
+        return ((False, regs["rsp"], 8),)
     if "[" not in args:
-        check(op in ("add", "and", "cmp", "imul", "mov", "movabs", "movzx",
+        check(op in ("add", "and", "cmp", "dec", "imul", "inc", "mov", "movabs", "movzx",
                      "movd", "movq", "pshufd", "neg", "not",
-                     "or", "shl", "shr", "sub", "test", "xor", "xorps")
+                     "or", "sar", "shl", "shr", "sub", "test", "xor", "xorps")
               or op.startswith(("j", "cmov", "set")), (op, args))
-        return None
+        return ()
     operand = re.search(r"(\w+) ptr \[([^]]+)\]", args)
     check(operand and args.count("[") == 1, (op, args))
     store = operand.start() == 0 and op not in ("cmp", "test")
-    check(op in ("mov", "movups", "movaps", "movsd", "movlps", "movss", "movq")
-          or (not store and op in ("and", "cmp", "test", "movzx", "paddq")),
-          (op, args))
+    arithmetic = op in ("add", "and", "dec", "inc", "neg", "not", "or", "sub", "xor")
+    check(arithmetic or op in ("mov", "movups", "movaps", "movsd", "movlps", "movss", "movq")
+          or (store and op.startswith("set") and operand[1] == "byte")
+          or (not store and (op in ("cmp", "test", "movzx", "paddq", "imul")
+                             or op.startswith("cmov"))), (op, args))
     address = 0
     for term in operand[2].replace(" - ", " + -").split(" + "):
         scale, _, base = term.rpartition("*")
         address += int(scale or "1") * (regs[base] if base in regs else int(base, 0))
-    return store, address, SIZES[operand[1]]
+    width = SIZES[operand[1]]
+    if arithmetic and store:
+        return (False, address, width), (True, address, width)
+    return ((store, address, width),)
 
 
 @dataclass
 class Invocation:
     name: str
     regs: dict
+    start: int
+    tail: bool
     children: list = field(default_factory=list)
-    memory: list = field(default_factory=list)
+    pcs: list = field(default_factory=list)
+    events: list = field(default_factory=list)
+    peak_stack: int = 0
+
+    @property
+    def instructions(self):
+        return len(self.pcs)
+
+    @property
+    def memory(self):
+        return [event[2:] for event in self.events]
 
     def touches(self, base, size, stores=True):
         return [(name, address - base, width) for name, write, address, width in self.memory
@@ -97,30 +117,42 @@ class Invocation:
                      for mode in (False, True))
 
 
-def decode(code, sample):
+def decode(code, sample, words=6):
+    """Bind each executed instruction to the linked object and its actual operands."""
     header, *steps = sample.splitlines()
     status, *out = header.split()
     stack = []
-    entering = True
-    for row in steps:
+    previous = ""
+    for i, row in enumerate(steps):
         regs = dict(zip(REGS, (int(x, 16) for x in row.split()), strict=True))
-        name, at_entry, op, args = code[regs["rip"]]
-        if entering:
+        pc, sp = regs["rip"], regs["rsp"]
+        name, at_entry, op, args = code[pc]
+        tail = previous.startswith("j") and name != stack[-1].name
+        if i == 0 or previous == "call" or tail:
             check(at_entry, (name, args))
-            frame = Invocation(name, regs)
+            frame = Invocation(name, regs, i, tail)
             if stack:
                 stack[-1].children.append(frame)
             else:
                 root = frame
             stack.append(frame)
         check(stack and name == stack[-1].name, (name, op, args))
-        if event := access(op, args, regs):
-            for frame in stack:
-                frame.memory.append((name, *event))
-        entering = op == "call"
+        events = accesses(op, args, regs)
+        # Include stack pointer movement and the actually touched System V
+        # red zone below it. Do not charge unrelated data or constant pools.
+        bottom = min([sp] + [a for _, a, _ in events if sp - 128 <= a < sp])
+        for frame in stack:
+            frame.pcs.append(pc)
+            frame.peak_stack = max(frame.peak_stack, frame.regs["rsp"] - bottom)
+            frame.events.extend((i, pc, name, *event) for event in events)
         if op == "ret":
-            stack.pop()
-    check(steps and not stack and op == "ret" and len(out) == 6, header)
+            while True:
+                returning = stack.pop()
+                check(sp == returning.regs["rsp"], returning.name)
+                if not returning.tail:
+                    break
+        previous = op
+    check(steps and not stack and previous == "ret" and len(out) == words, header)
     return root, int(status), [int(x, 16) for x in out]
 
 
@@ -134,9 +166,9 @@ def run(cxx, objdump, out, source, arguments):
     return (decode(code, sample) for sample in trace[1:])
 
 
-def sizes(objdump, out):
+def sizes(objdump, out, modules=("live", "weave", "probes")):
     result = {}
-    for module in ("live", "weave", "probes"):
+    for module in modules:
         obj = out / (module + ".o")
         records = frames(objdump, obj)
         symbols = command(objdump, "-t", obj).stdout

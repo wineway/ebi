@@ -785,6 +785,27 @@ void Emitter::loop(const Reduction* proof, const Values& initial) {
     active = proof;
     const auto& fn = current->source;
     auto* func = current->function;
+    // A loop owns its working storage for the entire invocation. Snapshot
+    // the validated fields once, without copying padding or granting write
+    // access to the original address, even for overlapping host arguments.
+    std::map<unsigned, V*> slots;
+    std::optional<unsigned> direct;
+    Block *gate{}, *seed{};
+    if (!active && current->recordLoop) {
+        direct = recordZeroReturn(fn);
+        if (direct) {
+            gate = b.GetInsertBlock();
+            seed = block("loop.seed");
+            b.SetInsertPoint(seed);
+        }
+        for (const auto& [input, _] : current->recordLoop->moves) {
+            auto fields = prepareFields(initial.at(input), fn.inputs.at(input), fn.loc);
+            auto* slot = temporary(fields.layout);
+            slot->setName("loop.slot");
+            storeFields(fields, slot);
+            slots.emplace(input, slot);
+        }
+    }
     // Self tail calls jump to PHIs even at -O0. Those calls already carry
     // validated inputs, so they never repeat a whole-view boundary scan.
     auto* before = b.GetInsertBlock();
@@ -797,7 +818,7 @@ void Emitter::loop(const Reduction* proof, const Values& initial) {
     const auto end = func->arg_size() - (current->writer != nullptr);
     for (unsigned i = contextual ? 2 : 1; i < end; ++i) {
         auto* phi = b.CreatePHI(func->getArg(i)->getType(), 2);
-        phi->addIncoming(func->getArg(i), before);
+        phi->addIncoming(slots.contains(i - 1) ? slots.at(i - 1) : func->getArg(i), before);
         loopArgs.push_back(phi);
     }
     Values inputs;
@@ -843,12 +864,32 @@ void Emitter::loop(const Reduction* proof, const Values& initial) {
     for (size_t i = 0; i < inputs.size(); ++i)
         if (takes(fn.inputs[i]))
             acquire(inputs[i], b.getTrue());
-    if (!indexedFold(inputs))
+    if (direct) {
+        dispatchClauses(fn.clauses, inputs, {}, FunctionClause, [&](size_t i, Env& env) {
+            const auto& body = fn.clauses[i].body;
+            if (!i) {
+                // The identity clause reads either the validated argument
+                // or the final working slot. Only positive counts seed a
+                // slot. Both paths share the ordinary result checks.
+                llvm::IRBuilder<> test(gate);
+                const auto counter = current->recordLoop->countdown.counter;
+                auto* zero = test.CreateIsNull(initial.at(counter).data);
+                test.CreateCondBr(zero, b.GetInsertBlock(), seed);
+                auto* address = b.CreatePHI(b.getPtrTy(), 2, "loop.result");
+                address->addIncoming(initial.at(*direct).data, gate);
+                address->addIncoming(inputs.at(*direct).data, head);
+                env.names.at(body.front()->binding) = unpack(fn.output, address, nullptr, fn.loc);
+            }
+            sequence(body, env);
+        });
+    } else if (!indexedFold(inputs))
         clauses(fn.clauses, inputs, {});
     for (size_t i = 0; i < inputs.size(); ++i)
         if (const auto& image = current->imageInputs.at(i))
             completeLoopImage(inputs[i], *image, fn.loc);
     preserveLoopInputs(inputs);
+    if (recordTrace && !loopArgs.empty() && loopArgs.front()->getNumIncomingValues() > 1)
+        recordTrace->noteLoop(fn, loopArgs);
     owners.clear();
     active = nullptr;
 }

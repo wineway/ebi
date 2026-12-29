@@ -22,6 +22,13 @@ void Emitter::declareLocalUpdates() {
     for (const auto& [_, site] : *recordPlan) {
         if (!site.reason.empty())
             continue;
+        if (site.loop) {
+            auto& caller = definitions.at({owner.name, site.caller->key});
+            if (&caller.source != site.caller ||
+                (caller.recordLoop && caller.recordLoop != site.loop.get()))
+                return;
+            caller.recordLoop = site.loop.get();
+        }
         auto [it, fresh] = selected.try_emplace(site.callee->key, &site);
         const auto& prior = *it->second;
         if (!fresh &&
@@ -114,9 +121,19 @@ llvm::Function* Emitter::localUpdate(const RuntimeNode& call, const Definition& 
     if (site.caller != &current->source || site.callee != &callee.source ||
         local == localUpdates.end() || site.input >= args.size())
         return callee.function;
-    auto* address = llvm::dyn_cast<llvm::AllocaInst>(args[site.input]);
-    if (!address || !address->isStaticAlloca() || address->getFunction() != current->function ||
-        address->getAllocatedType() != type)
+    auto* address = args[site.input];
+    auto* entry = address;
+    if (site.loop) {
+        if (site.loop.get() != current->recordLoop || !site.loop->updates.contains(call.get()))
+            return callee.function;
+        auto input = site.loop->updates.at(call.get());
+        if (input >= loopArgs.size() || address != loopArgs[input])
+            return callee.function;
+        entry = loopArgs[input]->getIncomingValue(0);
+    }
+    auto* initial = llvm::dyn_cast<llvm::AllocaInst>(entry);
+    if (!initial || !initial->isStaticAlloca() || initial->getFunction() != current->function ||
+        initial->getAllocatedType() != type)
         return callee.function;
 
     // All operands, including the old input, have been prepared exactly once.
@@ -124,6 +141,80 @@ llvm::Function* Emitter::localUpdate(const RuntimeNode& call, const Definition& 
     slot = address;
     args.erase(args.begin() + site.input);
     return local->second.function;
+}
+
+// After validation, keep the loop's working pointer in its caller. Fold
+// the private aggregate read into the update instead of carrying all the
+// fields across a call in the loop. Both attributes belong to call sites.
+void RecordReuseIR::planLoopInlining(const RuntimeModule& owner, llvm::Module& ir,
+                                     const RecordReusePlan& sites) const {
+    using Call = llvm::CallInst;
+    using Function = llvm::Function;
+    auto optional = [](const Call& call) {
+        return !call.hasFnAttr(llvm::Attribute::NoInline) &&
+               !call.hasFnAttr(llvm::Attribute::AlwaysInline);
+    };
+    std::set<const llvm::User*> selected;
+    std::map<const Function*, const RecordReuseChain*> updates;
+    for (const auto& [node, site] : sites)
+        if (site.reason.empty() && site.loop && site.chain) {
+            auto* from = ir.getFunction(symbol(owner.name, site.caller->key));
+            auto* call = calls.at({site.caller, node, from});
+            if (optional(*call)) {
+                selected.insert(call);
+                updates.emplace(call->getCalledFunction(), site.chain.get());
+            }
+        }
+    // A private update shared with any other caller keeps its ordinary
+    // optimization policy, including all calls inside the update.
+    std::erase_if(updates, [&](const auto& entry) {
+        return !llvm::all_of(entry.first->users(),
+                             [&](auto* use) { return selected.contains(use); });
+    });
+    if (updates.empty())
+        return;
+
+    std::map<Function*, const RuntimeFunction*> sources;
+    for (const auto& fn : owner.functions)
+        if (!fn.exported && !fn.checkedExport && !fn.requested && flatIntegerTuple(fn.output))
+            if (auto* body = ir.getFunction(symbol(owner.name, fn.key)))
+                sources.emplace(body, &fn);
+
+    // chain() proved that every non-writer call using this slot is a
+    // reader. fixedTuple() independently checks the typed stores, private
+    // result storage and complete delivery on the successful edge.
+    std::map<Function*, Call*> readers, parents;
+    auto unique = [](auto& map, Function* key, Call* call) {
+        auto [it, fresh] = map.try_emplace(key, call);
+        if (!fresh)
+            it->second = nullptr;
+    };
+    for (const auto& [witness, call] : calls) {
+        const auto& [_, node, body] = witness;
+        auto update = updates.find(body);
+        if (update == updates.end() || !call || node == update->second->project ||
+            node == update->second->call || !optional(*call))
+            continue;
+        auto* callee = call->getCalledFunction();
+        auto found = sources.find(callee);
+        if (found == sources.end() || !node->target || node->target->external ||
+            node->target->checked || node->target->module != owner.name ||
+            node->target->key != found->second->key ||
+            std::count(call->arg_begin(), call->arg_end(), body->getArg(0)) != 1)
+            continue;
+        unique(readers, callee, call);
+        unique(parents, call->getFunction(), call);
+    }
+    // Force at most one additional copy of each reader. On ties leave
+    // every competing site to LLVM, regardless of traversal order.
+    for (auto [reader, call] : readers) {
+        if (!call || parents.at(call->getFunction()) != call ||
+            !fixedTuple(*sources.at(reader), *reader))
+            continue;
+        call->addFnAttr(llvm::Attribute::AlwaysInline);
+        for (auto* use : call->getFunction()->users())
+            llvm::cast<Call>(use)->addFnAttr(llvm::Attribute::NoInline);
+    }
 }
 
 llvm::json::Object Emitter::generateWithReuse(const LoweringOptions& options) {
@@ -197,8 +288,17 @@ llvm::json::Object Emitter::generateWithReuse(const LoweringOptions& options) {
             (!stable(*site.caller) || !stable(*site.callee) ||
              (site.chain && (!stable(*site.chain->helper) || !stable(*site.chain->reader)))))
             return fallback("changed suspension or work evidence");
+    if (allowInline) {
+        actual.planLoopInlining(owner, candidate, sites);
+        if (llvm::verifyModule(candidate))
+            return fallback("invalid loop inlining plan");
+    }
     for (const auto& [_, implementation] : local.localUpdates)
         result.implementations.insert(implementation.function->getName().str());
+    for (const auto& [_, body] : local.definitions)
+        if (body.recordLoop)
+            result.countdowns.emplace(body.function->getName().str(),
+                                      body.recordLoop->countdown.iterations);
     result.applied = true;
     output = std::move(candidate);
     return report;

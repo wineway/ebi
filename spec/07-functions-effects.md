@@ -186,6 +186,8 @@ A target may prove that a particular record construction uses fixed storage or t
 
 For a chain of private calls, verify every intermediate tuple and record construction separately. A fixed layout alone cannot rule out an allocation slow path. Establish the actual storage, initialization and delivery on each path, including calls used to compute or select fields. Check the entire interval through the return of the enclosing update, including failures and cleanup. Retain the conservative summary wherever the target evidence is incomplete.
 
+For a recursive group, solve suspension, bounded work and storage reuse separately. Check every reachable call and backedge. A tail transfer that keeps stack use constant can still perform unbounded work. For a countdown, prove a finite initial bound, an exit at zero and strict progress without wraparound on every returning edge. Include work before the loop, all iterations and their callees, the final test, failure paths and cleanup. An unknown or overflowing work bound cannot justify a bounded interval.
+
 ## Optimizations must preserve callback behavior
 
 When applying static dispatch, inlining, closure elimination, loop fusion, or specialization to callbacks, check the actual target and version, inputs, evaluation count, conditions, first exception, termination, effects, regions, and cleanup. Purity alone cannot establish that executions may be interleaved. Even if every callback is total, check intermediate value identities, aliases, allocation failure, and destruction. For callbacks with side effects, the optimizer cannot use the interface laws of pure implementations to change the number of calls. See [execution order for library operations](10-library.md) for counterexamples.

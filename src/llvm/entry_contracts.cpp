@@ -4,9 +4,16 @@
 #include "frame_audit.hpp"
 #include "runtime_visit.hpp"
 
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ScalarEvolutionExpressions.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -101,14 +108,47 @@ std::optional<std::vector<std::string>> calleesFirst(const Calls& graph) {
     return order;
 }
 
-// The same control-flow and helper checks apply to a fixed host contract
-// and to an optional private implementation. Only the latter can fall back.
+// A source countdown can justify examining one natural loop in that exact
+// body. Prove the bound again in this CFG. LoopInfo alone can miss cycles
+// with multiple entries. Extra exits (including errors) may shorten a turn.
+using Countdowns = std::map<std::string, uint64_t>;
+auto recordLoop(const Countdowns& limits, Countdowns& verified) {
+    return [&limits, &verified](llvm::Function& body) {
+        const auto it = limits.find(body.getName().str());
+        if (it == limits.end())
+            return false;
+        llvm::DominatorTree dom(body);
+        llvm::LoopInfo loops(dom);
+        llvm::ReversePostOrderTraversal<llvm::Function*> order(&body);
+        if (loops.getTopLevelLoops().size() != 1 ||
+            llvm::containsIrreducibleCFG<llvm::BasicBlock*>(order, loops))
+            return false;
+        auto* loop = *loops.begin();
+        if (!loop->isInnermost() || !loop->getLoopLatch())
+            return false;
+        llvm::TargetLibraryInfoImpl libraries(body.getParent()->getTargetTriple());
+        llvm::TargetLibraryInfo target(libraries, &body);
+        llvm::AssumptionCache assumptions(body);
+        llvm::ScalarEvolution evolution(body, target, assumptions, dom, loops);
+        const auto* maximum =
+            llvm::dyn_cast<llvm::SCEVConstant>(evolution.getConstantMaxBackedgeTakenCount(loop));
+        // One more turn than the backedge count, including the zero case.
+        if (!maximum || !maximum->getAPInt().ult(it->second))
+            return false;
+        verified.insert(*it);
+        return true;
+    };
+}
+
+// A fixed host contract always requires acyclic code. Only an optional
+// private implementation supplies an independent loop proof.
 std::expected<Calls, std::string>
-hostGraph(const llvm::Function& entry, llvm::function_ref<bool(const llvm::Function&)> allowed) {
+hostGraph(llvm::Function& entry, llvm::function_ref<bool(const llvm::Function&)> allowed,
+          llvm::function_ref<bool(llvm::Function&)> bounded = {}) {
     Calls graph;
-    std::vector<const llvm::Function*> pending{&entry};
+    std::vector<llvm::Function*> pending{&entry};
     while (!pending.empty()) {
-        const auto* body = pending.back();
+        auto* body = pending.back();
         pending.pop_back();
         const auto name = body->getName();
         auto [item, fresh] = graph.try_emplace(name.str());
@@ -117,9 +157,13 @@ hostGraph(const llvm::Function& entry, llvm::function_ref<bool(const llvm::Funct
         if (!allowed(*body) || body->isDeclaration() || body->isVarArg() || body->hasGC() ||
             body->hasPersonalityFn())
             return std::unexpected("unverified body " + name.str());
-        for (auto scc = llvm::scc_begin(body); !scc.isAtEnd(); ++scc)
-            if (scc.hasCycle())
+        for (auto scc = llvm::scc_begin(body); !scc.isAtEnd(); ++scc) {
+            if (!scc.hasCycle())
+                continue;
+            if (!bounded || !bounded(*body))
                 return std::unexpected("unbounded IR path in " + name.str());
+            break; // The proof covered the entire CFG.
+        }
         for (const auto& inst : llvm::instructions(body)) {
             if (const auto* storage = llvm::dyn_cast<llvm::AllocaInst>(&inst);
                 storage && !storage->isStaticAlloca())
@@ -165,7 +209,9 @@ std::expected<uint64_t, std::string> machineWork(const EntryBodies& bodies,
                 return std::unexpected("instruction bound exceeds u64");
             total += work;
         }
-        costs.emplace(key, total);
+        if (!body.iterations || total > std::numeric_limits<uint64_t>::max() / body.iterations)
+            return std::unexpected("instruction bound exceeds u64");
+        costs.emplace(key, total * body.iterations);
     }
     return costs.at(root);
 }
@@ -320,7 +366,7 @@ void auditEntryContracts(const RuntimeModule& source, const EntryClosures& closu
         auto check = [&](bool condition, const std::string& reason) {
             require(source, fn, *property, condition, reason);
         };
-        const auto* entry = module.getFunction(symbol(source.name, fn.key));
+        auto* entry = module.getFunction(symbol(source.name, fn.key));
         check(entry && entry->hasExternalLinkage() && entry->hasDefaultVisibility() &&
                   !entry->isDeclaration() && !entry->hasGC() && !entry->hasPersonalityFn() &&
                   entry->hasFnAttribute(llvm::Attribute::NoRedZone) && !entry->isVarArg() &&
@@ -341,29 +387,33 @@ void auditEntryContracts(const RuntimeModule& source, const EntryClosures& closu
     }
 }
 
-std::optional<llvm::json::Array> recordReuseBounds(const RuntimeModule& source,
-                                                   const std::set<std::string>& implementations,
-                                                   const llvm::Module& before,
-                                                   const llvm::Module& after,
-                                                   const llvm::object::ObjectFile& object) {
+std::optional<llvm::json::Array>
+recordReuseBounds(const RuntimeModule& source, const std::set<std::string>& implementations,
+                  const Countdowns& countdowns, const llvm::Module& before,
+                  const llvm::Module& after, const llvm::object::ObjectFile& object) {
     const auto roots = recordRoots(before, implementations);
     if (roots.empty())
         return {};
     EntryClosures permitted;
+    Countdowns optimizedLoops;
     std::map<std::string, Calls> paths;
     for (const auto& fn : source.functions) {
         const auto name = symbol(source.name, fn.key);
         if (!fn.exported || !roots.contains(name))
             continue;
-        const auto* entry = after.getFunction(name);
+        auto* entry = after.getFunction(name);
         if (!entry || !entry->hasExternalLinkage() || !entry->hasDefaultVisibility())
             return {};
-        auto original = hostGraph(*before.getFunction(name), [](const auto&) { return true; });
+        Countdowns originalLoops;
+        auto original = hostGraph(
+            *before.getFunction(name), [](const auto&) { return true; },
+            recordLoop(countdowns, originalLoops));
         if (!original)
             return {};
-        auto optimized = hostGraph(*entry, [&](const llvm::Function& body) {
-            return original->contains(body.getName().str());
-        });
+        auto optimized = hostGraph(
+            *entry,
+            [&](const llvm::Function& body) { return original->contains(body.getName().str()); },
+            recordLoop(originalLoops, optimizedLoops));
         if (!optimized)
             return {};
         auto& allowed = permitted[{source.name, fn.key}];
@@ -374,7 +424,7 @@ std::optional<llvm::json::Array> recordReuseBounds(const RuntimeModule& source,
     if (paths.size() != roots.size())
         return {};
     const auto frames = machineFrameSizes(object);
-    const auto machine = recordMachineBodies(source, permitted, object);
+    const auto machine = recordMachineBodies(source, permitted, object, optimizedLoops);
     if (!machine || machine->size() != paths.size())
         return {};
     llvm::json::Array evidence;

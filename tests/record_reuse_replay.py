@@ -6,11 +6,13 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
+from llvm_cpu_dispatch import disassemble
 from llvm_entry_contracts import run, snapshot
 from llvm_host import check
+from record_reuse_loops import batch_source
 
 
-EBI, PROBE = sys.argv[1:]
+EBI, PROBE, OBJDUMP = sys.argv[1:]
 WORD = Path(__file__).with_name("record_reuse") / "word.ebi"
 
 
@@ -174,6 +176,121 @@ wide(N,D,A) ->
     check(b"__udivti3" in elf and b".stack_sizes" not in elf, ordinary)
 
 
+def clobber_counter(source, selected):
+    # The direct loop keeps its counter in BPL across the private update.
+    # Preserve stack depth but break the callee's register restoration.
+    obj = selected / "batches.o"
+    code, _ = disassemble(OBJDUMP, obj)
+    obj.with_suffix(".asm").unlink()
+    caller = code["ebi_7_batches_batch_4"]
+    name = "ebi_7_batches_put_3.local"
+    body = code[name]
+    check(any(op == "call" and args.endswith(f"<{name}>") for _, op, args in caller)
+          and any((op, args) == ("dec", "bpl") for _, op, args in caller), caller)
+    check(any(op == "mov" and args.startswith("ebp,") for _, op, args in body)
+          and body[-2:] == [(b"\x5d", "pop", "rbp"), (b"\xc3", "ret", "")], body)
+    image = obj.read_bytes()
+    helper = b"".join(raw for raw, _, _ in body)
+    check(image.count(helper) == 1, obj)
+    obj.write_bytes(image.replace(helper, helper[:-2] + b"\x59\xc3"))  # pop rcx, ret
+    for mode in ("--verify-only", "--verify-batch"):
+        reject(source, selected, obj.name, mode)
+    obj.write_bytes(image)
+    probe(source, selected, "--verify-batch")
+
+
+def countdowns(root):
+    source = batch_source(root)
+    text = source.read_text()
+    for inline in (False, True):
+        selected = root / f"counted-{inline}"
+        source.write_text(text)
+        probe(source, selected, inline=inline)
+        probe(source, selected, "--verify-only", inline=inline)
+        before = selected / "batches.before.ll"
+        lowered = before.read_text()
+        check(("alwaysinline" in lowered) == inline, before)
+        if inline:
+            # Retain the genuine object and change only an optimizer request.
+            # A submitted compilation must replay the selected lowering too.
+            for attribute, replacement in (("alwaysinline", "noinline"),
+                                           ("llvm.loop.unroll.disable", "llvm.loop.unroll.enable")):
+                check(attribute in lowered, before)
+                before.write_text(lowered.replace(attribute, replacement))
+                reject(source, selected, before.name, inline=True)
+                before.write_text(lowered)
+        else:
+            clobber_counter(source, selected)
+        summary = selected / "batches.opt.json"
+        original = summary.read_bytes()
+        report = json.loads(original)
+        rows = report["record_reuse"]
+        check({r["symbol"] for r in rows} ==
+              {"ebi_7_batches_alternate_5", "ebi_7_batches_batch_4"}, rows)
+        # Removing the factor for repeated visits understates the decoded
+        # work even with the correct native frame and a byte-identical ELF.
+        for row in rows:
+            work = row["instruction_bound"]
+            check(work >= 256 and work % 256 == 0, row)
+            row["instruction_bound"] = work // 256
+        summary.write_text(json.dumps(report))
+        reject(source, selected, summary.name, inline=inline)
+        summary.write_bytes(original)
+
+        # Same signatures, same number of updates, different backedge slots.
+        changed = root / f"permutation-{inline}"
+        source.write_text(text.replace(
+            "U = put(T, K band 255, V band 255),\n    alternate(N-1, Other, U,",
+            "U = put(Other, K band 255, V band 255),\n    alternate(N-1, U, T,"))
+        probe(source, changed, inline=inline)
+        revised = json.loads((changed / summary.name).read_text())["record_reuse"]
+        check({r["symbol"] for r in revised} == {r["symbol"] for r in rows}, revised)
+        source.write_text(text)
+        substitute(source, selected, changed, inline)
+
+        # A constant-stack backedge without progress has no work proof.
+        # Rebuild and verify the ordinary object, never execute the loop.
+        source.write_text(text.replace("N-1", "N"))
+        ordinary = root / f"stationary-{inline}"
+        probe(source, ordinary, inline=inline)
+        check("record_reuse" not in json.loads((ordinary / summary.name).read_text()), ordinary)
+        check(".local(" not in (ordinary / "batches.before.ll").read_text(), ordinary)
+        for mode in ("--verify-only", "--verify-batch"):
+            probe(source, ordinary, mode, inline=inline)
+            reject(source, selected, "batches.o", mode, inline)
+
+    # The division occurs after the private write but before a backedge.
+    # Its extra machine call must withdraw the complete candidate batch.
+    wide = text.replace("batch(u8(), #table{}, u64(), u64())",
+                        "batch(u8(), #table{}, u128(), u128())")
+    source.write_text(wide)
+    control = root / "counted-control"
+    probe(source, control)
+    proof = json.loads((control / "batches.opt.json").read_text())["record_reuse"]
+    check(any(row["symbol"] == "ebi_7_batches_batch_4" for row in proof), proof)
+    source.write_text(wide.replace("batch(N-1, U, K div 256,", "batch(N-1, U, K div V,"))
+    ordinary = root / "counted-helper"
+    probe(source, ordinary)
+    probe(source, ordinary, "--verify-batch")
+    check("record_reuse" not in json.loads((ordinary / "batches.opt.json").read_text()), ordinary)
+    check(".local(" not in (ordinary / "batches.before.ll").read_text(), ordinary)
+    elf = (ordinary / "batches.o").read_bytes()
+    check(b"__udivti3" in elf and b".stack_sizes" not in elf, ordinary)
+    reject(source, control, "batches.o", "--verify-only")
+
+    # Optional loop evidence cannot certify an acyclic host contract.
+    previous = snapshot(control)
+    for requirement in ("native", "no_gc"):
+        source.write_text(wide.replace("-export([", "-export([counted/1,") + f"""
+-check({{counted/1, [{requirement}]}}).
+-spec counted(u8()) -> u8().
+counted(0) -> 0;
+counted(N) -> counted(N-1).
+""")
+        probe(source, control, error=f"cannot verify {requirement} for batches:counted/1")
+        check(snapshot(control) == previous, ("replaced on contract failure", requirement))
+
+
 def fallback(root):
     # Both operations are closed in LLVM IR. Only division introduces a
     # compiler-rt call during machine lowering on the baseline x86-64 target.
@@ -205,4 +322,5 @@ def fallback(root):
 with TemporaryDirectory() as tmp:
     replay(Path(tmp))
     chain(Path(tmp))
+    countdowns(Path(tmp))
     fallback(Path(tmp))

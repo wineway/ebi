@@ -24,6 +24,15 @@ struct SuspensionFacts {
     // status only at the exact operation it checked in this instance.
     using Sites = std::map<const RuntimeFunction*, std::set<const RuntimeExpr*>>;
     Sites fixedRecords, fixedTuples, directErrors;
+
+    // Target proof for the exact self-tail site, including the zero turn.
+    // This bounds repeated work only. Every operand and callee is still
+    // checked for suspension and charged on each turn.
+    struct Countdown {
+        uint64_t iterations{};
+        const RuntimeExpr* tail{};
+    };
+    std::map<const RuntimeFunction*, Countdown> countdowns;
 };
 
 SuspensionMap analyzeSuspension(const RuntimeProgram& program);

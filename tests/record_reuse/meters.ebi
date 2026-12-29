@@ -1,0 +1,39 @@
+-module(meters).
+-export([act/3]).
+-record(panel, {low :: u16(), high :: u16(), upper :: u32(), lower :: u32()}).
+-layout(panel, native).
+-record(sample, {phase :: u16(), value :: u32()}).
+-layout(sample, native).
+
+%% Compute a weighted average of both channels and a new phase. The
+%% private reader returns a tuple, independent of the selected channel.
+-spec signal(u32(), #panel{}) -> {u16(), u32()}.
+signal(N, T) ->
+    Phase = (T#panel.low + T#panel.high + N) band 65535,
+    Average = (T#panel.upper * 3 + T#panel.lower) div 4,
+    {Phase, (Average + Phase) band 16#FFFFFFFF}.
+
+-spec channel(boolean(), #panel{}) -> #sample{}.
+channel(true, T) -> #sample{phase=T#panel.high, value=T#panel.upper};
+channel(false, T) -> #sample{phase=T#panel.low, value=T#panel.lower}.
+
+-spec publish(boolean(), #sample{}, #panel{}) -> #panel{}.
+publish(true, V, T) -> T#panel{high=V#sample.phase, upper=V#sample.value};
+publish(false, V, T) -> T#panel{low=V#sample.phase, lower=V#sample.value}.
+
+%% Update alternating channels. An odd phase keeps the selected channel's
+%% phase and an even phase replaces it. Both branches refresh its value.
+-spec adjust(u32(), #panel{}, u8()) -> #panel{}.
+adjust(N, T, X) ->
+    {P, V} = signal(N, T),
+    Top = (X band 1) =:= 1,
+    Old = channel(Top, T),
+    Next = case (P band 1) =:= 0 of
+        false -> Old#sample{value=V};
+        true -> #sample{phase=P, value=V}
+    end,
+    publish(Top, Next, T).
+
+-spec act(u32(), #panel{}, u8()) -> #panel{}.
+act(0, T, _) -> T;
+act(N, T, X) -> act(N-1, adjust(N, T, X), X bxor 1).

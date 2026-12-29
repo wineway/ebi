@@ -587,6 +587,61 @@ bool independent(const RuntimeFunction& fn) {
            c->argumentCleanups.empty() && c->forwardDrops.empty() && c->initializedCalls.empty();
 }
 
+// Only a proven permutation can be represented by moving pointers alone.
+// Substitute each update's input for its result to recover the current
+// position. The distinct entry slots then remain distinct by induction.
+std::shared_ptr<const RecordReuseLoop>
+loopStorage(const RuntimeModule& module, const RuntimeFunction& fn, const Sources& sources,
+            const Functions& ordinary, const std::map<Key, Update>& summaries) {
+    const auto countdown = recordCountdown(module, fn);
+    if (!countdown)
+        return {};
+    const auto& tail = *countdown->tail;
+    const auto& row = fn.clauses.back();
+    std::map<const RuntimeExpr*, unsigned> inputs;
+    for (unsigned i = 0; i < fn.inputs.size(); ++i)
+        if (record(fn.inputs[i])) {
+            const auto& param = *row.patterns[i];
+            if (!param.binding || !sameRecord(param.type, fn.output) ||
+                !terminalCommit(fn, sources, param, tail))
+                return {};
+            inputs.emplace(&param, i);
+        }
+
+    auto loop = std::make_shared<RecordReuseLoop>();
+    loop->countdown = *countdown;
+    std::set<unsigned> used, updated;
+    for (const auto& [_, dest] : inputs) {
+        const auto& arg = *tail.args[dest];
+        auto* version = sources.single(arg);
+        if (!version || !sameRecord(arg.type, fn.output))
+            return {};
+        auto* origin = version;
+        if (ordinaryCall(*version, ordinary) && version->target->module == module.name) {
+            auto it = summaries.find(version->target->key);
+            if (it == summaries.end() || !it->second.reason.empty() ||
+                it->second.input >= version->args.size())
+                return {};
+            origin = sources.single(*version->args[it->second.input]);
+        }
+        const auto it = inputs.find(origin);
+        if (it == inputs.end() || !used.insert(it->second).second)
+            return {};
+        loop->moves.emplace(dest, it->second);
+        if (origin != version) {
+            loop->updates.emplace(version, it->second);
+            updated.insert(it->second);
+        }
+    }
+    // Leave independent read-only parameters alone. Each selected orbit
+    // must actually require working storage on at least one of its turns.
+    std::set<unsigned> carried;
+    for (auto i : updated)
+        while (carried.insert(i).second)
+            i = loop->moves.at(i);
+    return !updated.empty() && carried == used ? loop : nullptr;
+}
+
 std::string effects(const SuspensionMap& summaries, const std::string& module,
                     const RuntimeFunction& fn) {
     auto found = summaries.find({module, fn.key});
@@ -601,6 +656,75 @@ std::string effects(const SuspensionMap& summaries, const std::string& module,
     return {};
 }
 } // namespace
+
+std::optional<RecordCountdown> recordCountdown(const RuntimeModule& module,
+                                               const RuntimeFunction& fn) {
+    if (!fn.flow || fn.flow->entries.size() != 1 || fn.clauses.size() != 2 ||
+        !flatIntegerRecord(fn.output) || !independent(fn))
+        return {};
+    const auto& zero = fn.clauses.front();
+    const auto& step = fn.clauses.back();
+    if (!zero.guards.empty() || zero.body.empty() || step.body.empty() ||
+        zero.patterns.size() != fn.inputs.size() || step.patterns.size() != fn.inputs.size())
+        return {};
+    const auto& tail = *step.body.back();
+    auto self = [&](const RuntimeExpr& x) {
+        return x.target && x.target->module == module.name && x.target->key == fn.key;
+    };
+    if (!self(tail) || tail.op != Op::Call || tail.target->external || tail.target->checked ||
+        !tail.tail || tail.stack || tail.gc || tail.args.size() != fn.inputs.size())
+        return {};
+    unsigned calls = 0;
+    visitTerms(fn.clauses, [&](const RuntimeNode& x) { calls += self(*x); });
+    if (calls != 1)
+        return {};
+
+    // The zero row must be unconditional for every other argument. The
+    // only recursive call takes the predecessor of this precise binding.
+    std::optional<RecordCountdown> result;
+    std::set<unsigned> bound;
+    for (unsigned i = 0; i < fn.inputs.size(); ++i) {
+        const auto& type = fn.inputs[i];
+        const auto& base = *zero.patterns[i];
+        const auto& current = *step.patterns[i];
+        if ((!machineInteger(type) && !sameRecord(type, fn.output)) || current.op != Op::Var)
+            return {};
+        if (base.op == Op::Var) {
+            if (base.binding && !bound.insert(base.binding).second)
+                return {};
+            continue;
+        }
+        const auto& next = *tail.args[i];
+        if (result || base.op != Op::Int || base.text != "0" || !machineInteger(type) ||
+            !current.binding || next.op != Op::BinaryOp || next.text != "-" ||
+            next.args.size() != 2 || next.args[0]->op != Op::Var ||
+            next.args[0]->binding != current.binding || next.args[1]->op != Op::Int ||
+            next.args[1]->text != "1" || !subtype(next.type, type))
+            return {};
+        const auto storage = integerStorage(type, fn.loc);
+        if (storage.isSigned || storage.width > 32)
+            return {};
+        result = RecordCountdown{i, uint64_t(1) << storage.width, &tail};
+    }
+    return result;
+}
+
+std::optional<unsigned> recordZeroReturn(const RuntimeFunction& fn) {
+    const auto& zero = fn.clauses.front();
+    if (zero.body.size() != 1)
+        return {};
+    const auto& result = *zero.body.front();
+    if (result.op != Op::Var || !result.binding || result.stack || result.gc ||
+        !sameRecord(result.type, fn.output) || !equal(result.type, fn.output))
+        return {};
+    for (unsigned i = 0; i < fn.inputs.size(); ++i) {
+        const auto& pattern = *zero.patterns[i];
+        if (pattern.op == Op::Var && pattern.binding == result.binding &&
+            sameRecord(fn.inputs[i], fn.output) && equal(fn.inputs[i], fn.output))
+            return i;
+    }
+    return {};
+}
 
 RecordReusePlan planRecordReuse(const RuntimeProgram& program, const RuntimeModule& owner,
                                 const Functions& ordinary, const SuspensionMap& suspension) {
@@ -625,6 +749,7 @@ RecordReusePlan planRecordReuse(const RuntimeProgram& program, const RuntimeModu
             !ordinary.contains({owner.name, caller.key}))
             continue;
         Sources sources(caller, ordinary);
+        auto loop = loopStorage(owner, caller, sources, ordinary, updates);
         std::vector<LogicalRefs> live;
         for (const auto& [x, point] : sources.calls) {
             const auto& target = *x->target;
@@ -645,6 +770,8 @@ RecordReusePlan planRecordReuse(const RuntimeProgram& program, const RuntimeModu
             }
             const auto& input = *x->args[site.input];
             site.version = sources.single(input);
+            if (loop && loop->updates.contains(x))
+                site.loop = loop;
             auto local = [&](const RuntimeExpr& source) {
                 if (source.op == Op::Tuple)
                     return true;
@@ -657,7 +784,8 @@ RecordReusePlan planRecordReuse(const RuntimeProgram& program, const RuntimeModu
             };
             if (!site.version || site.version->stack || site.version->gc ||
                 !fitsRecord(input.type, callee.output) ||
-                !fitsRecord(site.version->type, callee.output) || !local(*site.version)) {
+                !fitsRecord(site.version->type, callee.output) ||
+                (!site.loop && !local(*site.version))) {
                 site.reason = "no unique writable local origin";
                 continue;
             }
@@ -699,6 +827,24 @@ RecordReusePlan planRecordReuse(const RuntimeProgram& program, const RuntimeModu
 // Follow selected producers from the logical version, never a prior plan's
 // physical address. A call kept separate by an IR check starts a new chain.
 void bindRecordOrigins(RecordReusePlan& plan) {
+    // If one update loses its proof, the entire permutation loses the
+    // invariant that its returning versions stay in the original slots.
+    std::set<const RecordReuseLoop*> seen;
+    for (auto& [_, site] : plan) {
+        auto* loop = site.loop.get();
+        if (!loop || !seen.insert(loop).second)
+            continue;
+        if (!std::ranges::all_of(loop->updates, [&](const auto& update) {
+                auto it = plan.find(update.first);
+                return it != plan.end() && it->second.loop.get() == loop &&
+                       it->second.reason.empty();
+            }))
+            for (const auto& [call, input] : loop->updates) {
+                auto it = plan.find(call);
+                if (it != plan.end() && it->second.reason.empty())
+                    it->second.reason = "unverified loop permutation";
+            }
+    }
     // Resolve a long chain once per pass. A rejected or cyclic predecessor
     // can change the next walk, so only cache paths with a proven root.
     std::map<const RuntimeExpr*, const RuntimeExpr*> resolved;

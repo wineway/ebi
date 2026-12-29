@@ -1,0 +1,24 @@
+-module(rotations).
+-export([exchange/3, held/4, wide/2]).
+-record(box, {tag :: u8(), value :: u16(), next :: u8()}).
+-layout(box, native).
+
+-spec revise(#box{}, u16()) -> #box{}.
+revise(T, N) -> T#box{value=N}.
+
+%% Both positions change before the exchange. The counter is between
+%% the records and its last invocation at zero must also be charged.
+-spec exchange(#box{}, u16(), #box{}) -> #box{}.
+exchange(L, 0, _) -> L;
+exchange(L, N, R) -> exchange(revise(R,N), N-1, revise(L,N)).
+
+%% The final argument still needs the old right-hand value. Losing just
+%% that writer invalidates the simultaneous handoff of both positions.
+-spec held(#box{}, u16(), #box{}, u16()) -> #box{}.
+held(L, 0, _, V) -> L#box{value=V};
+held(L, N, R, _) -> held(revise(R,N), N-1, revise(L,N), R#box.value).
+
+%% The maximum count plus the zero turn does not fit an unsigned u64.
+-spec wide(u64(), #box{}) -> #box{}.
+wide(0, T) -> T;
+wide(N, T) -> wide(N-1, revise(T,3)).

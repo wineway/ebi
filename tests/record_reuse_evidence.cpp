@@ -8,6 +8,8 @@
 
 #include <iostream>
 
+void checkMachineCountdown();
+
 namespace {
 using namespace ebi;
 using namespace ebi::aot;
@@ -51,6 +53,11 @@ void diagnose(const std::string& module, const RecordReusePlan& plan) {
                   << " origin=" << (s.origin ? s.origin->valueId : 0) << " writes=";
         for (auto field : s.writes)
             std::cout << field << ',';
+        if (s.loop) {
+            std::cout << " max_turns=" << s.loop->countdown.iterations;
+            for (auto [dest, origin] : s.loop->moves)
+                std::cout << " " << dest << "<-" << origin;
+        }
         if (s.chain) {
             std::cout << " via=" << label(s.chain->helper->key) << " v" << s.chain->call->valueId;
             for (unsigned side = 0; side < 2; ++side)
@@ -66,6 +73,60 @@ void diagnose(const std::string& module, const RecordReusePlan& plan) {
                 std::cout << "vbp"[ref.kind] << ref.id << ',';
         }
         std::cout << ' ' << (s.reason.empty() ? "selected" : s.reason) << '\n';
+    }
+}
+
+const RuntimeExpr* updateIn(const RecordReusePlan& plan, std::string_view caller) {
+    auto candidates = calls(plan, caller);
+    std::erase_if(candidates, [&](auto* node) {
+        const auto& s = plan.at(node);
+        return s.caller == s.callee;
+    });
+    check(candidates.size() == 1, "missing distinct update in " + std::string(caller));
+    return candidates.front();
+}
+
+void loopDecisions(const RecordReusePlan& plan, const SuspensionMap& ordinary,
+                   const SuspensionMap& actual) {
+    const auto bound = uint64_t{1} << 32;
+    auto selected = [&](std::string caller, unsigned input, std::map<unsigned, unsigned> moves) {
+        auto* node = updateIn(plan, caller);
+        const auto& s = plan.at(node);
+        check(s.reason.empty() && s.liveAliases.empty() && s.writes == std::set<unsigned>{1} &&
+                  s.loop && s.loop->moves == moves && s.loop->updates.size() == 1 &&
+                  s.loop->updates.at(node) == input && s.loop->countdown.counter == 0 &&
+                  s.loop->countdown.iterations == bound && s.version == s.origin &&
+                  s.origin == s.caller->clauses.back().patterns[input].get(),
+              "wrong update or slot permutation in " + caller);
+        const KeyedFunction key{"turns", s.caller->key};
+        const auto& before = ordinary.at(key);
+        check(before.noSuspend && actual.at(key).noSuspend && before.work &&
+                  before.work == actual.at(key).work && *before.work > bound &&
+                  *before.work % bound == 0,
+              "missing whole-loop work for " + caller);
+    };
+    selected("advance", 1, {{1, 1}});
+    selected("exchange", 1, {{1, 2}, {2, 1}});
+    selected("ring", 1, {{1, 2}, {2, 3}, {3, 1}});
+    selected("earlier", 2, {{2, 2}});
+    selected("checked", 1, {{1, 1}});
+    check(recordZeroReturn(*plan.at(updateIn(plan, "exchange")).caller) == 1 &&
+              !recordZeroReturn(*plan.at(updateIn(plan, "earlier")).caller),
+          "mistook an updated zero result for an input binding");
+    for (std::string caller :
+         {"later", "shared", "joined", "duplicate", "pause", "rescued", "pending", "paths"}) {
+        auto sites = calls(plan, caller);
+        check(!sites.empty() &&
+                  llvm::all_of(sites, [&](auto* node) { return !plan.at(node).reason.empty(); }),
+              "unexpected selection in " + caller);
+    }
+    const auto& later = plan.at(updateIn(plan, "later"));
+    check(!later.liveAliases.empty() && ordinary.at({"turns", later.caller->key}).work,
+          "bounded work suppressed a live old value");
+    for (std::string caller : {"pause", "paths"}) {
+        const auto& suspended = ordinary.at({"turns", {caller, 3}});
+        check(suspended.noSuspend && !suspended.work,
+              "inferred work from suspension or tail recursion alone");
     }
 }
 
@@ -356,6 +417,201 @@ void corruptChain(const RuntimeProgram& runtime, const RuntimeModule& owner,
           "unable to restore nested evidence");
 }
 
+// Two updates form a single permutation. Check both a source rejection
+// and loss of just one witness between planning and emission.
+RecordReusePlan partlyRejectedLoop(const RecordReusePlan& plan, const SuspensionMap& effects) {
+    auto pair = [&](std::string caller) {
+        auto nodes = calls(plan, caller);
+        std::erase_if(nodes, [&](auto* node) { return !plan.at(node).loop; });
+        check(nodes.size() == 2, "lost pair of updates in " + caller);
+        const auto& first = plan.at(nodes[0]);
+        const auto& second = plan.at(nodes[1]);
+        check(first.loop == second.loop && first.loop->countdown.counter == 1 &&
+                  first.loop->countdown.iterations == 65536 &&
+                  first.loop->moves == std::map<unsigned, unsigned>{{0, 2}, {2, 0}} &&
+                  first.loop->updates.at(nodes[0]) == 2 && first.loop->updates.at(nodes[1]) == 0,
+              "wrong simultaneous exchange in " + caller);
+        return nodes;
+    };
+    auto held = pair("held");
+    check(!plan.at(held[0]).liveAliases.empty() && !plan.at(held[0]).reason.empty() &&
+              plan.at(held[1]).liveAliases.empty() && !plan.at(held[1]).reason.empty(),
+          "retained a partial exchange with a live old argument");
+    const auto& wide = effects.at({"rotations", {"wide", 2}});
+    check(wide.noSuspend && !wide.work && !plan.at(updateIn(plan, "wide")).reason.empty(),
+          "accepted an overflowing turn count");
+
+    auto exchange = pair("exchange");
+    check(plan.at(exchange[0]).reason.empty() && plan.at(exchange[1]).reason.empty(),
+          "rejected independent updates");
+    auto broken = plan;
+    broken.at(exchange[0]).reason = "missing storage proof";
+    return broken;
+}
+
+void corruptLoop(const RuntimeProgram& runtime, const RuntimeModule& owner,
+                 const RecordReusePlan& plan, const RecordReuseIR& trace, llvm::Module& ir,
+                 bool local) {
+    auto* node = updateIn(plan, "exchange");
+    const auto& selected = plan.at(node);
+    const KeyedFunction key{owner.name, selected.caller->key};
+    auto valid = [&] {
+        return trace.valid(owner, ir, plan, local);
+    };
+    auto work = [&] {
+        return trace.suspension(runtime, ir).at(key).work;
+    };
+    auto bound = work();
+    auto stale = plan;
+    auto forged = std::make_shared<RecordReuseLoop>(*selected.loop);
+    stale.at(node).loop = forged;
+    --forged->countdown.iterations;
+    check(!trace.valid(owner, ir, stale, local), "accepted a shortened countdown");
+    *forged = *selected.loop;
+    forged->moves = {{1, 1}, {2, 2}};
+    check(!trace.valid(owner, ir, stale, local), "accepted a stale permutation");
+    *forged = *selected.loop;
+    forged->updates[node] = 2;
+    check(!trace.valid(owner, ir, stale, local), "accepted the wrong working argument");
+
+    auto* fn = ir.getFunction(symbol(owner.name, key.second));
+    auto* counter = &first<llvm::PHINode>(*fn);
+    auto* head = counter->getParent();
+    auto* left = llvm::cast<llvm::PHINode>(counter->getNextNode());
+    auto* right = llvm::cast<llvm::PHINode>(left->getNextNode());
+    auto* latch = counter->getIncomingBlock(1);
+    auto* test = llvm::cast<llvm::BranchInst>(head->getTerminator());
+    auto* writer = &first<llvm::CallInst>(*fn);
+    auto* guard = llvm::cast<llvm::BranchInst>(writer->getParent()->getTerminator());
+    llvm::IRBuilder<> builder(writer);
+
+    auto* step = counter->getIncomingValue(1);
+    counter->setIncomingValue(1, counter);
+    check(!valid() && !work(), "accepted an unchanged countdown");
+    counter->setIncomingValue(1, step);
+    auto* sub = llvm::cast<llvm::BinaryOperator>(llvm::cast<llvm::TruncInst>(step)->getOperand(0));
+    auto* one = sub->getOperand(1);
+    sub->setOperand(1, llvm::ConstantInt::get(one->getType(), 2));
+    check(!valid() && !work(), "accepted an underflowing countdown");
+    sub->setOperand(1, one);
+    test->swapSuccessors();
+    check(!valid() && !work(), "accepted a countdown backedge at zero");
+    test->swapSuccessors();
+
+    auto* failure = guard->getSuccessor(1);
+    auto* other = llvm::BasicBlock::Create(ir.getContext(), "extra.cycle", fn);
+    auto* extra = llvm::BranchInst::Create(other, other);
+    guard->setSuccessor(1, other);
+    check(!valid() && !work(), "accepted a second cycle on failure");
+    guard->setSuccessor(1, failure);
+    extra->eraseFromParent();
+    other->eraseFromParent();
+    auto duplicate = trace;
+    duplicate.noteBackedge(*selected.caller, *selected.loop->countdown.tail, *latch);
+    check(!duplicate.valid(owner, ir, plan, local) &&
+              !duplicate.suspension(runtime, ir).at(key).work,
+          "accepted duplicate edge evidence");
+
+    auto* next = left->getIncomingValue(1);
+    left->setIncomingValue(1, right->getIncomingValue(1));
+    check(!valid() && work() == bound, "aliased transfer or conflated work with storage");
+    left->setIncomingValue(1, next);
+    auto* previous = left->getIncomingValue(0);
+    left->setIncomingValue(0, right->getIncomingValue(0));
+    check(!valid(), "accepted two inputs sharing an initial position");
+    left->setIncomingValue(0, previous);
+
+    auto* done = test->getSuccessor(0);
+    auto* finish = llvm::cast<llvm::ReturnInst>(done->getTerminator());
+    auto* last = llvm::cast<llvm::StoreInst>(finish->getPrevNode());
+    auto* initial =
+        llvm::cast<llvm::StoreInst>(&*llvm::find_if(*done, llvm::IsaPred<llvm::StoreInst>));
+    auto* load = llvm::cast<llvm::LoadInst>(initial->getValueOperand());
+    auto change = [&](llvm::Use& use, llvm::Value* replacement, const char* message) {
+        auto* saved = use.get();
+        use.set(replacement);
+        check(!valid(), message);
+        use.set(saved);
+    };
+    change(last->getOperandUse(0), load, "returned a neighboring field at zero");
+    if (local) {
+        auto* seed = counter->getIncomingBlock(0);
+        auto* gate = llvm::cast<llvm::BranchInst>(seed->getSinglePredecessor()->getTerminator());
+        auto* joined = llvm::cast<llvm::PHINode>(&done->front());
+        change(joined->getOperandUse(joined->getBasicBlockIndex(gate->getParent())), fn->getArg(3),
+               "returned another argument at zero");
+        change(joined->getOperandUse(joined->getBasicBlockIndex(head)), right,
+               "returned another carried record");
+        change(finish->getOperandUse(0), builder.getInt32(BadArgument),
+               "returned failure after publishing at zero");
+        auto* cmp = llvm::cast<llvm::ICmpInst>(gate->getCondition());
+        change(cmp->getOperandUse(1), builder.getInt32(1), "skipped one positive turn");
+        gate->swapSuccessors();
+        check(!valid(), "seeded at zero and skipped positive turns");
+        gate->swapSuccessors();
+        auto* duplicateLoad = load->clone();
+        duplicateLoad->insertBefore(finish->getIterator());
+        check(!valid(), "accepted another use of the result after publication");
+        duplicateLoad->eraseFromParent();
+        // R is unused by the zero clause. Its boundary check is still mandatory.
+        auto uses = fn->getArg(3)->users();
+        auto* nonnull =
+            llvm::cast<llvm::ICmpInst>(*llvm::find_if(uses, llvm::IsaPred<llvm::ICmpInst>));
+        nonnull->setPredicate(llvm::ICmpInst::ICMP_EQ);
+        check(!valid(), "skipped validation of an unused input at zero");
+        nonnull->setPredicate(llvm::ICmpInst::ICMP_NE);
+
+        left->setIncomingValue(0, fn->getArg(2));
+        check(!valid(), "accepted mutable host storage");
+        left->setIncomingValue(0, previous);
+        auto& store = first<llvm::StoreInst>(*fn);
+        auto* dest = llvm::cast<llvm::GetElementPtrInst>(store.getPointerOperand());
+        dest->setOperand(2, builder.getInt32(2));
+        check(!valid(), "accepted partial initial record");
+        dest->setOperand(2, builder.getInt32(0));
+        auto* end = builder.CreateLifetimeEnd(previous);
+        check(!valid(), "accepted expired loop storage");
+        end->eraseFromParent();
+    } else {
+        auto* lastStore = llvm::cast<llvm::StoreInst>(latch->getTerminator()->getPrevNode());
+        auto* firstStore = llvm::cast<llvm::StoreInst>(lastStore->getPrevNode());
+        auto* secondLoad = llvm::cast<llvm::LoadInst>(lastStore->getValueOperand());
+        firstStore->moveBefore(secondLoad->getIterator());
+        check(!valid(), "accepted a sequential copy of simultaneous arguments");
+        firstStore->moveBefore(lastStore->getIterator());
+        auto* old = secondLoad->getPointerOperand();
+        secondLoad->setOperand(0, left);
+        check(!valid(), "accepted an old result on the backedge");
+        secondLoad->setOperand(0, old);
+    }
+    auto* early = builder.CreateStore(builder.getInt16(1), fn->getArg(0));
+    check(!valid(), "accepted early publication in a loop");
+    early->eraseFromParent();
+    guard->swapSuccessors();
+    check(!valid(), "advanced after a failed update");
+    guard->swapSuccessors();
+
+    auto* checked = ir.getFunction(symbol(owner.name, {"checked", 4}));
+    auto* divisor = ir.getFunction(symbol(owner.name, {"divisor", 2}));
+    auto* late = llvm::cast<llvm::CallInst>(*divisor->user_begin());
+    for (auto* use : divisor->users())
+        if (llvm::cast<llvm::CallInst>(use)->getFunction() == checked)
+            late = llvm::cast<llvm::CallInst>(use);
+    check(late->getFunction() == checked, "missing fallible final operand");
+    auto* branch = llvm::cast<llvm::BranchInst>(late->getParent()->getTerminator());
+    auto* ret = llvm::cast<llvm::ReturnInst>(branch->getSuccessor(1)->getTerminator());
+    ret->setOperand(0, builder.getInt32(BadArgument));
+    check(!valid(), "discarded a later operand's error status");
+    ret->setOperand(0, late);
+    auto* repeated = late->clone();
+    repeated->insertBefore(late->getIterator());
+    check(!valid() && !trace.suspension(runtime, ir).at({owner.name, {"checked", 4}}).work,
+          "accepted extra unaccounted work per turn");
+    repeated->eraseFromParent();
+    check(valid() && work() == bound && !llvm::verifyModule(ir, &llvm::errs()),
+          "unable to restore loop proofs");
+}
+
 void probe(const char* file) {
     Program program;
     Options options;
@@ -381,9 +637,10 @@ void probe(const char* file) {
               std::ranges::none_of(rejected,
                                    [](const auto& item) { return item.second.reason.empty(); }),
           "missing facts authorized reuse");
-    const std::map<std::string, Key> roots{{"word", {"latest", 2}},     {"lanes", {"fragile", 3}},
-                                           {"live", {"put", 3}},        {"weave", {"woven", 2}},
-                                           {"cascade", {"initial", 1}}, {"wide", {"run", 3}}};
+    const std::map<std::string, Key> roots{
+        {"word", {"latest", 2}}, {"lanes", {"fragile", 3}},   {"live", {"put", 3}},
+        {"weave", {"woven", 2}}, {"cascade", {"initial", 1}}, {"wide", {"run", 3}},
+        {"turns", {"step", 2}},  {"rotations", {"revise", 2}}};
     const KeyedFunction key{owner.name, roots.at(owner.name)};
     auto effects = trace.suspension(runtime, baseline);
     check(!generic.at(key).noSuspend && !generic.at(key).work && effects.at(key).noSuspend &&
@@ -402,13 +659,53 @@ void probe(const char* file) {
           "analysis changed emitted IR or report");
     const auto& plan = result.sites;
     diagnose(owner.name, plan);
-    decisions(owner.name, plan);
+    if (owner.name != "turns" && owner.name != "rotations")
+        decisions(owner.name, plan);
     check(trace.valid(owner, baseline, plan, false), "unverified ordinary plan");
     RecordReuseIR actual;
     Emitter(runtime, owner, candidate, false, false, {.allowInline = false})
         .generate(&actual, &plan);
     check(!llvm::verifyModule(candidate, &llvm::errs()), "invalid local IR");
     check(actual.valid(owner, candidate, plan, true), "unverified private implementation");
+    if (owner.name == "rotations") {
+        auto broken = partlyRejectedLoop(plan, effects);
+        check(!trace.valid(owner, baseline, broken, false) &&
+                  !actual.valid(owner, candidate, broken, true),
+              "accepted a partial update set");
+        // Exercise the emitter directly with that incomplete selection.
+        // The unresolved backedge must preserve both simultaneous copies.
+        llvm::Module incomplete(owner.name, context);
+        configure(incomplete);
+        RecordReuseIR attempt;
+        Emitter(runtime, owner, incomplete, false, false, {.allowInline = false})
+            .generate(&attempt, &broken);
+        auto* exchange = incomplete.getFunction(symbol(owner.name, {"exchange", 3}));
+        const auto copies = llvm::count_if(llvm::instructions(exchange), [](const auto& inst) {
+            auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+            return store && store->getValueOperand()->getType()->isStructTy();
+        });
+        check(copies == 2 && !llvm::verifyModule(incomplete, &llvm::errs()) &&
+                  !attempt.valid(owner, incomplete, broken, true),
+              "accepted an incomplete backedge or dropped a required copy");
+        bindRecordOrigins(broken);
+        check(std::ranges::none_of(broken,
+                                   [](const auto& item) { return item.second.reason.empty(); }) &&
+                  !actual.valid(owner, candidate, broken, true),
+              "retained a private implementation after rollback");
+        llvm::Module fallback(owner.name, context);
+        configure(fallback);
+        RecordReuseIR copy;
+        auto report = Emitter(runtime, owner, fallback, false, false, {.allowInline = false})
+                          .generate(&copy, &broken);
+        check(copy.valid(owner, fallback, broken, false) && report == before &&
+                  assembly(fallback) == assembly(baseline),
+              "partial rejection did not restore ordinary tail lowering");
+    }
+    if (owner.name == "turns") {
+        loopDecisions(plan, effects, actual.suspension(runtime, candidate));
+        corruptLoop(runtime, owner, plan, trace, baseline, false);
+        corruptLoop(runtime, owner, plan, actual, candidate, true);
+    }
     if (owner.name == "live") {
         auto actualEffects = actual.suspension(runtime, candidate);
         for (const Key& fn : std::vector<Key>{{"locate", 3}, {"group", 2}, {"put", 3}}) {
@@ -440,7 +737,9 @@ void probe(const char* file) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    check(argc == 7, "expected word, lanes, live, cascade, wide and weave fixtures");
+    check(argc == 9,
+          "expected word, lanes, live, cascade, wide, weave, turns and rotations fixtures");
+    checkMachineCountdown();
     for (int i = 1; i < argc; ++i)
         probe(argv[i]);
     return 0;

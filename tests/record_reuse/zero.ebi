@@ -1,0 +1,31 @@
+-module(zero).
+-export([other/3, checked/3, cleanup/4]).
+-record(tray, {first :: u16(), middle :: u32(), last :: u16()}).
+-layout(tray, native).
+
+-spec step(#tray{}, u32()) -> #tray{}.
+step(T, N) -> T#tray{middle=(T#tray.middle * 33 + N) band 16#FFFFFFFF}.
+
+%% Return the second record. Both input pointers must still be valid.
+-spec other(u32(), #tray{}, #tray{}) -> #tray{}.
+other(0, _, R) -> R;
+other(N, L, R) ->
+    U = step(L, N),
+    other(N-1, R, U).
+
+%% The final variable alone cannot justify skipping the checked operation.
+-spec checked(u32(), #tray{}, u32()) -> #tray{}.
+checked(0, T, D) -> 1 div D, T;
+checked(N, T, D) -> checked(N-1, step(T, N), D).
+
+%% Cleanup runs on success and failure and may replace the pending error.
+-spec cleanup(u32(), #tray{}, u32(), u32()) -> #tray{}.
+cleanup(0, T, F, D) ->
+    try 1 div D, T
+    after
+        case F of
+            0 -> erlang:error(badarg);
+            _ -> ok
+        end
+    end;
+cleanup(N, T, F, D) -> cleanup(N-1, step(T, N), F, D).

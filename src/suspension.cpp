@@ -26,6 +26,7 @@ struct Body {
     std::vector<Call> calls;
     size_t pending{};
     std::optional<size_t> firstLocal;
+    SuspensionFacts::Countdown countdown;
 
     void unbounded(const Loc& loc, const std::string& reason) {
         if (!summary.work)
@@ -44,6 +45,15 @@ struct Body {
             unbounded(loc, "logical work bound overflow");
         else
             *summary.work += amount;
+    }
+
+    void repeat() {
+        if (!countdown.tail || !summary.work)
+            return;
+        if (*summary.work > std::numeric_limits<uint64_t>::max() / countdown.iterations)
+            unbounded(countdown.tail->loc, "logical work bound overflow");
+        else
+            *summary.work *= countdown.iterations;
     }
 
     void suspend(const Loc& loc, const std::string& reason) {
@@ -176,6 +186,7 @@ bool directLoad(const RuntimeExpr& e) {
 // overcounts branches. Dynamic loops must prove a bound separately.
 class Scan {
     Body& body;
+    const Id& owner;
     const Bodies& targets;
     const SuspensionFacts& facts;
     const RuntimeFunction* function{};
@@ -202,6 +213,13 @@ class Scan {
                 unknown(e.loc, context + "external call " + qualified(id));
             else if (!targets.contains(id))
                 unknown(e.loc, context + "missing target " + qualified(id));
+            else if (auto it = facts.countdowns.find(function);
+                     it != facts.countdowns.end() && it->second.tail == &e &&
+                     it->second.iterations && e.tail && id == owner && !body.countdown.tail)
+                // The operands and the tail expression were charged above.
+                // Only this exact self edge becomes a repetition. Another
+                // recursive edge leaves the work bound unknown as before.
+                body.countdown = it->second;
             else
                 body.calls.push_back({id, e.loc, context + (e.tail ? "tail " : "")});
             return;
@@ -381,8 +399,8 @@ class Scan {
     }
 
 public:
-    Scan(Body& result, const Bodies& index, const SuspensionFacts& targetFacts)
-        : body(result), targets(index), facts(targetFacts) {}
+    Scan(Body& result, const Id& id, const Bodies& index, const SuspensionFacts& targetFacts)
+        : body(result), owner(id), targets(index), facts(targetFacts) {}
 
     void run(const RuntimeFunction& f) {
         function = &f;
@@ -475,7 +493,7 @@ SuspensionMap analyzeSuspension(const RuntimeProgram& program, const SuspensionF
         for (auto& f : module.functions) {
             Id id{module.name, f.key};
             auto& b = bodies.at(id);
-            Scan(b, bodies, facts).run(f);
+            Scan(b, id, bodies, facts).run(f);
             for (auto& call : b.calls)
                 callers[call.target].emplace_back(id, &call);
             if (!b.summary.noSuspend)
@@ -503,7 +521,11 @@ SuspensionMap analyzeSuspension(const RuntimeProgram& program, const SuspensionF
     while (!ready.empty()) {
         auto id = ready.front();
         ready.pop_front();
-        auto& child = bodies.at(id).summary;
+        // Charge all child sites, exits and cleanup for every possible turn,
+        // including the base case. This cannot establish noSuspend.
+        auto& body = bodies.at(id);
+        body.repeat();
+        auto& child = body.summary;
         for (auto& [parent, site] : callers[id]) {
             auto& caller = bodies.at(parent);
             if (child.work)

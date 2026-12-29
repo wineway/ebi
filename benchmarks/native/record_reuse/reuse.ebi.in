@@ -1,0 +1,22 @@
+-module(reuse).
+-export([batch/4, previous/4]).
+
+%% measure.py inserts the checked group, table, hash and put definitions from live.ebi.
+%% TABLE_HELPERS
+
+%% Low bytes are consumed first. One packed input carries up to eight operations.
+-spec batch(u8(), #table{}, u64(), u64()) -> #table{}.
+batch(0, T, _, _) -> T;
+batch(N, T, K, V) ->
+    U = put(T, K band 255, V band 255),
+    batch(N - 1, U, K div 256, V div 256).
+
+%% Both versions must be observable on the last successful transfer.
+-spec previous(u8(), #table{}, u64(), u64()) -> {#table{}, #table{}}.
+previous(N, T, K, V) -> remember(N, T, T, K, V).
+
+-spec remember(u8(), #table{}, #table{}, u64(), u64()) -> {#table{}, #table{}}.
+remember(0, T, Before, _, _) -> {Before, T};
+remember(N, T, _, K, V) ->
+    U = put(T, K band 255, V band 255),
+    remember(N - 1, U, T, K div 256, V div 256).

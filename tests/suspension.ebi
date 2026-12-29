@@ -61,6 +61,14 @@ cleanup(_) -> ok.
 spin() -> spin().
 -spec spin_outer() -> ok.
 spin_outer() -> spin().
+-spec turns(u8()) -> 0..510.
+turns(0) -> main();
+turns(N) -> main(), turns(N-1).
+-spec counted(u8()) -> 0..510.
+counted(N) -> turns(N).
+-spec pauses(u8()) -> ok.
+pauses(0) -> ok;
+pauses(N) -> erlang:yield(), pauses(N-1).
 -spec mutual_a(boolean()) -> ok.
 mutual_a(B) -> mutual_b(B).
 -spec mutual_b(boolean()) -> ok.

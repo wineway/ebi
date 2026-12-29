@@ -1,4 +1,5 @@
 #include "emitter.hpp"
+#include "record_reuse_ir.hpp"
 
 #include <llvm/Analysis/ValueTracking.h>
 
@@ -148,7 +149,18 @@ void Emitter::loopBack(const RuntimeNode& tail, Env& env) {
         reject(tail->loc, "tail-call ABI mismatch");
     for (size_t i = 0; i < args.size(); ++i)
         loopArgs[i]->addIncoming(args[i], b.GetInsertBlock());
-    b.CreateBr(head);
+    if (recordTrace)
+        recordTrace->noteBackedge(current->source, *tail, *b.GetInsertBlock());
+    auto* back = b.CreateBr(head);
+    if (current->recordLoop && current->recordLoop->countdown.tail == tail.get()) {
+        // Keep the single-step descent available to the optimized IR and
+        // machine audits. Neither audit uses the hint as evidence.
+        auto* hint =
+            llvm::MDNode::get(context, llvm::MDString::get(context, "llvm.loop.unroll.disable"));
+        auto* id = llvm::MDNode::getDistinct(context, {nullptr, hint});
+        id->replaceOperandWith(0, id);
+        back->setMetadata(llvm::LLVMContext::MD_loop, id);
+    }
     operations.push_back(llvm::json::Object{{"function", current->function->getName().str()},
                                             {"source", tail->loc.str()},
                                             {"loop", active ? "bounded" : "checked"},
@@ -162,9 +174,24 @@ void Emitter::loopBack(const RuntimeNode& tail, Env& env) {
 // that address as R and then L would overwrite a still-live tuple. After
 // all backedges are known, give each affected parameter one fixed slot.
 void Emitter::preserveLoopInputs(const Values& inputs) {
+    // Only the proven, simultaneous permutation may retain these addresses.
+    // If emission produced any other edge, preserve the ordinary copies.
+    // The independent target audit then disqualifies the changed plan.
+    const auto* loop = current->recordLoop;
+    auto returnsSlot = [&](const auto& move) {
+        auto [dest, source] = move;
+        return dest < loopArgs.size() && source < loopArgs.size() &&
+               loopArgs[dest]->getNumIncomingValues() == 2 &&
+               loopArgs[dest]->getIncomingValue(1) == loopArgs[source];
+    };
+    const bool rotate = loop && std::ranges::all_of(loop->moves, returnsSlot);
+
     llvm::SmallVector<std::pair<llvm::PHINode*, llvm::AllocaInst*>> carried;
-    for (const auto& input : inputs) {
+    for (unsigned i = 0; i < inputs.size(); ++i) {
+        const auto& input = inputs[i];
         if (input.kind != Value::Aggregate || !input.data)
+            continue;
+        if (rotate && loop->moves.contains(i) && input.data == loopArgs[i])
             continue;
         auto* phi = llvm::dyn_cast<llvm::PHINode>(input.data);
         if (!phi || phi->getParent() != head || phi->getNumIncomingValues() < 2 || independent(phi))

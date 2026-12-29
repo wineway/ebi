@@ -62,12 +62,16 @@ The [table test](record_reuse_table.py) calls the [same private helpers](record_
 
 On Linux x86-64, `llvm_record_reuse` also runs a [trace host](record_reuse/trace.cpp) that single-steps its own linked fixtures using `SIGTRAP`. The [machine checks](record_reuse_machine.py) match the executed instructions against the generated objects and track the addresses passed to each helper. Run the test with `ctest -V` to see which table words each path writes.
 
-The [replay test](record_reuse_replay.py) changes a destination field or branch in valid IR, assembly and machine code, alters a bound in the optimization report and submits an object from a previous layout. It checks stale objects after inlining or removing the helper. It also checks [wide division](record_reuse/wide.ebi), where a helper introduced by machine lowering forces the compiler to regenerate the ordinary build.
+The [loop tests](record_reuse_loops.py) compare [countdowns and permutations](record_reuse/turns.ebi) and [batches of table updates](record_reuse/table_oracle.hpp) with a [C++ host](record_reuse/verify_loops.cpp) at `-O0` through `-O3` and `-O3 --no-inline`. They check overlapping read-only inputs, old versions, simultaneous two-way and three-way exchanges, competing errors and an invalid tail transfer. The [zero-count cases](record_reuse/zero.ebi) check the returned argument, validation of unused inputs and cleanup that overrides a pending error. The [mixed-width panel](record_reuse/meters.ebi) exercises an update that reads both channels and publishes one. The [two-writer fixture](record_reuse/rotations.ebi) tests withdrawal of a whole permutation when one update loses its proof.
+
+[Loop traces](llvm_record_loops.py) follow entry snapshots, transfers, writes, failures and stack peaks with and without inlining. The [machine evidence controls](record_reuse/countdown.cpp) assemble small x86-64 bodies in memory and inspect them without execution. They test missing bounds, register aliases, changed branches, stack growth, the acyclic entry requirement and overflow when one counted loop calls another. The [measurement smoke test](../benchmarks/native/record_reuse/measure.py) checks linked Ebi and C++ builds before any paired timing run.
+
+The [replay test](record_reuse_replay.py) changes a destination field, branch or loop permutation, alters a bound in the optimization report and submits an object from a previous layout. It checks stale objects after inlining or removing the helper and rejects a private callee that restores the wrong register. It also checks [wide division](record_reuse/wide.ebi), where a helper introduced by machine lowering forces the compiler to regenerate the ordinary build.
 
 The [test probe](llvm_probe.cpp) uses `--verify-only` to check object files and `--verify-batch` to include their requested companions. Both modes apply the machine contract checks before comparing submitted bytes with an independent build. In the [stack](stack_contracts.py) and [update](llvm_updates.py) tests, recompiling unchanged IR can satisfy the machine contract and still produce a different object. In that case replay must reject the object. Mutations that violate the contract must fail earlier with the corresponding diagnostic.
 
 ```sh
-ctest --preset no-gc --output-on-failure -R '^(record_reuse_evidence|llvm_record_reuse|record_reuse_table|record_reuse_replay|control_flow|suspension|llvm_tail_calls|llvm_exception_values)$'
+ctest --preset no-gc --output-on-failure -R '^(record_reuse_evidence|llvm_record_reuse|record_reuse_table|llvm_record_loops|record_reuse_loops|record_reuse_measurement|record_reuse_replay|control_flow|suspension|llvm_tail_calls|llvm_exception_values)$'
 ```
 
 ## Record versions, Monad steps and callback permissions

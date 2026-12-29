@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <limits>
 
 using namespace ebi;
 
@@ -71,6 +72,40 @@ void verify(const RuntimeProgram& runtime) {
     expect(!pair->args[0]->stack && !pair->args[1]->stack, "stack propagated to fields");
     expect(clause.guards[0][0]->maySuspend && clause.body.back()->args[0]->maySuspend,
            "shared conservative annotations changed");
+}
+
+void countdowns(const RuntimeProgram& runtime) {
+    const auto& functions = runtime.modules.front().functions;
+    auto find = [&](const std::string& name) -> const RuntimeFunction& {
+        auto fn = std::ranges::find(functions, Key{name, 1}, &RuntimeFunction::key);
+        expect(fn != functions.end(), name + "/1 missing");
+        return *fn;
+    };
+    const auto& turns = find("turns");
+    const auto& pauses = find("pauses");
+    const auto* tail = turns.clauses.back().body.back().get();
+    const auto* other = pauses.clauses.back().body.back().get();
+    SuspensionMap::key_type root{"suspension", {"counted", 1}};
+    SuspensionFacts facts;
+    expect(!analyzeSuspension(runtime).at(root).work, "generic recursive work inferred");
+    facts.countdowns[&turns] = {256, other};
+    expect(!analyzeSuspension(runtime, facts).at(root).work, "foreign backedge trusted");
+    facts.countdowns[&turns] = {0, tail};
+    expect(!analyzeSuspension(runtime, facts).at(root).work, "empty countdown trusted");
+    facts.countdowns[&turns] = {256, tail};
+    facts.countdowns[&pauses] = {256, other};
+    auto bounded = analyzeSuspension(runtime, facts);
+    // Include both clauses, both calls to main and the tail operands per turn.
+    auto work = 256 * (11 + 2 * *bounded.at({"suspension", {"main", 0}}).work);
+    expect(bounded.at(root).noSuspend && bounded.at(root).work == work + 5,
+           "incorrect repeated work or caller cost");
+    const auto& blocked = bounded.at({"suspension", pauses.key});
+    expect(!blocked.noSuspend && blocked.work && blocked.reason.contains("yield"),
+           "bounded repetition hid suspension");
+    facts.countdowns.at(&turns).iterations = std::numeric_limits<uint64_t>::max();
+    auto overflow = analyzeSuspension(runtime, facts).at(root);
+    expect(overflow.noSuspend && !overflow.work && overflow.reason.contains("overflow"),
+           "overflowing countdown work trusted or changed suspension");
 }
 
 void arrays(const RuntimeProgram& runtime) {
@@ -208,6 +243,7 @@ int main(int argc, char** argv) {
         options.sources = {argv[1]};
         auto runtime = lower(checkProgram(source, options));
         verify(runtime);
+        countdowns(runtime);
         arrays(runtime);
         targets();
         overflow();

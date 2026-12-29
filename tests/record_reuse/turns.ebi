@@ -1,0 +1,102 @@
+-module(turns).
+-export([advance/2, exchange/3, ring/4, paths/3, earlier/3, later/3, shared/3, joined/3,
+         duplicate/2, pause/3, checked/4, rescued/4, pending/2]).
+-record(tray, {first :: u16(), middle :: u32(), last :: u16()}).
+-layout(tray, native).
+
+-spec step(#tray{}, u32()) -> #tray{}.
+step(T, N) -> T#tray{middle=(T#tray.middle * 33 + N) band 16#FFFFFFFF}.
+
+-spec advance(u32(), #tray{}) -> #tray{}.
+advance(0, T) -> T;
+advance(N, T) ->
+    U = step(T, N),
+    advance(N-1, U).
+
+-spec exchange(u32(), #tray{}, #tray{}) -> #tray{}.
+exchange(0, L, _) -> L;
+exchange(N, L, R) ->
+    U = step(L, N),
+    exchange(N-1, R, U).
+
+%% Rotate three simultaneous arguments with a nested update.
+-spec ring(u32(), #tray{}, #tray{}, #tray{}) -> #tray{}.
+ring(0, A, _, _) -> A;
+ring(N, A, B, C) -> ring(N-1, B, C, step(A, N)).
+
+%% Both backedges decrease the same counter. One exchanges the two
+%% records while the other leaves the right record in place.
+-spec paths(u32(), #tray{}, #tray{}) -> #tray{}.
+paths(0, L, _) -> L;
+paths(N, L, R) ->
+    U = step(L, N),
+    case N band 1 of
+        0 -> paths(N-1, R, U);
+        _ -> paths(N-1, U, R)
+    end.
+
+%% Both functions return the same field from the preceding version. Only
+%% earlier has already read that scalar when the private update starts.
+-spec earlier(u32(), u32(), #tray{}) -> #tray{}.
+earlier(0, V, T) -> T#tray{middle=V};
+earlier(N, _, T) -> earlier(N-1, T#tray.middle, step(T, N)).
+
+-spec later(u32(), #tray{}, u32()) -> #tray{}.
+later(0, T, V) -> T#tray{middle=V};
+later(N, T, _) -> later(N-1, step(T, N), T#tray.middle).
+
+%% The next iteration still needs the old record, directly or via a join.
+-spec shared(u32(), #tray{}, #tray{}) -> #tray{}.
+shared(0, _, R) -> R;
+shared(N, L, _) -> shared(N-1, step(L, N), L).
+
+-spec joined(u32(), #tray{}, #tray{}) -> #tray{}.
+joined(0, L, _) -> L;
+joined(N, L, R) ->
+    T = case N band 1 of 0 -> L; _ -> R end,
+    joined(N-1, R, step(T, N)).
+
+-spec merge(#tray{}, #tray{}, u32()) -> #tray{}.
+merge(X, Y, N) -> X#tray{middle=(Y#tray.middle * 33 + N) band 16#FFFFFFFF}.
+
+-spec duplicate(u32(), #tray{}) -> #tray{}.
+duplicate(0, T) -> T;
+duplicate(N, T) -> duplicate(N-1, merge(T, T, N)).
+
+%% This loop terminates but its second backedge does not decrease N.
+-spec pause(u32(), #tray{}, u8()) -> #tray{}.
+pause(0, T, _) -> T;
+pause(N, T, 0) -> pause(N-1, step(T, N), 1);
+pause(N, T, _) -> pause(N, step(T, N), 0).
+
+-spec fragile(#tray{}, u32(), u32()) -> #tray{}.
+fragile(T, N, F) ->
+    case N =:= F of
+        true -> erlang:error(badarg);
+        false -> T#tray{middle=(T#tray.middle * 33 + N) band 16#FFFFFFFF}
+    end.
+
+-spec divisor(u32(), u32()) -> u32().
+divisor(N, D) -> 1 div (N bxor D), D.
+
+%% A failure evaluating the record precedes any failure of the final
+%% operand. Neither failure may publish a result or start another turn.
+-spec checked(u32(), #tray{}, u32(), u32()) -> #tray{}.
+checked(0, T, _, _) -> T;
+checked(N, T, F, D) ->
+    checked(N-1, fragile(T, N, F), F, divisor(N, D)).
+
+%% The handler reads the original value even after a successful step.
+-spec rescued(u32(), #tray{}, u32(), u32()) -> #tray{}.
+rescued(0, T, _, _) -> T;
+rescued(N, T, F, D) ->
+    U = try Y = fragile(T, N, F), divisor(N, D), Y
+        catch error:badarg -> T; error:badarith -> T end,
+    rescued(N-1, U, F, D).
+
+%% T remains pending through the update performed by the finalizer.
+-spec pending(u32(), #tray{}) -> #tray{}.
+pending(0, T) -> T;
+pending(N, T) ->
+    U = try T after step(T, N) end,
+    pending(N-1, U).

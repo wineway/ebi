@@ -16,7 +16,6 @@ from record_reuse_table import table_source
 from variant_local import command, function_ir
 
 
-EBI, CXX, OBJDUMP = sys.argv[1:]
 SRC = Path(__file__).resolve().parent / "record_reuse"
 WORD, ROW = "ebi_4_word_", "ebi_5_lanes_"
 LIVE, PROBE, WEAVE = "ebi_4_live_", "ebi_6_probes_", "ebi_5_weave_"
@@ -491,6 +490,7 @@ read(X) -> X#block.f band 255.
 
 
 if __name__ == "__main__":
+    EBI, CXX, OBJDUMP = sys.argv[1:]
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
         baseline(directory)

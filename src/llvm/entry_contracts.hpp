@@ -29,6 +29,7 @@ void auditEntryContracts(const RuntimeModule& source, const EntryClosures& closu
 struct EntryBody {
     uint64_t instructions{};
     std::vector<std::string> calls;
+    uint64_t iterations{1};
 };
 using EntryBodies = std::map<std::string, EntryBody>;
 using MachineEntries = std::map<std::string, EntryBodies>;
@@ -37,13 +38,14 @@ MachineEntries entryMachineBodies(const RuntimeModule& source, const EntryClosur
 
 // An optional call convention needs the same closed machine graph as a fixed
 // entry. It has no source claim and permits only the exact measured targets.
-std::optional<MachineEntries> recordMachineBodies(const RuntimeModule& source,
-                                                 const EntryClosures& closures,
-                                                 const llvm::object::ObjectFile& object);
+std::optional<MachineEntries>
+recordMachineBodies(const RuntimeModule& source, const EntryClosures& closures,
+                    const llvm::object::ObjectFile& object,
+                    const std::map<std::string, uint64_t>& countdowns);
 std::optional<llvm::json::Array>
 recordReuseBounds(const RuntimeModule& source, const std::set<std::string>& implementations,
-                  const llvm::Module& before, const llvm::Module& after,
-                  const llvm::object::ObjectFile& object);
+                  const std::map<std::string, uint64_t>& countdowns, const llvm::Module& before,
+                  const llvm::Module& after, const llvm::object::ObjectFile& object);
 
 llvm::json::Array entryContractReport(const RuntimeModule& source, const EntryClosures& closures,
                                       const llvm::object::ObjectFile& object,
