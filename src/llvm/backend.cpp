@@ -102,7 +102,7 @@ void check(const llvm::Module& module, const Loc& loc) {
 }
 
 void optimize(llvm::Module& module, llvm::TargetMachine& machine, const Plan& plan,
-              llvm::json::Object& report, const Loc& loc) {
+              llvm::json::Object& report, const Loc& loc, ConditionalInputs& inputs) {
     report["variant_fusion"] = llvm::json::Array{};
     if (!plan.level)
         return;
@@ -110,7 +110,8 @@ void optimize(llvm::Module& module, llvm::TargetMachine& machine, const Plan& pl
     llvm::FunctionAnalysisManager functions;
     llvm::CGSCCAnalysisManager scc;
     llvm::ModuleAnalysisManager modules;
-    llvm::PassBuilder passes(&machine);
+    llvm::PassInstrumentationCallbacks events;
+    llvm::PassBuilder passes(&machine, {}, std::nullopt, inputs.empty() ? nullptr : &events);
     // Adjacent field initializers can become a call to memset. Keep the
     // candidate inside the closed host graph. Both IR and machine checks
     // still reject unverified helpers, including any added during codegen.
@@ -125,16 +126,21 @@ void optimize(llvm::Module& module, llvm::TargetMachine& machine, const Plan& pl
     passes.registerFunctionAnalyses(functions);
     passes.registerLoopAnalyses(loops);
     passes.crossRegisterProxies(loops, functions, scc, modules);
-    auto fusion = fuseVariants(module, functions);
-    if (!fusion.empty()) {
-        check(module, loc);
-        report["variant_fusion"] = std::move(fusion);
-    }
-    const llvm::OptimizationLevel levels[] = {
-        llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1, llvm::OptimizationLevel::O2,
-        llvm::OptimizationLevel::O3};
-    auto pipeline = passes.buildPerModuleDefaultPipeline(levels[plan.level]);
-    pipeline.run(module, modules);
+    inputs.optimize(
+        module,
+        [&] {
+            auto fusion = fuseVariants(module, functions);
+            if (!fusion.empty()) {
+                check(module, loc);
+                report["variant_fusion"] = std::move(fusion);
+            }
+            const llvm::OptimizationLevel levels[] = {
+                llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1,
+                llvm::OptimizationLevel::O2, llvm::OptimizationLevel::O3};
+            auto pipeline = passes.buildPerModuleDefaultPipeline(levels[plan.level]);
+            pipeline.run(module, modules);
+        },
+        &passes);
 }
 
 std::string irText(const llvm::Module& module) {
@@ -845,7 +851,7 @@ public:
             };
             snapshot(false);
             auto& bindings = inputs.at(source.name);
-            bindings.optimize(module, [&] { optimize(module, *machine, plan, report, source.loc); });
+            optimize(module, *machine, plan, report, source.loc, bindings);
             check(module, source.loc);
             auto fixed = [&](const llvm::Function& fn) {
                 return std::ranges::any_of(plan.fixedEntries, [&](const auto& entry) {

@@ -1,0 +1,53 @@
+-module(tracks).
+-export([track/3, order/2, checked/3]).
+
+-spec track(boolean(), slice(u32()), slice(u16())) -> {u32(), u16(), u32()}.
+track(F, A, B) ->
+    case ebi_slice:length(A) > 5 andalso ebi_slice:length(B) > 4 of
+        false -> {7, 9, 11};
+        true -> case ebi:unpredictable(F) of
+            true ->
+                {ok, X} = ebi_slice:at(A, 1),
+                {ok, Y} = ebi_slice:at(B, 3),
+                {ok, Z} = ebi_slice:at(A, 2),
+                {X, Y, Z};
+            false ->
+                {ok, L} = ebi_slice:at(A, 5),
+                {ok, M} = ebi_slice:at(B, 2),
+                {ok, R} = ebi_slice:at(A, 0),
+                {R, M, L}
+        end
+    end.
+
+-spec order(boolean(), slice(u16())) -> {u16(), u16(), u16()}.
+order(F, A) ->
+    case ebi_slice:length(A) > 5 of
+        false -> {7, 9, 11};
+        true -> case ebi:unpredictable(F) of
+            true ->
+                {ok, X} = ebi_slice:at(A, 1),
+                {ok, Z} = ebi_slice:at(A, 2),
+                {X, X, Z};
+            false ->
+                {ok, L} = ebi_slice:at(A, 5),
+                {ok, R} = ebi_slice:at(A, 0),
+                {R, L, L}
+        end
+    end.
+
+%% A failure belongs to the selected arm alone.
+-spec checked(boolean(), slice(u16()), u16()) -> {u16(), u16()}.
+checked(F, A, D) ->
+    case ebi_slice:length(A) > 4 of
+        false -> {7, 11};
+        true -> case ebi:unpredictable(F) of
+            true ->
+                {ok, X} = ebi_slice:at(A, 1),
+                {ok, Y} = ebi_slice:at(A, 4),
+                {X div D, Y};
+            false ->
+                {ok, P} = ebi_slice:at(A, 0),
+                {ok, Q} = ebi_slice:at(A, 2),
+                {P, Q}
+        end
+    end.

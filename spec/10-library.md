@@ -172,7 +172,7 @@ end
 
 Use the marker directly on a `case` subject, an `if` or clause guard test, or an actual Boolean argument to a private dispatcher in the same module. Passing `ebi:unpredictable(IsLeft)` to a function leaves its signature, parameter positions and calling convention unchanged. Only when every incoming argument for that parameter is explicitly marked and the compiler can trace that exact parameter to the decision can the dispatcher use the opt-in. A marker on one use does not select a different test of the same expression.
 
-The marker does not permit new guard operations, speculation or additional memory accesses. It requests [conditional address selection](11-runtime-interop.md#conditional-memory-access) wherever the compiler can prove that transformation legal. It does not guarantee branchless machine code.
+The marker does not permit new guard operations, speculation or additional memory accesses. It requests [conditional address selection and merging of available scalar fields](11-runtime-interop.md#conditional-memory-access) wherever the compiler can prove that transformation legal. It does not guarantee branchless machine code.
 
 ## Arrays, slices, and tuples
 

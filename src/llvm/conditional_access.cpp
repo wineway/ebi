@@ -3,6 +3,7 @@
 
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
@@ -66,11 +67,44 @@ bool safeTrunc(TruncInst& cast, const DominatorTree& tree) {
     return false;
 }
 
+// A field carried into the next decision may have been masked, scaled
+// and biased. Check the flags from the operands without using the flags
+// themselves as evidence. The ordinary walk still checks every operand.
+bool safeFieldStep(Instruction& op) {
+    auto* bin = dyn_cast<BinaryOperator>(&op);
+    if (!bin || op.hasMetadata() || canCreateUndefOrPoison(cast<Operator>(&op), false))
+        return false;
+    auto bits = [&](Value* v) {
+        return computeKnownBits(v, op.getDataLayout(), nullptr, nullptr, nullptr, false);
+    };
+    auto* lhs = bin->getOperand(0);
+    auto* rhs = bin->getOperand(1);
+    auto code = bin->getOpcode();
+    if (code == Instruction::Or)
+        return (bits(lhs).Zero | bits(rhs).Zero).isAllOnes();
+    if (code != Instruction::Add && code != Instruction::Mul)
+        return false;
+    auto range = [&](Value* v) {
+        return ConstantRange::fromKnownBits(bits(v), false);
+    };
+    auto left = range(lhs);
+    // A product can have a tighter bound than its individual known bits.
+    if (auto* scale = dyn_cast<BinaryOperator>(lhs);
+        scale && scale->getOpcode() == Instruction::Mul)
+        left = range(scale->getOperand(0)).multiply(range(scale->getOperand(1)));
+    auto fits = [&](unsigned flag) {
+        return ConstantRange::makeGuaranteedNoWrapRegion(code, range(rhs), flag).contains(left);
+    };
+    return (!bin->hasNoUnsignedWrap() || fits(OverflowingBinaryOperator::NoUnsignedWrap)) &&
+           (!bin->hasNoSignedWrap() || fits(OverflowingBinaryOperator::NoSignedWrap));
+}
+
 // Check the roots and operations of the actual optimized decision. This
 // proof never assumes that a branch using the value makes it defined.
 // PHIs are inductive: all entry values and all incoming steps are checked,
 // with backedge operands referring only to preceding dynamic iterations.
-bool stable(Value* decision, const DominatorTree& tree, const ConditionalInputs& inputs) {
+bool stable(Value* decision, const DominatorTree& tree, const ConditionalInputs& inputs,
+            bool fields = false) {
     SmallVector<Value*> pending{decision};
     SmallPtrSet<Value*, 32> seen;
     std::map<Function*, DominatorTree> callers;
@@ -104,10 +138,20 @@ bool stable(Value* decision, const DominatorTree& tree, const ConditionalInputs&
         if (!op || !dom(op->getFunction()).isReachableFromEntry(op->getParent()))
             return false;
         if (auto* load = dyn_cast<LoadInst>(op)) {
-            if (!load->isSimple() || !inputs.defined(*load))
+            if (!load->isSimple() || !(inputs.defined(*load) || (fields && inputs.borrowed(*load))))
                 return false;
-            if (auto* gep = dyn_cast<GetElementPtrInst>(load->getPointerOperand()))
-                pending.push_back(gep->getOperand(1));
+            auto index = [&](Value* address) {
+                if (auto* gep = dyn_cast<GetElementPtrInst>(address))
+                    pending.push_back(gep->getOperand(1));
+            };
+            auto* address = load->getPointerOperand();
+            if (auto* select = dyn_cast<SelectInst>(address)) {
+                pending.push_back(select->getCondition());
+                index(select->getTrueValue());
+                index(select->getFalseValue());
+            } else {
+                index(address);
+            }
             continue;
         }
         if (auto* trunc = dyn_cast<TruncInst>(op)) {
@@ -115,7 +159,8 @@ bool stable(Value* decision, const DominatorTree& tree, const ConditionalInputs&
                 return false;
         } else if (!isa<PHINode>(op)) {
             if (!isa<ZExtInst, SExtInst, ICmpInst, SelectInst, BinaryOperator>(op) ||
-                op->isIntDivRem() || canCreateUndefOrPoison(cast<Operator>(op)))
+                op->isIntDivRem() ||
+                (canCreateUndefOrPoison(cast<Operator>(op)) && !(fields && safeFieldStep(*op))))
                 return false;
         }
         for (auto& input : op->operands())
@@ -142,7 +187,7 @@ bool readArm(BasicBlock& block, BasicBlock& from, Arm& ops) {
     if (block.getSinglePredecessor() != &from || block.isEHPad() || block.hasAddressTaken())
         return false;
     for (auto& inst : block) {
-        if (inst.hasMetadata() || inst.hasDbgRecords())
+        if (inst.isUsedByMetadata() || inst.hasMetadata() || inst.hasDbgRecords())
             return false;
         if (auto* gep = dyn_cast<GetElementPtrInst>(&inst)) {
             if (!byteIndex(*gep) || !isa<ConstantInt>(gep->getOperand(1)) || !gep->hasOneUse())
@@ -152,7 +197,8 @@ bool readArm(BasicBlock& block, BasicBlock& from, Arm& ops) {
                 getLoadStorePointerOperand(use) != gep)
                 return false;
         } else if (auto* load = dyn_cast<LoadInst>(&inst)) {
-            if (!load->isSimple() || !load->hasOneUse() || !ops.empty())
+            if (!load->isSimple() || load->use_empty() ||
+                (!ops.empty() && !isa<LoadInst>(ops.front())))
                 return false;
             ops.push_back(load);
         } else if (auto* store = dyn_cast<StoreInst>(&inst)) {
@@ -166,36 +212,80 @@ bool readArm(BasicBlock& block, BasicBlock& from, Arm& ops) {
             return false;
         }
     }
-    return !ops.empty();
+    return true;
 }
 
-// Both paths must deliver the same continuation. A load is consumed
-// exactly once, by this return or the matching incoming edge of one PHI.
-bool delivery(BranchInst& branch, const Arm& yes, const Arm& no, const DominatorTree& dom) {
+// Access position and field position are independent. An arm-local read
+// may supply several results, but only along its own edge into this join.
+bool delivered(const Arm& reads, BasicBlock* join) {
+    for (auto* read : reads)
+        for (auto& use : read->uses()) {
+            auto* phi = dyn_cast<PHINode>(use.getUser());
+            if (!phi || phi->getParent() != join || phi->getIncomingBlock(use) != read->getParent())
+                return false;
+        }
+    return true;
+}
+
+bool delivery(ConditionalAccess& site, const Arm& yes, const Arm& no, const DominatorTree& dom) {
+    auto& branch = *site.branch;
     auto* a = branch.getSuccessor(0);
     auto* b = branch.getSuccessor(1);
-    bool load = isa<LoadInst>(yes.front());
-    bool delivered = false;
+    bool load = !yes.empty() && isa<LoadInst>(yes.front());
     auto same = [&](Value* x, Value* y) {
-        if (load && x == yes.front() && y == no.front()) {
-            delivered = true;
-            return true;
-        }
         return x == y && (!x || available(x, branch, dom));
     };
-    if (auto* first = dyn_cast<ReturnInst>(a->getTerminator())) {
-        auto* second = dyn_cast<ReturnInst>(b->getTerminator());
-        return second && same(first->getReturnValue(), second->getReturnValue()) &&
-               delivered == load;
-    }
-    auto* join = a->getSingleSuccessor();
-    if (!join || join != b->getSingleSuccessor() || join->isEHPad() || join->hasAddressTaken() ||
-        dom.dominates(join, branch.getParent()))
-        return false;
-    for (auto& phi : join->phis())
-        if (!same(phi.getIncomingValueForBlock(a), phi.getIncomingValueForBlock(b)))
+    if (!site.join) {
+        if (auto* first = dyn_cast<ReturnInst>(a->getTerminator())) {
+            auto* second = dyn_cast<ReturnInst>(b->getTerminator());
+            if (!second || yes.empty())
+                return false;
+            auto* x = first->getReturnValue();
+            auto* y = second->getReturnValue();
+            return load ? yes.size() == 1 && x == yes.front() && y == no.front() : same(x, y);
+        }
+        site.join = a->getSingleSuccessor();
+        if (!site.join || site.join != b->getSingleSuccessor())
             return false;
-    return delivered == load;
+    } else {
+        // One edge leads directly to the join. Reuse its incoming slot.
+        if (!yes.empty())
+            return false;
+        if (a == site.join)
+            a = branch.getParent();
+        else
+            b = branch.getParent();
+    }
+    auto* join = site.join;
+    if (join->isEHPad() || join->hasAddressTaken() || dom.dominates(join, branch.getParent()))
+        return false;
+    if (load && (!delivered(yes, join) || !delivered(no, join)))
+        return false;
+
+    auto usable = [&](Value* value, BasicBlock* source) {
+        auto* read = dyn_cast<LoadInst>(value);
+        return available(value, branch, dom) || (load && read && read->getParent() == source);
+    };
+    unsigned differences = 0;
+    for (auto& phi : join->phis()) {
+        auto* x = phi.getIncomingValueForBlock(a);
+        auto* y = phi.getIncomingValueForBlock(b);
+        if (same(x, y))
+            continue;
+        ++differences;
+        if (!yes.empty() && !load)
+            return false;
+        if (yes.size() == 1) {
+            if (x != yes.front() || y != no.front() || differences != 1)
+                return false;
+            continue;
+        }
+        if (!phi.getType()->isIntegerTy() || phi.getType()->getIntegerBitWidth() % 8 != 0 ||
+            phi.isUsedByMetadata() || phi.hasMetadata() || phi.hasDbgRecords() || !usable(x, a) ||
+            !usable(y, b))
+            return false;
+    }
+    return !yes.empty() || differences > 1;
 }
 
 // Match a selector already used by an actual field read. A pointer whose
@@ -447,18 +537,28 @@ std::optional<ConditionalAccess> checkConditionalAccess(llvm::BranchInst& branch
                                                         const ConditionalInputs& inputs) {
     using namespace llvm;
     auto* parent = branch.getParent();
-    if (!branch.isConditional() || !inputs.selected(branch) || branch.hasDbgRecords() ||
-        parent->isEHPad() || parent->hasAddressTaken() || !dom.isReachableFromEntry(parent) ||
-        branch.getSuccessor(0) == branch.getSuccessor(1) || isa<Constant>(branch.getCondition()))
+    if (!branch.isConditional() || !branch.getMetadata("ebi.unpredictable") ||
+        branch.hasDbgRecords() || parent->isEHPad() || parent->hasAddressTaken() ||
+        !dom.isReachableFromEntry(parent) || branch.getSuccessor(0) == branch.getSuccessor(1) ||
+        isa<Constant>(branch.getCondition()))
         return {};
+    ConditionalAccess site{&branch};
+    auto* a = branch.getSuccessor(0);
+    auto* b = branch.getSuccessor(1);
+    if (a->getSingleSuccessor() == b)
+        site.join = b;
+    else if (b->getSingleSuccessor() == a)
+        site.join = a;
     Arm yes, no;
-    if (!readArm(*branch.getSuccessor(0), *parent, yes) ||
-        !readArm(*branch.getSuccessor(1), *parent, no) || yes.size() != no.size() ||
-        !delivery(branch, yes, no, dom))
+    if ((a != site.join && !readArm(*a, *parent, yes)) ||
+        (b != site.join && !readArm(*b, *parent, no)) || yes.size() != no.size() ||
+        !delivery(site, yes, no, dom))
         return {};
 
-    ConditionalAccess site{&branch};
-    bool distinct = false;
+    bool fields = yes.empty() || (yes.size() > 1 && isa<LoadInst>(yes.front()));
+    if (!inputs.selected(branch, fields))
+        return {};
+    bool distinct = yes.empty();
     for (size_t i = 0; i < yes.size(); ++i) {
         auto* type = getLoadStoreType(yes[i]);
         if (yes[i]->getOpcode() != no[i]->getOpcode() || type != getLoadStoreType(no[i]) ||
@@ -478,7 +578,7 @@ std::optional<ConditionalAccess> checkConditionalAccess(llvm::BranchInst& branch
                         ? pair.yesIndex != pair.noIndex
                         : getLoadStorePointerOperand(yes[i]) != getLoadStorePointerOperand(no[i]);
     }
-    if (!distinct || !stable(branch.getCondition(), dom, inputs))
+    if (!distinct || !stable(branch.getCondition(), dom, inputs, fields))
         return {};
     return site;
 }

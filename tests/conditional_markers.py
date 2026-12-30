@@ -1,7 +1,7 @@
 """Check explicit opt-in, preserved source checking and the unchanged call ABI."""
 
 import ctypes as c
-from itertools import product
+from itertools import groupby, product
 import json
 from pathlib import Path
 import re
@@ -184,6 +184,90 @@ def stereo(cxx, folder, marked, direct):
     check(read(c.byref(out), 0, 1, 1, 1, 1, None, 5) == 2 and out.value == 9, "null frame")
 
 
+def tracks(cxx, folder, marked):
+    class Sample(c.Structure):
+        _fields_ = [("left", c.c_uint32), ("mid", c.c_uint16), ("right", c.c_uint32)]
+
+    ir = (folder / "tracks.ll").read_text()
+    for name, widths in [("track_3", [32, 16, 32]), ("order_2", [16, 16])]:
+        body = function_ir(ir, "ebi_6_tracks_" + name)
+        loads = [int(width) for width in re.findall(r"load i(\d+), ptr ", body)]
+        check(loads == widths if marked else len(loads) == 2 * len(widths), body)
+    checked = function_ir(ir, "ebi_6_tracks_checked_3")
+    check(checked.count("load i16,") == 4 and "udiv i16 " in checked, checked)
+    so = folder / "tracks.so"
+    run(cxx, "-shared", folder / "tracks.o", "-o", so)
+    image = c.CDLL(str(so))
+    track, order = image.ebi_6_tracks_track_3, image.ebi_6_tracks_order_2
+    div = image.ebi_6_tracks_checked_3
+    head = [c.c_void_p, c.c_uint8, c.c_void_p, c.c_uint64]
+    track.argtypes = head + [c.c_void_p, c.c_uint64]
+    order.argtypes = head
+    div.argtypes = head + [c.c_uint16]
+    a = (c.c_uint32 * 6)(0xf0000000, 9, 99, 1, 2, 0x80000123)
+    b = (c.c_uint16 * 6)(7, 65530, 19, 21, 23, 99)
+    for flag, n in product((0, 1), (0, 5, 6)):
+        for m in (0, 4, 5):
+            out = Sample()
+            expected = (a[1], b[3], a[2]) if flag else (a[0], b[2], a[5])
+            status = track(c.byref(out), flag, a if n else None, n, b if m else None, m)
+            check(not status and (out.left, out.mid, out.right) ==
+                  (expected if n == 6 and m == 5 else (7, 9, 11)), (n, m, flag))
+        row = (c.c_uint16 * 3)()
+        expected = [b[1], b[1], b[2]] if flag else [b[0], b[5], b[5]]
+        check(not order(row, flag, b, n) and row[:] ==
+              (expected if n == 6 else [7, 9, 11]), (n, flag))
+        for d in (0, 3):
+            result = (c.c_uint16 * 2)(13, 17)
+            status = div(result, flag, b, n, d)
+            expected = ((0, [7, 11]) if n < 5 else (0, [b[0], b[2]]) if not flag
+                        else (0, [b[1] // d, b[4]]) if d else (1, [13, 17]))
+            check((status, result[:]) == expected, (n, flag, d))
+
+
+def retained(cxx, folder, active):
+    from record_reuse_machine import SENTINEL, probes
+
+    ir = (folder / "rolling.ll").read_text()
+    body = function_ir(ir, "ebi_7_rolling_remember_5")
+    # The peel combines reads with carried values. The body has only scalar joins.
+    rows = (re.search(r"select i1 (%[^,]+), i64 %", line) for line in body.splitlines())
+    groups = [(len(list(group)), key) for key, group in
+              groupby(row and row[1] for row in rows) if key]
+    large = sorted((n, key) for n, key in groups if n >= 6)
+    check([n for n, _ in large] == ([6, 12] if active else []), body)
+    check(not any(f"br i1 {key}," in body for _, key in large), body)
+    if active:
+        reads = re.findall(r"(%[\w.-]+) = select i1 " + re.escape(large[1][1]) +
+                           r", ptr .*\n  %[^ ]+ = load i64, ptr \1,", body)
+        check(len(reads) == 6, body)
+    so = folder / "rolling.so"
+    run(cxx, "-shared", folder / "rolling.o", "-o", so)
+    previous = c.CDLL(str(so)).ebi_7_rolling_previous_4
+    word = c.c_uint64
+    previous.argtypes = [c.POINTER(word), c.c_uint8, c.POINTER(word), word, word]
+
+    def case(n, initial, keys, values, expected):
+        src, out = (word * 6)(*initial), (word * 12)(*([SENTINEL] * 12))
+        status = previous(out, n, src, keys, values)
+        wanted = (-1, [SENTINEL] * 12) if expected is None else (0, expected)
+        check(src[:] == initial and (status, out[:]) == wanted, (n, initial, keys, status, out[:]))
+
+    for path, _, _, _, args, expected in probes():
+        initial = args[:6]
+        case(1, initial, *args[6:], None if path == "full" else initial + expected)
+        if path == "full":
+            case(2, initial, 0x0520, 0x3151, None)  # hit first, then fail
+    state = before = [0] * 6
+    keys = 0x0003030000030300
+    for n in range(9):
+        case(n, [0] * 6, keys, 0x1817161514131211, before + state)
+        before, state = state, state.copy()
+        k = keys >> (8 * n) & 255
+        at = 3 if k else 0
+        state[at:at + 3] = [191 if k else 128, k, 17 + n]
+
+
 def signature(folder, name, objdump):
     abi = json.loads((folder / f"{name}.abi.json").read_text())
     before = (folder / f"{name}.before.ll").read_text()
@@ -202,10 +286,13 @@ def verify(ebi, cxx, objdump, root):
     diagnostics(ebi, root)
     indirect(ebi, root)
     batches = batches_source(root, "direct")
+    rolling = (batches.read_text().split("-spec alternate(")[0]
+               .replace("module(batches)", "module(rolling)").replace(", alternate/5, caught/4", ""))
     fixture = (SRC / "markers.ebi").read_text()
     for direct in (True, False):
         args = ["-O3", "--emit-llvm"] + (["--no-inline"] if direct else [])
         for name, data in (("markers", fixture), ("batches", batches.read_text()),
+                           ("rolling", rolling), ("tracks", (SRC / "tracks.ebi").read_text()),
                            ("stereo", (SRC / "stereo.ebi").read_text()), ("gates", guarded())):
             path = root / f"{name}.ebi"
             pair = []
@@ -216,7 +303,12 @@ def verify(ebi, cxx, objdump, root):
                 pair.append(signature(folder, name, objdump))
                 before = (folder / f"{name}.before.ll").read_text()
                 check(("!ebi.unpredictable" in before) == (version == "marked"), (name, version))
-                if name == "stereo":
+                check("!ebi.copy" not in (folder / f"{name}.ll").read_text(), name)
+                if name == "tracks":
+                    tracks(cxx, folder, version == "marked")
+                elif name == "rolling":
+                    retained(cxx, folder, version == "marked" and not direct)
+                elif name == "stereo":
                     stereo(cxx, folder, version == "marked", direct)
                 elif name == "gates":
                     check_guards(cxx, folder, version == "marked", direct)
@@ -234,6 +326,15 @@ def verify(ebi, cxx, objdump, root):
                 else:
                     check("ebi_7_batches_replace_group_3.local." in before, name)
             check(pair[0] == pair[1], ("unexpected ABI or evaluation change", name, direct))
+
+    # A second, unmarked direct caller rules out private dispatch even after inlining.
+    path = root / "rolling.ebi"
+    path.write_text(rolling.replace("-export([", "-export([via/3, ") + """
+-spec via(#table{}, boolean(), #group{}) -> #table{}.
+via(T, B, G) -> replace_group(T, B, G).
+""")
+    run(ebi, "build", path, "-O3", "--emit-llvm", "-o", root / "extra")
+    retained(cxx, root / "extra", False)
 
     # All direct incoming uses must agree, and only the bound Boolean
     # parameter can dispatch. A public entry has unknown external users.

@@ -9,7 +9,6 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
-#include <llvm/IR/ProfDataUtils.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
@@ -37,11 +36,12 @@ void convert(const ConditionalAccess& site, llvm::DomTreeUpdater& updater,
     auto* yes = branch->getSuccessor(0);
     auto* no = branch->getSuccessor(1);
     llvm::IRBuilder<> ir(branch);
-    llvm::Instruction* result{};
+    llvm::DenseMap<llvm::Value*, llvm::Value*> reads;
     for (const auto& pair : site.pairs) {
         auto* ptr = address(ir, branch->getCondition(), pair);
         if (auto* load = llvm::dyn_cast<llvm::LoadInst>(pair.yes)) {
-            result = ir.CreateAlignedLoad(load->getType(), ptr, load->getAlign());
+            auto* result = ir.CreateAlignedLoad(load->getType(), ptr, load->getAlign());
+            reads[pair.yes] = reads[pair.no] = result;
             if (pair.base)
                 accesses.emplace_back(result);
         } else {
@@ -52,31 +52,41 @@ void convert(const ConditionalAccess& site, llvm::DomTreeUpdater& updater,
         }
     }
 
+    auto mapped = [&](llvm::Value* value) {
+        auto* result = reads.lookup(value);
+        return result ? result : value;
+    };
     llvm::SmallVector<llvm::DominatorTree::UpdateType, 3> edges;
-    if (auto* exit = llvm::dyn_cast<llvm::ReturnInst>(yes->getTerminator())) {
-        auto* returned = result ? result : exit->getReturnValue();
-        if (returned)
-            ir.CreateRet(returned);
-        else
-            ir.CreateRetVoid();
-    } else {
-        auto* join = yes->getSingleSuccessor();
-        // Update only the paired incoming edges. Other paths, including
-        // guard failures sharing this continuation, retain their own values.
+    if (auto* join = site.join) {
+        bool direct = yes == join || no == join;
         for (auto& phi : join->phis()) {
-            auto* incoming = phi.getIncomingValueForBlock(yes);
-            if (result && incoming == site.pairs.front().yes)
-                incoming = result;
-            phi.addIncoming(incoming, parent);
+            auto* x = mapped(phi.getIncomingValueForBlock(yes == join ? parent : yes));
+            auto* y = mapped(phi.getIncomingValueForBlock(no == join ? parent : no));
+            auto* incoming = x == y ? x : ir.CreateSelect(branch->getCondition(), x, y);
+            if (direct)
+                phi.setIncomingValueForBlock(parent, incoming);
+            else
+                phi.addIncoming(incoming, parent);
         }
         ir.CreateBr(join);
-        edges.push_back({llvm::DominatorTree::Insert, parent, join});
+        if (!direct)
+            edges.push_back({llvm::DominatorTree::Insert, parent, join});
+    } else {
+        auto* exit = llvm::cast<llvm::ReturnInst>(yes->getTerminator());
+        if (auto* returned = exit->getReturnValue())
+            ir.CreateRet(mapped(returned));
+        else
+            ir.CreateRetVoid();
     }
     branch->eraseFromParent();
-    edges.push_back({llvm::DominatorTree::Delete, parent, yes});
-    edges.push_back({llvm::DominatorTree::Delete, parent, no});
+    llvm::SmallVector<llvm::BasicBlock*, 2> dead;
+    for (auto* arm : {yes, no})
+        if (arm != site.join) {
+            edges.push_back({llvm::DominatorTree::Delete, parent, arm});
+            dead.push_back(arm);
+        }
     updater.applyUpdates(edges);
-    llvm::DeleteDeadBlocks({yes, no}, &updater, true);
+    llvm::DeleteDeadBlocks(dead, &updater, true);
 }
 
 // A field proof covers the physical scalar, never a byte in its padding
@@ -199,6 +209,96 @@ bool checkedCallers(llvm::Argument& arg, llvm::StructType* type, const Condition
 }
 } // namespace
 
+// A local result can feed the marked comparison through a promoted field.
+// Identify the exact enclosing slot and member before any inlining.
+FieldSource::FieldSource(llvm::Value* value) {
+    using namespace llvm;
+    auto* load = dyn_cast_or_null<LoadInst>(value);
+    if (!load || !load->isSimple() || load->hasMetadata() || load->isUsedByMetadata())
+        return;
+    auto* ptr = load->getPointerOperand();
+    auto* gep = dyn_cast<GetElementPtrInst>(ptr);
+    auto* local = dyn_cast<AllocaInst>(gep ? gep->getPointerOperand() : ptr);
+    if (!local || !local->isStaticAlloca() || local->isArrayAllocation() ||
+        local->getAddressSpace() || !isa<StructType>(local->getAllocatedType()) ||
+        local->getAllocatedType()->isScalableTy())
+        return;
+    slot = local;
+    auto* type = cast<StructType>(local->getAllocatedType());
+    if (!gep || gep->getSourceElementType() != type) {
+        index = member(ptr, load->getType());
+        return;
+    }
+    // Checked lowering names a struct member. The optimizer can spell
+    // the same address with a byte GEP, checked below against its layout.
+    if (gep->getNumIndices() != 2 || gep->hasMetadata() || !isa<ConstantInt>(gep->getOperand(1)) ||
+        !cast<ConstantInt>(gep->getOperand(1))->isZero())
+        return;
+    auto* number = dyn_cast<ConstantInt>(gep->getOperand(2));
+    if (!number || !number->getType()->isIntegerTy(32))
+        return;
+    auto i = static_cast<unsigned>(number->getZExtValue());
+    if (i < type->getNumElements() && type->getElementType(i) == load->getType())
+        index = i;
+}
+
+std::optional<unsigned> FieldSource::member(llvm::Value* ptr, llvm::Type* scalar) const {
+    using namespace llvm;
+    auto* local = dyn_cast_or_null<AllocaInst>(slot);
+    if (!local || !isa<StructType>(local->getAllocatedType()) ||
+        local->getAllocatedType()->isScalableTy() || !scalar->isIntegerTy())
+        return {};
+    auto& layout = local->getDataLayout();
+    auto* gep = dyn_cast<GetElementPtrInst>(ptr);
+    if (ptr != local &&
+        (!gep || gep->getPointerOperand() != local || gep->hasMetadata() ||
+         !gep->getSourceElementType()->isIntegerTy(8) || gep->getNumIndices() != 1 ||
+         !gep->getOperand(1)->getType()->isIntegerTy(layout.getIndexSizeInBits(0))))
+        return {};
+    return field(cast<StructType>(local->getAllocatedType()), layout,
+                 gep ? gep->getOperand(1) : nullptr, scalar);
+}
+
+// Inspect the complete use list, including sibling fields. No address may
+// escape or name padding, straddle fields, or end the lifetime. The PHI
+// and store execute together, so this also holds on a loop backedge.
+llvm::PHINode* FieldSource::stored(llvm::LoadInst& load, const llvm::DominatorTree& dom) const {
+    using namespace llvm;
+    if (!index || !load.isSimple() || load.hasMetadata() ||
+        member(load.getPointerOperand(), load.getType()) != index)
+        return nullptr;
+    SmallVector<Value*> addresses{slot};
+    PHINode* source = nullptr;
+    while (!addresses.empty()) {
+        auto* ptr = addresses.pop_back_val();
+        if (ptr->isUsedByMetadata())
+            return nullptr;
+        for (auto* user : ptr->users()) {
+            if (ptr == slot && isa<GetElementPtrInst>(user)) {
+                addresses.push_back(user);
+                continue;
+            }
+            auto* op = dyn_cast<Instruction>(user);
+            if (!op || !isa<LoadInst, StoreInst>(op) || op->hasMetadata() || op->isAtomic() ||
+                op->isVolatile() || getLoadStorePointerOperand(op) != ptr)
+                return nullptr;
+            auto actual = member(ptr, getLoadStoreType(op));
+            if (!actual)
+                return nullptr;
+            auto* store = dyn_cast<StoreInst>(op);
+            if (!store || actual != index)
+                continue;
+            if (source || !dom.dominates(store, &load))
+                return nullptr;
+            source = dyn_cast<PHINode>(store->getValueOperand());
+            if (!source || source->getParent() != store->getParent() ||
+                source->getType() != load.getType())
+                return nullptr;
+        }
+    }
+    return source;
+}
+
 llvm::Argument* ConditionalInputs::Input::current() const {
     auto* arg = llvm::dyn_cast_or_null<llvm::Argument>(argument);
     if (!arg || !owner || arg->getParent() != owner || arg->getArgNo() != position ||
@@ -210,209 +310,6 @@ llvm::Argument* ConditionalInputs::Input::current() const {
 void ConditionalInputs::note(llvm::Argument& argument, llvm::StructType* fields) {
     auto* fn = argument.getParent();
     inputs.push_back({fn, &argument, argument.getArgNo(), fn->hasLocalLinkage(), fields});
-}
-
-namespace {
-llvm::Value* predicate(llvm::Instruction& test) {
-    if (auto* branch = llvm::dyn_cast<llvm::BranchInst>(&test); branch && branch->isConditional())
-        return branch->getCondition();
-    if (auto* cases = llvm::dyn_cast<llvm::SwitchInst>(&test))
-        return cases->getCondition();
-    return nullptr;
-}
-
-// Identify the same Boolean in either polarity, including the private ABI's
-// one-byte packing. Never walk into just one operand of a combined guard.
-llvm::Value* subject(llvm::Value* value) {
-    using namespace llvm;
-    SmallPtrSet<Value*, 8> seen;
-    while (value && seen.insert(value).second) {
-        if (auto* phi = dyn_cast<PHINode>(value); phi && phi->getNumIncomingValues() == 1)
-            value = phi->getIncomingValue(0);
-        else if (auto* pack = dyn_cast<ZExtInst>(value);
-                 pack && pack->getSrcTy()->isIntegerTy(1) && pack->getType()->isIntegerTy(8))
-            value = pack->getOperand(0);
-        else if (auto* unpack = dyn_cast<TruncInst>(value);
-                 unpack && unpack->getSrcTy()->isIntegerTy(8) && unpack->getType()->isIntegerTy(1))
-            value = unpack->getOperand(0);
-        else if (auto* cmp = dyn_cast<ICmpInst>(value);
-                 cmp && cmp->isEquality() && cmp->getOperand(0)->getType()->isIntegerTy(1) &&
-                 (isa<ConstantInt>(cmp->getOperand(0)) || isa<ConstantInt>(cmp->getOperand(1))))
-            value = cmp->getOperand(isa<ConstantInt>(cmp->getOperand(0)));
-        else if (auto* op = dyn_cast<BinaryOperator>(value);
-                 op && op->getOpcode() == Instruction::Xor && op->getType()->isIntegerTy(1) &&
-                 isa<ConstantInt>(op->getOperand(1)))
-            value = op->getOperand(0);
-        else
-            return value;
-    }
-    return nullptr;
-}
-
-struct Origin {
-    struct Actual {
-        llvm::WeakVH call, entry;
-        llvm::WeakTrackingVH operand, value;
-    };
-
-    llvm::WeakVH test, owner, original;
-    llvm::WeakTrackingVH result;
-    llvm::SmallVector<Actual, 2> actuals;
-    bool formal;
-
-    Origin(llvm::Instruction* site, llvm::Value* value,
-           llvm::SmallPtrSetImpl<llvm::Function*>& callers)
-        : test(site), owner(site->getFunction()), original(value), result(value),
-          formal(llvm::isa_and_nonnull<llvm::Argument>(value)) {
-        using namespace llvm;
-        auto* fn = site->getFunction();
-        auto* arg = dyn_cast_or_null<Argument>(value);
-        if (!arg || arg->getParent() != fn || !fn->hasLocalLinkage() || fn->hasAddressTaken())
-            return;
-        for (auto* use : fn->users()) {
-            auto* call = dyn_cast<CallInst>(use);
-            if (!call || call->getCalledFunction() != fn || call->arg_size() != fn->arg_size() ||
-                call->getFunction() == fn) {
-                actuals.clear();
-                return;
-            }
-            auto* operand = call->getArgOperand(arg->getArgNo());
-            callers.insert(call->getFunction());
-            actuals.push_back(
-                {call, &call->getFunction()->getEntryBlock(), operand, subject(operand)});
-        }
-    }
-
-    // Dead argument elimination can move the original branch into a new
-    // private definition. Require the formal's exact replacement and match
-    // each remaining caller by its entry and its actual packed operand.
-    bool dispatch(llvm::Function& fn, llvm::Value* choice) const {
-        using namespace llvm;
-        auto* arg = dyn_cast<Argument>(choice);
-        if (actuals.empty() || result != choice || !arg || arg->getParent() != &fn ||
-            !fn.hasLocalLinkage() || fn.use_empty() || fn.hasAddressTaken())
-            return false;
-        for (auto* use : fn.users()) {
-            auto* call = dyn_cast<CallInst>(use);
-            if (!call || call->getCalledFunction() != &fn || call->arg_size() != fn.arg_size())
-                return false;
-            auto* operand = call->getArgOperand(arg->getArgNo());
-            if (none_of(actuals, [&](const Actual& prior) {
-                    return prior.entry == &call->getFunction()->getEntryBlock() &&
-                           prior.operand == operand;
-                }))
-                return false;
-        }
-        return true;
-    }
-
-    bool matches(llvm::Instruction& site, bool existing) const {
-        auto* value = subject(predicate(site));
-        auto* fn = site.getFunction();
-        if (!value || llvm::isa<llvm::Constant>(value))
-            return false;
-        if (test == &site) {
-            if (!formal)
-                return owner == fn && subject(result) == value;
-            if (owner && (owner != fn || original != value))
-                return false;
-            return actuals.empty() ? owner == fn : dispatch(*fn, value);
-        }
-
-        // A new test must come from a consumed direct call. If several
-        // calls shared the caller, they must agree on this Boolean.
-        if (existing)
-            return false;
-        bool bound = false;
-        for (const auto& prior : actuals) {
-            if (prior.entry != &fn->getEntryBlock())
-                continue;
-            if (prior.call || subject(prior.value) != value)
-                return false;
-            bound = true;
-        }
-        return bound;
-    }
-};
-} // namespace
-
-llvm::Instruction* ConditionalInputs::Decision::current() const {
-    auto* site = llvm::dyn_cast_or_null<llvm::Instruction>(test);
-    return site && site->getFunction() == owner && input && predicate(*site) == input ? site
-                                                                                      : nullptr;
-}
-
-// This private token is issued by checked Ebi lowering. A serialized IR
-// annotation or a generic LLVM predictability hint cannot supply it.
-void ConditionalInputs::mark(llvm::Instruction& decision) {
-    if (!token)
-        token = llvm::MDNode::getDistinct(decision.getContext(), {});
-    decision.setMetadata("ebi.unpredictable", token);
-    decisions.push_back({&decision, decision.getFunction(), predicate(decision)});
-}
-
-// LLVM may retain the annotation on a branch while changing its condition,
-// for example when merging two adjacent guards. Use a private ID for each
-// decision during the pipeline and independently track its SSA result.
-void ConditionalInputs::optimize(llvm::Module& module, llvm::function_ref<void()> pipeline) {
-    using namespace llvm;
-    if (empty())
-        return pipeline();
-
-    DenseMap<MDNode*, Origin> origins;
-    SmallPtrSet<Function*, 8> callers;
-    for (const auto& decision : decisions) {
-        auto* test = decision.current();
-        if (!test || test->getMetadata("ebi.unpredictable") != token)
-            continue;
-        auto* id = MDNode::getDistinct(module.getContext(), {});
-        test->setMetadata("ebi.unpredictable", id);
-        origins.try_emplace(id, test, subject(decision.input), callers);
-    }
-
-    // An inlined copy can only introduce a new test at a consumed
-    // call. An existing unrelated branch must never inherit its authority.
-    SmallVector<WeakVH> oldTests;
-    for (auto* caller : callers)
-        for (auto& block : *caller)
-            oldTests.emplace_back(block.getTerminator());
-
-    decisions.clear();
-    pipeline();
-
-    SmallPtrSet<Value*, 16> existing;
-    for (const auto& test : oldTests)
-        if (test)
-            existing.insert(test);
-
-    for (auto& fn : module)
-        for (auto& inst : instructions(fn)) {
-            if (!inst.hasMetadata())
-                continue;
-            auto it = origins.find(inst.getMetadata("ebi.unpredictable"));
-            if (it == origins.end())
-                continue;
-            inst.setMetadata("ebi.unpredictable", token);
-            if (it->second.matches(inst, existing.contains(&inst)))
-                decisions.push_back({&inst, &fn, predicate(inst)});
-        }
-}
-
-bool ConditionalInputs::selected(const llvm::BranchInst& branch) const {
-    if (!token || branch.getMetadata("ebi.unpredictable") != token ||
-        llvm::none_of(decisions, [&](const auto& item) { return item.current() == &branch; }))
-        return false;
-    llvm::SmallVector<std::pair<unsigned, llvm::MDNode*>, 2> metadata;
-    branch.getAllMetadata(metadata);
-    for (auto [kind, node] : metadata) {
-        if (kind == branch.getContext().getMDKindID("ebi.unpredictable"))
-            continue;
-        // Frequencies describe the removed branch. Profile counters remain
-        // real operations in the arms and must still pass the effect check.
-        if (kind != llvm::LLVMContext::MD_prof || !llvm::hasValidBranchWeightMD(branch))
-            return false;
-    }
-    return true;
 }
 
 std::unique_ptr<llvm::Module> ConditionalInputs::clone(const llvm::Module& module,
@@ -436,8 +333,15 @@ std::unique_ptr<llvm::Module> ConditionalInputs::clone(const llvm::Module& modul
             original->getMetadata("ebi.unpredictable") != token)
             continue;
         auto* cloned = llvm::dyn_cast_or_null<llvm::Instruction>(mapping.lookup(original));
-        if (cloned && cloned->getFunction() == mapping.lookup(original->getFunction()))
-            copy.mark(*cloned);
+        if (!cloned || cloned->getFunction() != mapping.lookup(original->getFunction()))
+            continue;
+        copy.mark(*cloned);
+        if (decision.limit) {
+            auto& mapped = copy.decisions.back();
+            mapped.field = mapping.lookup(decision.field);
+            mapped.limit = decision.limit;
+            mapped.relation = decision.relation;
+        }
     }
     return result;
 }
@@ -470,6 +374,89 @@ bool ConditionalInputs::defined(const llvm::Value& value) const {
         return matches(index);
     }
     return false;
+}
+
+// Check every path to a borrowed read, including the suffix of the
+// initial block if a backedge can revisit it. Even a write through an
+// unrelated argument might alias this storage.
+static bool untouched(const llvm::Instruction& use) {
+    using namespace llvm;
+    SmallVector<const BasicBlock*> pending;
+    SmallPtrSet<const BasicBlock*, 16> seen;
+    auto prefix = [&](const BasicBlock& block, const Instruction* stop) {
+        if (block.isEHPad() || block.hasAddressTaken())
+            return false;
+        for (auto& op : block) {
+            if (&op == stop)
+                break;
+            if (isa<CallBase>(op) || op.mayWriteToMemory() || op.isAtomic() || op.isVolatile())
+                return false;
+        }
+        append_range(pending, predecessors(&block));
+        return true;
+    };
+    if (!prefix(*use.getParent(), &use))
+        return false;
+    while (!pending.empty()) {
+        auto* block = pending.pop_back_val();
+        if (seen.insert(block).second && !prefix(*block, nullptr))
+            return false;
+    }
+    return true;
+}
+
+// This proof concerns only input fields used in a multi-field decision.
+// The checked host argument supplies initialization. Read-only attributes
+// alone would say nothing about padding or the original object.
+bool ConditionalInputs::borrowed(const llvm::LoadInst& load) const {
+    using namespace llvm;
+    if (!load.isSimple() || load.hasMetadata() || load.getAlign() != Align(1) || !untouched(load))
+        return false;
+    auto& layout = load.getDataLayout();
+    auto matches = [&](const Value* address) {
+        auto* gep = dyn_cast<GetElementPtrInst>(address);
+        if (gep && (gep->hasMetadata() || !gep->getSourceElementType()->isIntegerTy(8) ||
+                    gep->getNumIndices() != 1 ||
+                    !gep->getOperand(1)->getType()->isIntegerTy(layout.getIndexSizeInBits(0))))
+            return false;
+        auto* arg = dyn_cast<Argument>(gep ? gep->getPointerOperand() : address);
+        if (!arg || arg->getType()->getPointerAddressSpace() != 0)
+            return false;
+        auto host = [&](const Value* actual) {
+            for (auto& input : inputs) {
+                if (input.local || !input.fields || input.current() != actual)
+                    continue;
+                auto valid = [&](const Value* offset) {
+                    return field(input.fields, layout, offset, load.getType()).has_value();
+                };
+                auto* index = gep ? gep->getOperand(1) : nullptr;
+                if (auto* select = dyn_cast_or_null<SelectInst>(index))
+                    return !select->hasMetadata() && valid(select->getTrueValue()) &&
+                           valid(select->getFalseValue());
+                return valid(index);
+            }
+            return false;
+        };
+        auto* fn = arg->getParent();
+        if (!fn->hasLocalLinkage())
+            return host(arg);
+        if (fn->hasAddressTaken() || fn->use_empty() || !arg->hasNoCaptureAttr() ||
+            !arg->hasAttribute(Attribute::ReadOnly))
+            return false;
+        for (auto* user : fn->users()) {
+            auto* call = dyn_cast<CallInst>(user);
+            if (!call || call->getCalledFunction() != fn || call->arg_size() != fn->arg_size() ||
+                call->getModule() != fn->getParent() || !untouched(*call) ||
+                !host(call->getArgOperand(arg->getArgNo())))
+                return false;
+        }
+        return true;
+    };
+    auto* address = load.getPointerOperand();
+    if (auto* select = dyn_cast<SelectInst>(address))
+        return !select->hasMetadata() && matches(select->getTrueValue()) &&
+               matches(select->getFalseValue());
+    return matches(address);
 }
 
 bool convertConditionalAccesses(llvm::Module& module, const ConditionalInputs& inputs,

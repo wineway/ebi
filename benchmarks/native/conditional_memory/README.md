@@ -9,6 +9,8 @@ versions and tracks both the table update and the effect on neighboring code.
 The [dependency study](schedule/README.md) measures how retaining one
 Boolean projection affects register use, code placement and the time
 remaining on the overwrite path.
+[Ordered reads and joins](fields/README.md) measures the cost of retaining
+two table versions and choosing several fields from slices.
 
 ## Reproduce
 

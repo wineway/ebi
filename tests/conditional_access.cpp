@@ -1,11 +1,14 @@
 // Exercise the LLVM decision on verified IR, including shapes that the
 // default pipeline normally simplifies before the Ebi pass runs.
+#include "conditional_access.hpp"
 #include "if_conversion.hpp"
 
 #include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
@@ -421,6 +424,323 @@ define i32 @caller(i1 noundef %marked, i1 noundef %other, ptr %p, ptr %q) {
     }
 }
 
+// Promotion must use the unique PHI stored at this member. The adjacent
+// byte and an identically typed alloca are separate proof obligations.
+void promotions(LLVMContext& context) {
+    constexpr auto source = R"(
+declare void @escape(ptr)
+define i8 @read(i1 %which, i8 %x, i8 %y) {
+entry:
+  %slot = alloca { i8, i8, i32 }
+  %extra = alloca { i8, i8, i32 }
+  br i1 %which, label %join, label %more
+more:
+  br label %join
+join:
+  %first = phi i8 [ %x, %entry ], [ %y, %more ]
+  %second = phi i8 [ %y, %entry ], [ %x, %more ]
+  %to = getelementptr i8, ptr %slot, i64 1
+  store i8 %first, ptr %slot, align 1
+  store i8 %second, ptr %to, align 1
+  br label %use
+use:
+  %at = getelementptr i8, ptr %slot, i64 1
+  %value = load i8, ptr %at, align 1
+  ret i8 %value
+}
+)";
+    auto checkLoad = [&](StringRef body, bool match) {
+        auto m = parse(context, body);
+        auto& fn = *m->getFunction("read");
+        auto* read = cast<LoadInst>(fn.back().getTerminator()->getOperand(0));
+        FieldSource original(read);
+        DominatorTree dom(fn);
+        auto* phi = original.stored(*read, dom);
+        check(match ? (phi && phi->getName() == "second") : !phi, text(*m));
+        if (match) {
+            auto* at = cast<GetElementPtrInst>(read->getPointerOperand());
+            auto* slot = cast<AllocaInst>(&fn.getEntryBlock().front());
+            IRBuilder<> ir(at);
+            auto* typed = ir.CreateStructGEP(slot->getAllocatedType(), slot, 1);
+            read->setOperand(0, typed);
+            FieldSource originalType(read);
+            read->setOperand(0, at);
+            cast<Instruction>(typed)->eraseFromParent();
+            check(originalType.stored(*read, dom) == phi, "resolved a different original member");
+            at->setOperand(0, fn.getEntryBlock().front().getNextNode());
+            check(!original.stored(*read, dom), "changed slot");
+            at->setOperand(0, &fn.getEntryBlock().front());
+            at->setOperand(1, ConstantInt::get(Type::getInt64Ty(context), 0));
+            check(!original.stored(*read, dom), "changed member");
+        }
+    };
+    checkLoad(source, true);
+    for (auto* effect : {"call void @escape(ptr %slot)", "store i8 %first, ptr %to, align 1",
+                         "store i16 0, ptr %slot, align 1", "load volatile i8, ptr %slot, align 1",
+                         "call void @llvm.lifetime.end.p0(i64 8, ptr %slot)"})
+        checkLoad(
+            replace(std::string(source) + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr)\n",
+                    "br label %use", std::string(effect) + "\n  br label %use"),
+            false);
+    checkLoad(replace(source, "store i8 %second", "store i8 %x"), false);
+    checkLoad(replace(source, "ptr %to, align", "ptr %slot, align"), false);
+    checkLoad(replace(source, "i64 1", "i64 2"), false);
+    checkLoad(replace(source, "i64 1", "i32 1"), false);
+    checkLoad(
+        replace(replace(source, "load i8", "load atomic i8"), "%at, align", "%at monotonic, align"),
+        false);
+}
+
+// A replacement join has to reproduce the entire edge-to-value map.
+// Check identity independently of LLVM's current block and PHI ordering.
+void partitions(LLVMContext& context) {
+    auto m = parse(context, R"(
+define i8 @read(i1 %flag, i1 %second, i8 %x, i8 %y) {
+entry:
+  br i1 %flag, label %a, label %pick
+pick:
+  br i1 %second, label %b, label %c
+a:
+  br i1 %second, label %rest, label %exit
+b:
+  %v = add i8 %x, 2
+  br label %rest
+c:
+  br label %rest
+rest:
+  %old = phi i8 [ %x, %a ], [ %v, %b ], [ %y, %c ]
+  br label %done
+done:
+  ret i8 %old
+exit:
+  ret i8 0
+}
+)");
+    auto& fn = *m->getFunction("read");
+    auto* ret = fn.back().getPrevNode()->getTerminator();
+    auto* old = cast<PHINode>(ret->getOperand(0));
+    auto* a = cast<BranchInst>(old->getIncomingBlock(0)->getTerminator());
+    auto* b = cast<BranchInst>(old->getIncomingBlock(1)->getTerminator());
+    auto* v = old->getIncomingValue(1);
+    FieldPartition proof;
+    check(proof.capture(*old, DominatorTree(fn)), text(*m));
+
+    auto* left = BasicBlock::Create(context, "part", &fn);
+    auto* child = PHINode::Create(old->getType(), 2, "", left);
+    BranchInst::Create(ret->getParent(), left);
+    for (auto* pred : {b, a}) {
+        child->addIncoming(old->removeIncomingValue(pred->getParent(), false), pred->getParent());
+        pred->setSuccessor(0, left);
+    }
+    auto* joined = PHINode::Create(old->getType(), 2, "", ret->getIterator());
+    joined->addIncoming(old, old->getParent());
+    joined->addIncoming(child, left);
+    ret->setOperand(0, joined);
+    auto matches = [&] {
+        return proof.matches(*joined, DominatorTree(fn));
+    };
+    check(!verifyModule(*m, &errs()) && matches(), text(*m));
+    joined->setIncomingValue(1, old);
+    check(!matches(), "wrong child");
+    joined->setIncomingValue(1, child);
+    child->setIncomingValue(1, fn.getArg(3));
+    check(!matches(), "different available field");
+    child->setIncomingValue(1, v);
+    check(!matches(), "non-dominating field");
+    child->setIncomingValue(1, fn.getArg(2));
+    child->removeIncomingValue(1, false);
+    check(!matches(), "missing edge");
+    child->addIncoming(fn.getArg(2), a->getParent());
+    a->setCondition(fn.getArg(0));
+    check(!matches(), "different predicate");
+    a->setCondition(fn.getArg(1));
+    a->swapSuccessors();
+    check(!matches(), "different edge");
+    a->swapSuccessors();
+    auto* exit = a->getSuccessor(1);
+    a->setSuccessor(1, left);
+    child->addIncoming(fn.getArg(2), a->getParent());
+    FieldPartition duplicate;
+    check(!matches() && !duplicate.capture(*child, DominatorTree(fn)), "duplicate edge");
+    a->setSuccessor(1, exit);
+    child->removeIncomingValue(2, false);
+    check(!verifyModule(*m, &errs()) && matches(), text(*m));
+    auto* replacement = b->clone();
+    replacement->insertBefore(b->getIterator());
+    b->eraseFromParent();
+    check(!verifyModule(*m, &errs()) && !matches(), "unexpected terminator substitution");
+}
+
+// Exercise the actual nested LLVM inliner. The second PHI has the same
+// type and compatible uses, but no authority over the marked dispatch.
+void copiedTests(LLVMContext& context) {
+    constexpr auto source = R"(
+declare i8 @fetch()
+declare i8 @next()
+declare void @on(i8)
+declare void @off(i8)
+define internal void @dispatch(i1 %test, i8 %arg) {
+entry:
+  br i1 %test, label %x, label %y
+x:
+  call void @on(i8 %arg)
+  ret void
+y:
+  call void @off(i8 %arg)
+  ret void
+}
+define internal void @supply(i1 %flag) {
+entry:
+  br i1 %flag, label %a, label %b
+a:
+  %a1 = call i8 @fetch()
+  %a2 = call i8 @fetch()
+  br label %pick
+b:
+  %b1 = call i8 @next()
+  %b2 = call i8 @next()
+  br label %pick
+pick:
+  %selector = phi i8 [ %a1, %a ], [ %b2, %b ]
+  %other = phi i8 [ %a2, %a ], [ %b1, %b ]
+  %key = icmp eq i8 %selector, 3
+  call void @dispatch(i1 %key, i8 %other)
+  ret void
+}
+define void @host(i1 %flag) {
+  call void @supply(i1 %flag)
+  ret void
+}
+)";
+    for (auto fault :
+         {"valid", "unobserved", "swapped", "replaced", "duplicated", "missing", "prior-field",
+          "prior-clone", "prior-predicate", "prior-limit", "unknown", "shared", "mixed"}) {
+        StringRef mode(fault);
+        std::string ir = source;
+        if (mode == "shared" || mode == "mixed") {
+            ir = replace(ir, "declare void @on(i8)", R"(
+declare void @on(i8)
+declare void @also(i8)
+declare void @otherwise(i8))");
+            ir = replace(ir, "  br i1 %test,", R"(
+  %split = icmp eq i8 %arg, 12
+  br i1 %split, label %first, label %second
+second:
+  br i1 %test, label %u, label %v
+u:
+  call void @also(i8 %arg)
+  ret void
+v:
+  call void @otherwise(i8 %arg)
+  ret void
+first:
+  br i1 %test,)");
+        }
+        auto m = parse(context, ir);
+        ConditionalInputs facts;
+        for (auto& block : *m->getFunction("dispatch"))
+            if (auto* br = dyn_cast<BranchInst>(block.getTerminator());
+                br && br->isConditional() && br->getCondition()->getName() == "test" &&
+                (mode != "mixed" || block.getName() == "first"))
+                facts.mark(*br);
+        LoopAnalysisManager loops;
+        FunctionAnalysisManager functions;
+        CGSCCAnalysisManager scc;
+        ModuleAnalysisManager modules;
+        PassInstrumentationCallbacks events;
+        PassBuilder builder(nullptr, {}, std::nullopt, &events);
+        builder.registerModuleAnalyses(modules);
+        builder.registerCGSCCAnalyses(scc);
+        builder.registerFunctionAnalyses(functions);
+        builder.registerLoopAnalyses(loops);
+        builder.crossRegisterProxies(loops, functions, scc, modules);
+
+        BranchInst* test = nullptr;
+        facts.optimize(
+            *m,
+            [&] {
+                if (mode.starts_with("prior-")) {
+                    auto& block = m->getFunction("supply")->back();
+                    auto* original = cast<ICmpInst>(&*block.getFirstNonPHIIt());
+                    if (mode == "prior-field") {
+                        auto* value = cast<PHINode>(original->getOperand(0));
+                        value->replaceAllUsesWith(value->getNextNode());
+                        value->eraseFromParent();
+                    } else if (mode == "prior-clone") {
+                        auto* clone = original->clone();
+                        clone->insertBefore(original->getIterator());
+                        original->replaceAllUsesWith(clone);
+                        original->eraseFromParent();
+                    } else if (mode == "prior-predicate")
+                        original->setPredicate(ICmpInst::ICMP_NE);
+                    else
+                        original->setOperand(1, ConstantInt::get(Type::getInt8Ty(context), 7));
+                }
+                auto pipeline = builder.buildPerModuleDefaultPipeline(OptimizationLevel::O3);
+                pipeline.run(*m, modules);
+                for (auto& block : *m->getFunction("host"))
+                    if (block.getTerminator()->getMetadata("ebi.unpredictable"))
+                        test = cast<BranchInst>(block.getTerminator());
+                check(test, text(*m));
+                auto* cmp = cast<ICmpInst>(test->getCondition());
+                auto* original = cast<PHINode>(cmp->getOperand(0));
+                PHINode* other = nullptr;
+                for (auto& phi : original->getParent()->phis())
+                    if (&phi != original)
+                        other = &phi;
+                auto* id = original->getMetadata("ebi.copy");
+                if (mode.starts_with("prior-")) {
+                    check(!id, text(*m));
+                    return;
+                }
+                check(other && (bool(id) == (mode != "unobserved" && mode != "shared")), text(*m));
+                if (mode == "unknown") {
+                    auto* clone = cast<BranchInst>(test->clone());
+                    clone->insertBefore(test->getIterator());
+                    test->eraseFromParent();
+                    test = clone;
+                } else if (mode == "swapped") {
+                    cmp->setOperand(0, other);
+                } else if (mode == "replaced") {
+                    auto* replacement = cmp->clone();
+                    replacement->insertBefore(cmp->getIterator());
+                    cmp->replaceAllUsesWith(replacement);
+                    cmp->eraseFromParent();
+                } else if (mode == "duplicated") {
+                    other->setMetadata("ebi.copy", id);
+                } else if (mode == "missing") {
+                    original->setMetadata("ebi.copy", nullptr);
+                }
+            },
+            mode == "unobserved" ? nullptr : &builder);
+        if (mode == "shared" || mode == "mixed") {
+            unsigned marked = 0, selected = 0;
+            for (auto& block : *m->getFunction("host"))
+                if (auto* br = dyn_cast<BranchInst>(block.getTerminator())) {
+                    marked += br->getMetadata("ebi.unpredictable") != nullptr;
+                    selected += facts.selected(*br, true);
+                }
+            check(mode == "shared" ? marked == 2 && !selected : marked == 1 && selected == 1,
+                  text(*m));
+        }
+        check(!verifyModule(*m, &errs()) && !StringRef(text(*m)).contains("ebi.copy") &&
+                  !facts.selected(*test, false) &&
+                  facts.selected(*test, true) == (mode == "valid" || mode == "mixed"),
+              mode.str() + "\n" + text(*m));
+        if (mode == "valid") {
+            facts.optimize(*m, [] {});
+            check(facts.selected(*test, true) && !facts.selected(*test, false), text(*m));
+            ConditionalInputs copied;
+            auto replica = facts.clone(*m, copied);
+            for (auto& block : *replica->getFunction("host"))
+                if (auto* br = dyn_cast<BranchInst>(block.getTerminator());
+                    br && br->getMetadata("ebi.unpredictable"))
+                    check(copied.selected(*br, true) && !copied.selected(*br, false),
+                          text(*replica));
+        }
+    }
+}
+
 void decisions(LLVMContext& context) {
     auto test = [&](std::string input, bool accept = false) {
         return expect(*parse(context, input), accept);
@@ -578,6 +898,98 @@ end:
     expect(*parse(context, replace(status, "ret i32 1", "ret i32 0")), true);
 }
 
+void fields(LLVMContext& context) {
+    constexpr auto reads = R"(
+declare void @consume(i16)
+define i16 @channel(i1 noundef %valid, i1 noundef %choice, ptr %a, ptr %b) {
+entry:
+  br i1 %valid, label %choose, label %end
+choose:
+  br i1 %choice, label %left, label %right
+left:
+  %a1 = load i16, ptr %a, align 1
+  %a2 = load i16, ptr %b, align 1
+  br label %end
+right:
+  %b1 = load i16, ptr %b, align 1
+  %b2 = load i16, ptr %a, align 1
+  br label %end
+end:
+  %x = phi i16 [ %a2, %left ], [ %b1, %right ], [ 7, %entry ]
+  %y = phi i16 [ %b2, %right ], [ 8, %entry ], [ %a1, %left ]
+  %z = phi i16 [ %a2, %left ], [ 9, %entry ], [ %b2, %right ]
+  call void @consume(i16 %x)
+  call void @consume(i16 %z)
+  ret i16 %y
+}
+)";
+    auto m = parse(context, reads);
+    ConditionalInputs facts;
+    mark(*m, facts);
+    auto after = expect(*m, true, facts, false);
+    check(StringRef(after).count("load i16") == 2 &&
+              StringRef(after).count("select i1 %choice, i16") == 2 &&
+              StringRef(after).contains("br i1 %valid") &&
+              StringRef(after).contains("[ 8, %entry ]"),
+          after);
+    expect(*m, false, facts, false);
+    for (auto [from, to] :
+         {std::pair{"i1 noundef %choice", "i1 %choice"},
+          {"%a2 = load i16", "%a2 = load volatile i16"},
+          {"%a2 = load i16, ptr %b, align 1", "%a2 = load atomic i16, ptr %b monotonic, align 2"},
+          {"%b2 = load i16, ptr %a, align 1", "%b2 = load i16, ptr %a, align 2"},
+          {"%a2 = load", "store i16 1, ptr %b, align 1\n  %a2 = load"},
+          {"%b2 = load", "call void @consume(i16 %b1)\n  %b2 = load"},
+          {"%a2 = load", "%leak = add i16 %a1, 2\n  %a2 = load"},
+          {"%b2 = load", "%unused = load i16, ptr %a, align 1\n  %b2 = load"},
+          {"[ %a2, %left ]", "[ poison, %left ]"},
+          {"[ %b2, %right ]", "[ undef, %right ]"},
+          {"%b2 = load", "fence seq_cst\n  %b2 = load"}})
+        expect(*parse(context, replace(reads, from, to)), false);
+
+    constexpr auto scalar = R"(
+define i32 @pick(i8 noundef %data, i32 %v, ptr %dest) {
+entry:
+  %low = and i8 %data, 15
+  %high = or disjoint i8 %low, 16
+  %mul = mul nuw nsw i8 %high, 2
+  %bias = add nuw nsw i8 %mul, 4
+  %flag = icmp eq i8 %bias, 32
+  br i1 %flag, label %keep, label %merge
+keep:
+  br label %merge
+merge:
+  %x = phi i32 [ 10, %keep ], [ %v, %entry ]
+  %y = phi i16 [ 12, %entry ], [ 50, %keep ]
+  store i16 %y, ptr %dest, align 1
+  ret i32 %x
+}
+)";
+    auto direct = expect(*parse(context, scalar), true);
+    check(StringRef(direct).contains("select i1 %flag, i32 10, i32 %v") &&
+              StringRef(direct).contains("select i1 %flag, i16 50, i16 12"),
+          direct);
+    auto reverse = expect(
+        *parse(context, replace(scalar, "label %keep, label %merge", "label %merge, label %keep")),
+        true);
+    check(StringRef(reverse).contains("select i1 %flag, i32 %v, i32 10") &&
+              StringRef(reverse).contains("select i1 %flag, i16 12, i16 50"),
+          reverse);
+    for (auto [from, to] : {std::pair{"%data, 15", "%data, 31"},
+                            {"%high, 2", "%high, 5"},
+                            {"%mul, 4", "%mul, 74"},
+                            {"%mul, 4", "%mul, -1"},
+                            {"i8 noundef", "i8"},
+                            {"[ 50, %keep ]", "[ 12, %keep ]"},
+                            {"%low = and", "%f = freeze i8 %data\n  %low = and"},
+                            {"%v, %entry", "poison, %entry"}}) {
+        auto input = replace(scalar, from, to);
+        if (StringRef(input).contains("freeze"))
+            input = replace(input, "and i8 %data", "and i8 %f");
+        expect(*parse(context, input), false);
+    }
+}
+
 constexpr auto initialized = R"(
 declare void @alias(ptr)
 define void @outer(ptr %src, ptr %dst, ptr %other) {
@@ -606,6 +1018,72 @@ no:
   ret void
 }
 )";
+
+void borrowed(LLVMContext& context) {
+    constexpr auto source = R"(
+target datalayout = "e-p:64:64"
+declare void @alias(ptr)
+define i16 @host(ptr %input, ptr %other, i1 noundef %flag) {
+entry:
+  %r = call i16 @middle(ptr %input, ptr %input, i1 %flag)
+  ret i16 %r
+}
+define internal i16 @middle(ptr readonly captures(none) %p, ptr %q, i1 %direction) {
+entry:
+  %first = getelementptr i8, ptr %p, i64 4
+  %second = getelementptr i8, ptr %p, i64 8
+  %address = select i1 %direction, ptr %first, ptr %second
+  %word = load i32, ptr %address, align 1
+  %test = icmp eq i32 %word, 1
+  br i1 %test, label %left, label %join
+left:
+  br label %join
+join:
+  %a = phi i16 [ 1, %left ], [ 2, %entry ]
+  %b = phi i16 [ 3, %entry ], [ 4, %left ]
+  %total = add i16 %a, %b
+  ret i16 %total
+}
+)";
+    auto apply = [&](std::string data, bool accepted, bool checked = true) {
+        auto module = parse(context, data);
+        ConditionalInputs facts;
+        if (checked) {
+            auto* type = StructType::get(Type::getInt8Ty(context), Type::getInt32Ty(context),
+                                         Type::getInt32Ty(context));
+            facts.note(*module->getFunction("host")->getArg(0), type);
+        }
+        mark(*module, facts);
+        ConditionalInputs copy;
+        auto clone = facts.clone(*module, copy);
+        expect(*clone, accepted, copy, false);
+        expect(*module, accepted, facts, false);
+    };
+    apply(source, true);
+    apply(source, false, false);
+    for (auto [from, to] :
+         {std::pair{"ptr %input, ptr %input", "ptr %other, ptr %input"},
+          {"readonly captures(none)", "readonly"},
+          {"i64 4", "i64 1"},
+          {"i64 8", "i64 12"},
+          {"i64 4", "i32 4"},
+          {"select i1 %direction", "select i1 undef"},
+          {"%word = load", "store i8 0, ptr %q\n  %word = load"},
+          {"%word = load", "call void @alias(ptr %q)\n  %word = load"},
+          {"%r = call", "store i8 0, ptr %other\n  %r = call"},
+          {"%r = call", "call void @alias(ptr %other)\n  %r = call"},
+          {"%r = call", "%s = call i16 @middle(ptr %other, ptr %other, i1 %flag)\n  %r = call"},
+          {"%word = load",
+           "br i1 %direction, label %write, label %read\n"
+           "write:\n  store i8 0, ptr %q\n  br label %read\nread:\n  %word = load"}}) {
+        auto data = replace(source, from, to);
+        if (StringRef(data).contains("label %read")) {
+            data = replace(data, "[ 2, %entry ]", "[ 2, %read ]");
+            data = replace(data, "[ 3, %entry ]", "[ 3, %read ]");
+        }
+        apply(data, false);
+    }
+}
 
 void provenance(LLVMContext& context) {
     auto* fields = StructType::get(Type::getInt8Ty(context), Type::getInt32Ty(context));
@@ -666,6 +1144,11 @@ int main() try {
     sharedOffsets(context);
     projections(context);
     bindings(context);
+    promotions(context);
+    partitions(context);
+    copiedTests(context);
+    fields(context);
+    borrowed(context);
     decisions(context);
     joins(context);
     provenance(context);

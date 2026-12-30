@@ -85,16 +85,22 @@ std::string ltoBitcode(llvm::Module& module, bool thin, unsigned level,
     llvm::FunctionAnalysisManager functions;
     llvm::CGSCCAnalysisManager scc;
     llvm::ModuleAnalysisManager modules;
-    llvm::PassBuilder passes(machine.get());
+    llvm::PassInstrumentationCallbacks events;
+    llvm::PassBuilder passes(machine.get(), {}, std::nullopt, inputs.empty() ? nullptr : &events);
     passes.registerModuleAnalyses(modules);
     passes.registerCGSCCAnalyses(scc);
     passes.registerFunctionAnalyses(functions);
     passes.registerLoopAnalyses(loops);
     passes.crossRegisterProxies(loops, functions, scc, modules);
     auto opt = level == 3 ? llvm::OptimizationLevel::O3 : llvm::OptimizationLevel::O2;
-    auto prelink = thin ? passes.buildThinLTOPreLinkDefaultPipeline(opt)
-                        : passes.buildLTOPreLinkDefaultPipeline(opt);
-    inputs.optimize(module, [&] { prelink.run(module, modules); });
+    inputs.optimize(
+        module,
+        [&] {
+            auto prelink = thin ? passes.buildThinLTOPreLinkDefaultPipeline(opt)
+                                : passes.buildLTOPreLinkDefaultPipeline(opt);
+            prelink.run(module, modules);
+        },
+        &passes);
     verify(module);
     if (convertConditionalAccesses(module, inputs)) {
         modules.invalidate(module, llvm::PreservedAnalyses::none());

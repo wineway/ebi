@@ -80,7 +80,7 @@ Track owners, borrows, temporaries, handoffs, and cleanup separately for each ex
 
 The built-in [`ebi:unpredictable/1`](10-library.md#unpredictable) marks a use of a Boolean decision. Type-check its argument in its original context, including all guard restrictions. Evaluate the argument once, retaining its exact result, refinements, effects, failures and cleanup obligations. The marker has no additional evaluation step, call edge, allocation or suspension. An erroneous prediction cannot change behavior.
 
-A target that [selects an address for a conditional access](11-runtime-interop.md#conditional-memory-access) must use the original decision and preserve exactly the accesses of the chosen path. It may neither repeat the condition nor evaluate a potentially failing operation on the other path. Keep permission checks, the first failure and cleanup in their original order. This ordering also applies when an early normalization shares a checked access between two continuations.
+A target that [selects an address for a conditional access](11-runtime-interop.md#conditional-memory-access) must use the original decision and preserve exactly the accesses of the chosen path. It may neither repeat the condition nor evaluate a potentially failing operation on the other path. Keep permission checks, the first failure and cleanup in their original order. This ordering also applies when an early normalization shares a checked access between two continuations. For multiple fields, preserve the order of the selected accesses and resolve each result from the original edge, including any still-live old value.
 
 ## Checking callback and enclosing permissions separately
 

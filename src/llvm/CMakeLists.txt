@@ -4,7 +4,7 @@ if(NOT LLVM_PACKAGE_VERSION MATCHES "^21[.]1[.]" OR NOT TARGET LLVM)
 endif()
 message(STATUS "Ebi AOT: LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_DIR})")
 add_library(ebi_llvm STATIC backend.cpp binding.cpp runtime_binding.cpp link_code.cpp lower.cpp operations.cpp integer_division.cpp control.cpp tail_calls.cpp reductions.cpp resources.cpp cells.cpp native_image.cpp cell_audit.cpp
-    conditional_access.cpp if_conversion.cpp unpredictable.cpp
+    conditional_access.cpp if_conversion.cpp conditional_decisions.cpp unpredictable.cpp
     record_reuse.cpp record_reuse_ir.cpp record_reuse_chain_ir.cpp record_reuse_loop_ir.cpp record_reuse_lower.cpp
     transfers.cpp handoffs.cpp update_ir.cpp update_code.cpp update_descriptor.cpp update_report.cpp indices.cpp stack.cpp stack_arrays.cpp frame_audit.cpp stack_variants.cpp
     stack_contracts.cpp receive.cpp exceptions.cpp computation.cpp waiters.cpp wait_callbacks.cpp continuation.cpp resident.cpp invoke.cpp selection.cpp closure_fields.cpp
