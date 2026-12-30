@@ -321,6 +321,7 @@ public:
         walk(generated->clauses, [&](const Node& x) { x->valueId = ++program.nextValueId; });
         generated->valueId = e->valueId;
         generated->sourceConstraint = e->sourceConstraint;
+        generated->unpredictable = e->unpredictable;
         *e = std::move(*generated);
         return std::move(steps);
     }

@@ -155,6 +155,25 @@ main() -> client:main().
     (root / "entry.ebi").write_text("-module(entry).\ncall() -> ok.\n")
     command(EBI, "check", "entry.ebi", choose, fail="E_INTERFACE_CONTRACT")
 
+    # The public contract and encoded lengths stay the same. Replay must
+    # still check the type of the marked field in the imported definition.
+    picker = compile_library("picker", """-export_ebi([read/1]).
+-record(box, {flag :: boolean(), item :: u32()}).
+-spec read(u32()) -> u32().
+read(N) -> R = #box{flag=true, item=N}, ebi:unpredictable(R#box.flag), N.
+""")
+    (root / "reader.ebi").write_text("""-module(reader).
+-export([main/0]).
+-spec main() -> u32().
+main() -> picker:read(42).
+""")
+    read = [EBI, PACKAGE, "reader.ebi", picker, "--emit-interface", "-o", "reader"]
+    command(*read)
+    published = inventory("reader")
+    picker.write_bytes(picker.read_bytes().replace(b"R#box.flag", b"R#box.item"))
+    error = command(*read, fail="type mismatch")
+    assert "picker.ebii/picker.ebi:" in error and inventory("reader") == published, error
+
     # Callback invocation and capture are part of the public surface.
     cb = """-export_ebi([wrap/1]).
 -spec wrap(fun((integer()) -> integer())) -> fun((integer()) -> integer()).

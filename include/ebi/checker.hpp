@@ -38,6 +38,8 @@ struct Env {
 Ty patternField(const Ty& input, size_t index);
 Ty tupleSizeType(const Ty& input);
 bool openPatternType(const Ty& type);
+// Applies to both bound patterns and statically discarded continuations.
+void checkPatternUse(const Node& pattern);
 
 class Checker {
     Program& program;
@@ -164,6 +166,7 @@ class Checker {
     Ty arrayBuiltin(const Node& e, Env& env, const Ty& hint);
     void checkComparison(const Node& e, const Ty& lhs, const Ty& rhs, const Env& env);
     Ty operation(const Node& e, Env& env, const Ty& hint);
+    void checkSourceConstraints(const Node& e, Env& env);
     Ty infer(const Node& e, Env& env, Ty hint = {});
     Ty inferNode(const Node& e, Env& env, Ty hint);
     Ty sequence(const Nodes& body, Env& env, Ty expected = {});

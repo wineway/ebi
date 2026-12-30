@@ -943,6 +943,7 @@ Ty Checker::apply(const Node& e,const Signature& sig,const Nodes& args,Env& env,
             auto& scope=it->second;
             auto& arg=args[i];
             arg->type=zonk(substitute(t,scope.indices));
+            checkSourceConstraints(arg,scope);
             auto binders=sequenceDomains(*current);
             for (size_t j=0;j<sig.inputs.size();++j) {
                 auto& input=sig.inputs[j];
@@ -1097,7 +1098,7 @@ Ty Checker::construct(const Node& e,Env& env,const Ty& hint) {
         Subst sub,context;
         for (size_t i=0;i<a->params.size();++i)
             if (!a->indices[i]) context[a->params[i]->name]=hint->args[i];
-        if (tuple) e->args[0]->type=atom(tag);
+        if (tuple) infer(e->args[0],env);
         for (size_t i=0;i<c.fields.size();++i) {
             auto& arg=e->args[i+1];
             auto actual=infer(arg,env,substitute(c.fields[i],context));
@@ -1453,6 +1454,13 @@ Ty Checker::builtin(const Node& e,Env& env,Ty hint) {
     return unresolved();
 }
 
+// Both ordinary expressions and arguments typed directly from a dependent
+// signature must satisfy the constraints on the original source use.
+void Checker::checkSourceConstraints(const Node& e,Env& env) {
+    if (e->sourceConstraint) require(e,e->type,e->sourceConstraint,env);
+    if (e->unpredictable) require(e,e->type,boolean(),env);
+}
+
 Ty Checker::infer(const Node& e,Env& env,Ty hint) {
     // A maybe input is synthesized once to select the operation. Reuse
     // that judgment when it becomes the first argument of bind/2.
@@ -1482,8 +1490,7 @@ Ty Checker::infer(const Node& e,Env& env,Ty hint) {
     // Only the new outer object occupies the stack. Destructuring keeps
     // the original field domains, including any fields with their own mode.
     if (e->stack) e->type=ty(K::Name,"local",{e->type},"ebi",*e->stack);
-    if (e->sourceConstraint) require(e,e->type,e->sourceConstraint,env);
-    if (e->unpredictable) require(e,e->type,boolean(),env);
+    checkSourceConstraints(e,env);
     return e->type;
 }
 Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {

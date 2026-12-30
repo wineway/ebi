@@ -148,8 +148,14 @@ class Expansion {
             fail(*x->stack, "E_STACK_SITE: stack requires an allocation expression");
         if (pattern && x->gc)
             fail(*x->gc, "E_GC_SITE: gc:hint/1 is not permitted in a pattern");
-        if (auto it = uses.find(x.get()); it != uses.end())
-            return record(x, it->second, pattern, version);
+        if (auto it = uses.find(x.get()); it != uses.end()) {
+            auto result = record(x, it->second, pattern, version);
+            // The final construction can move into a maybe callback while
+            // the block's saved operands stay in the caller.
+            auto& value = result->op == Op::Block ? result->args.back() : result;
+            value->unpredictable = x->unpredictable;
+            return result;
+        }
         auto result = std::make_shared<Expr>(*x);
         for (size_t i = 0; i < x->args.size(); ++i) {
             bool binds = i == 0 && (x->op == Op::Match || x->op == Op::Generate);
@@ -193,7 +199,8 @@ void checkRecordDefaults(const RecordDecl& decl, const Ty& record) {
         if (!init || init->layoutQuery)
             continue;
         auto& target = record->args.at(i + 1);
-        if (dependent(target) || contains(target, K::Var))
+        const bool resolved = !dependent(target) && !contains(target, K::Var);
+        if (!resolved && !init->unpredictable)
             continue;
         // Literal defaults can be checked even if the record is never
         // constructed. Other expressions are resolved in the expanded body.
@@ -216,7 +223,10 @@ void checkRecordDefaults(const RecordDecl& decl, const Ty& record) {
         default:
             continue;
         }
-        if (!subtype(actual, target))
+        if (init->unpredictable && !subtype(actual, boolean()))
+            fail(init->loc, "E_RECORD_DEFAULT: ebi:unpredictable/1 requires a Boolean, got " +
+                                show(actual));
+        if (resolved && !subtype(actual, target))
             fail(init->loc, "E_RECORD_DEFAULT: #" + decl.name + "." + field.name + " expects " +
                                 show(target) + ", got " + show(actual));
     }

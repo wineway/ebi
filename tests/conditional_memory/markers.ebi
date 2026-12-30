@@ -1,9 +1,10 @@
 -module(markers).
--export([via_if/2, via_guard/2, propagated/2, second/2, alias/2,
+-export([via_if/2, via_guard/2, via_field/2, propagated/2, second/2, alias/2,
          checked/2, fail/2, cleanup/2, twins/3, literal/0]).
 
 -type decision() :: boolean().
 -type choice() :: true | false.
+-record(flags, {enabled :: boolean()}).
 
 -spec via_if(boolean(), slice(u32())) -> u32().
 via_if(B, A) ->
@@ -19,6 +20,18 @@ via_guard(B, A) ->
     case ebi_slice:length(A) > 4 of
         true when ebi:unpredictable(B) -> {ok, X} = ebi_slice:at(A, 1), X;
         true -> {ok, X} = ebi_slice:at(A, 4), X;
+        false -> case B of true -> 0; false -> 1 end
+    end.
+
+%% Record expansion must retain the marker on the field read alone.
+-spec via_field(boolean(), slice(u32())) -> u32().
+via_field(B, A) ->
+    R = #flags{enabled=B},
+    case ebi_slice:length(A) > 4 of
+        true -> case ebi:unpredictable(R#flags.enabled) of
+                    true -> {ok, X} = ebi_slice:at(A, 1), X;
+                    false -> {ok, X} = ebi_slice:at(A, 4), X
+                end;
         false -> case B of true -> 0; false -> 1 end
     end.
 

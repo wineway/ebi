@@ -258,10 +258,14 @@ Ty Checker::domain(const Clauses& cs,size_t i) {
     return unionOf(cases);
 }
 
-void Checker::bind(const Node& pat,Ty t,Env& env,bool& linear,bool erased,Origin origin,
-                   bool scoped,const Node& source) {
+void checkPatternUse(const Node& pat) {
     if (pat->unpredictable)
         fail(pat->loc,"ebi:unpredictable/1 requires an expression, not a pattern");
+}
+
+void Checker::bind(const Node& pat,Ty t,Env& env,bool& linear,bool erased,Origin origin,
+                   bool scoped,const Node& source) {
+    checkPatternUse(pat);
     auto& xs=pat->args;
     pat->origin=origin;
     Ty original;

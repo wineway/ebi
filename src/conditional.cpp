@@ -139,6 +139,7 @@ class DiscardedNames {
     using Names = std::map<std::string, bool>; // true for locals that may be versioned
 
     void pattern(const Node& p, Names& names, bool shadow = false) const {
+        checkPatternUse(p);
         auto& args = p->args;
         switch (p->op) {
         case Op::Var:

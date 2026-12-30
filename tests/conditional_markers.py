@@ -19,6 +19,7 @@ def diagnostics(ebi, root):
     path = root / "invalid.ebi"
     head = """-module(invalid).
 -export([test/0]).
+-record(line, {n :: u32()}).
 -spec local() -> boolean().
 local() -> true.
 -spec test() -> boolean().
@@ -29,12 +30,56 @@ test() -> """
         ("ebi:unpredictable(0), true", "type mismatch"),
         ("ebi:unpredictable(local)()", "type mismatch"),
         ("case true of ebi:unpredictable(true) -> true end", "requires an expression"),
+        ("ebi:unpredictable(#line.n), true", "type mismatch"),
+        ("ebi:unpredictable(#line{n=1}), true", "type mismatch"),
+        ("R = #line{n=1}, ebi:unpredictable(R#line.n), true", "type mismatch"),
+        ("R = #line{n=1}, ebi:unpredictable(R#line{n=2}), true", "type mismatch"),
+        ("case #line{n=1} of ebi:unpredictable(#line{}) -> true end", "requires an expression"),
+        ("maybe ebi:unpredictable(#line{}) ?= false, true end", "requires an expression"),
+        ("maybe ebi:unpredictable(X) ?= erlang:error(bad), true end", "requires an expression"),
+        ("maybe true ?= false, case true of ebi:unpredictable(true) -> true end end",
+         "requires an expression"),
         ("if ebi:unpredictable(local()) -> true; true -> false end", "not allowed in a guard"),
         ("if ebi:unpredictable(ebi_slice:length(A) > 0) -> true; true -> false end",
          "E_ARRAY_CONTEXT"),
     ]:
         path.write_text(head + body + ".\n")
         run(ebi, "check", path, error=reason)
+
+    # Check explicit source uses even if the checker expands the expression
+    # or supplies its type directly. All must fail before invoking Rocq.
+    for source in [
+        """-type result(A) :: {ok,A} | {error,atom()}.
+-spec test(result(u32())) -> result({u32()}).
+test(X) -> ebi:unpredictable(ebi:tuple_all({X})).""",
+        """-inductive([item/1]).
+-type item(A) :: absent | {present,A}.
+-spec test(u32()) -> item(u32()).
+test(N) -> {ebi:unpredictable(present), N}.""",
+        """-proof([same/3]).
+-spec same(ebi:nat(X), ebi:nat(Y), ebi:eq(X,Y)) -> ebi:eq(X,Y).
+same(_,_,_) -> ebi:auto().
+-spec test(ebi:nat(N)) -> ebi:nat().
+test(N) -> same(N, N, ebi:unpredictable(ebi:refl())), N.""",
+    ]:
+        path.write_text("-module(invalid).\n" + source + "\n")
+        run(ebi, "check", path, error="type mismatch")
+
+    # A default literal has a known type even if no record is constructed.
+    path.write_text(head.replace("n :: u32()", "n = ebi:unpredictable(1) :: u32()") + "true.\n")
+    run(ebi, "check", path, error="E_RECORD_DEFAULT")
+
+    # The record construction moves into the continuation of bind/2.
+    path.write_text("""-module(invalid).
+-record(line, {n :: u32()}).
+-spec test(u32()) -> boolean().
+test(N) ->
+    R = #line{n=N},
+    maybe R := ebi:unpredictable(R#line{n <- plainid:pure(R#line.n)}),
+          plainid:pure(R#line.n > 0) end.
+""")
+    run(ebi, "check", path, SRC.parent / "variants/plainid.ebi",
+        SRC.parents[1] / "examples/laws/monad.ebi", error="type mismatch")
 
 
 def indirect(ebi, root):
@@ -119,7 +164,7 @@ def execute(cxx, folder):
     run(cxx, "-shared", folder / "markers.o", "-o", so)
     image = c.CDLL(str(so))
     data = (c.c_uint32 * 5)(99, 0xabcdef, 23, 57, 0xdeadbeef)
-    for name in ("via_if", "via_guard", "propagated", "second", "alias"):
+    for name in ("via_if", "via_guard", "via_field", "propagated", "second", "alias"):
         fn = getattr(image, "ebi_7_markers_" + name + "_2")
         fn.argtypes = [c.POINTER(c.c_uint32), c.c_uint8, c.POINTER(c.c_uint32), c.c_uint64]
         for n in (0, 4, 5):
@@ -316,7 +361,9 @@ def verify(ebi, cxx, objdump, root):
                     execute(cxx, folder)
                     ir = (folder / "markers.ll").read_text()
                     callees = ["private"] if direct else ["propagated", "second"]
-                    for fn in ["via_guard", "via_if", "alias", *callees]:
+                    field = function_ir(before, "ebi_7_markers_via_field_2")
+                    check(field.count("!ebi.unpredictable") == int(version == "marked"), field)
+                    for fn in ["via_guard", "via_if", "via_field", "alias", *callees]:
                         body = function_ir(ir, "ebi_7_markers_" + fn + "_2")
                         converted = version == "marked" and fn != "alias"
                         check(body.count("load i32,") == (1 if converted else 2), body)

@@ -163,6 +163,10 @@ encode_binary(Data) ->
 
 `ebi:unpredictable(Condition)` accepts one `boolean()` expression and returns the same value. It tells the compiler that the developer expects this decision to be hard to predict. A regularly alternating sequence can be evenly split and still predictable. The marker makes no claim about the relative frequency of `true` and `false`.
 
+When source syntax expands into several operations, keep the marker on the result of the entire expression, including a result delivered through a callback. For example, `ebi:unpredictable(R#flags.enabled)` marks the value of `enabled`. A field with an integer type fails the Boolean check. Constructor tags, literal record defaults and proof arguments must satisfy the same check even when their types are known directly.
+
+A pattern cannot carry the marker. Check this rule after record expansion and on [discarded paths in `maybe`](01-syntax.md#immutable-versions-and-conditional-matching). Recheck both expression and pattern rules on definitions imported from a checked interface.
+
 ```erlang
 case ebi:unpredictable(IsLeft) of
     true -> read_left(Data);
