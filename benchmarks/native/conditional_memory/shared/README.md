@@ -109,6 +109,11 @@ separate objects and no LTO. Supply a fresh output directory. The
 [preparation script](prepare.py) also checks signature and pre-optimization
 IR identity for the marked sources, and byte equality of the C++ controls.
 
+The optional `--baseline-commit` labels the baseline with a full lowercase
+Git object ID. It defaults to the original `c50f0ce` revision. The driver
+uses the binaries supplied on the command line and records their hashes.
+Verify the source revision and compiler build separately before pairing.
+
 ```sh
 python3 -B benchmarks/native/conditional_memory/shared/prepare.py \
     --baseline /path/to/c50f0ce/build/no-gc/ebi --ebi build/no-gc/ebi \

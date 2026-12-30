@@ -37,6 +37,6 @@ struct ConditionalAccess {
 std::optional<ConditionalAccess>
 checkConditionalAccess(llvm::BranchInst&, const llvm::DominatorTree&, const ConditionalInputs&);
 
-void shareConditionalOffsets(llvm::ArrayRef<llvm::WeakVH>, const llvm::DominatorTree&,
-                             const ConditionalInputs&);
+void simplifyConditionalAddresses(llvm::ArrayRef<llvm::WeakVH>, const llvm::DominatorTree&,
+                                  const ConditionalInputs&);
 } // namespace ebi::aot

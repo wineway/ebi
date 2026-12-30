@@ -270,6 +270,110 @@ join:
     checkSeparateStores(replace(wrap, "ptr %base, i64 12", "ptr %base, i64 9223372036854775792"));
 }
 
+void projections(LLVMContext& context) {
+    constexpr auto input = R"(
+target datalayout = "e-p:64:64"
+define i32 @read(i64 noundef %x, i64 noundef %y, i1 noundef %flip, i1 noundef %guard, ptr %p) {
+entry:
+  %bit = lshr i64 %x, 63
+  %a = trunc nuw nsw i64 %bit to i8
+  %pos = icmp sgt i64 %x, -1
+  %b = zext i1 %pos to i8
+  br i1 %guard, label %pick, label %join
+pick:
+  %value = select i1 %flip, i8 %b, i8 %a
+  br label %join
+join:
+  %side = phi i8 [ %a, %entry ], [ %value, %pick ]
+  %test = icmp eq i8 %side, 1
+  br i1 %test, label %left, label %right
+left:
+  %lp = getelementptr i8, ptr %p, i64 4
+  %l = load i32, ptr %lp, align 1
+  ret i32 %l
+right:
+  %rp = getelementptr i8, ptr %p, i64 16
+  %r = load i32, ptr %rp, align 1
+  ret i32 %r
+}
+)";
+    auto apply = [&](const std::string& source) {
+        auto module = parse(context, source);
+        auto result = expect(*module, true);
+        check(StringRef(result).contains("select i1 %test, i64 4, i64 16"), result);
+        expect(*module, false);
+        return result;
+    };
+    auto folded = [&](const std::string& source, bool swapped = false) {
+        auto result = apply(source);
+        auto arms = swapped ? "select i1 %flip, i8 1, i8 0" : "select i1 %flip, i8 0, i8 1";
+        check(StringRef(result).contains(arms) && StringRef(result).contains("xor i8 %b,") &&
+                  !StringRef(result).contains("%value = select"),
+              result);
+    };
+    folded(input);
+    for (auto width : {"i16", "i32", "i64"}) {
+        std::string source = input;
+        if (StringRef(width) == "i64")
+            source = replace(source, "%bit = lshr i64 %x, 63\n  %a = trunc nuw nsw i64 %bit to i8",
+                             "%a = lshr i64 %x, 63");
+        while (source.find("i8") < source.find("left:"))
+            source = replace(source, "i8", width);
+        auto result = apply(source);
+        check(result.find("xor " + std::string(width) + " %b,") != std::string::npos, result);
+    }
+    folded(replace(input, "i8 %b, i8 %a", "i8 %a, i8 %b"), true);
+    folded(replace(input, "sgt i64 %x, -1", "slt i64 -1, %x"));
+    folded(replace(input, "sgt i64 %x, -1", "ult i64 %x, -9223372036854775808"));
+    auto both = replace(input, "%a = trunc nuw nsw i64 %bit to i8",
+                        "%other = icmp slt i64 %x, %y\n  %a = zext i1 %other to i8");
+    folded(replace(both, "sgt i64 %x, -1", "sge i64 %x, %y"));
+    folded(replace(both, "sgt i64 %x, -1", "sle i64 %y, %x"));
+    expect(*parse(context, input), false, {}, false);
+
+    auto separate = [&](const std::string& source) {
+        auto result = apply(source);
+        check(StringRef(result).contains("%value = select") &&
+                  !StringRef(result).contains("xor i8"),
+              result);
+    };
+    separate(both);
+    separate(replace(input, "%pos = icmp sgt i64 %x, -1", "%pos = icmp slt i64 %x, 0"));
+    separate(replace(input, "lshr i64 %x, 63", "lshr i64 %x, 63, !tag !0") + "!0 = !{}\n");
+    separate(replace(input, "%x, 63", "%y, 63"));
+    separate(replace(input, "%x, 63", "%x, 62"));
+    separate(replace(input, "%x, -1", "%x, 0"));
+    separate(replace(input, "i8 %b, i8 %a", "i8 %b, i8 %a, !extra !0") + "!0 = !{}\n");
+    separate(replace(input, "br label %join", "%copy = or i8 %value, 4\n  br label %join"));
+    separate(replace(input, "%test = icmp", "%copy = or i8 %side, 4\n  %test = icmp"));
+    separate(replace(input, "br i1 %test", "%copy = or i1 %test, %guard\n  br i1 %test"));
+    auto loop = replace(input, "[ %value, %pick ]",
+                        "[ %value, %pick ], [ %b, %again ]\n"
+                        "  br i1 %flip, label %again, label %done\n"
+                        "again:\n  br label %join\ndone:");
+    separate(loop);
+
+    // The original branch's profile must not veto a verified marked access.
+    // An upstream choice's own metadata stays attached to the original select.
+    for (auto pair : {"i32 1000000, i32 1", "i32 1, i32 1000000"}) {
+        auto weights = "!{!\"branch_weights\", " + std::string(pair) + "}\n";
+        auto marked = replace(input, "label %right", "label %right, !prof !0") + "!0 = " + weights;
+        folded(marked);
+        auto result = apply(replace(marked, "i8 %b, i8 %a", "i8 %b, i8 %a, !prof !0"));
+        check(StringRef(result).contains("%value = select i1 %flip, i8 %b, i8 %a, !prof !") &&
+                  StringRef(result).contains(weights) && !StringRef(result).contains("xor i8"),
+              result);
+    }
+
+    // An unsafe or unknown unselected value cannot be made unconditional.
+    for (auto source :
+         {replace(input, "%x, 63", "undef, 63"), replace(input, "%x, 63", "poison, 63"),
+          replace(input, "i64 noundef %x", "i64 %x"), replace(input, "lshr i64", "lshr exact i64"),
+          replace(input, "zext i1", "zext nneg i1"),
+          replace(input, "%bit = lshr i64 %x", "%f = freeze i64 %x\n  %bit = lshr i64 %f")})
+        expect(*parse(context, source), false);
+}
+
 void bindings(LLVMContext& context) {
     for (bool whole : {false, true}) {
         auto input = replace(loads, "i1 noundef %c", "i1 noundef %c, i1 noundef %other");
@@ -560,6 +664,7 @@ void provenance(LLVMContext& context) {
 int main() try {
     llvm::LLVMContext context;
     sharedOffsets(context);
+    projections(context);
     bindings(context);
     decisions(context);
     joins(context);

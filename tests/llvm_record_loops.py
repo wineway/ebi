@@ -156,6 +156,11 @@ def selected_stores(body):
     """Hit and insertion share the updated value but have distinct write sets."""
     choices = {index: (test, int(yes), int(no)) for index, test, yes, no in re.findall(
         VALUE + r" = select i1 " + VALUE + r", i64 (\d+), i64 (\d+)", body)}
+    # The two projected sides are complementary. Only the later one
+    # needs to survive through the fallback, with the existing toggle.
+    [later] = re.findall(VALUE + r" = zext i1 %[-\w.]+ to i8", body)
+    [toggle] = re.findall(VALUE + r" = select i1 %[-\w.]+, i8 0, i8 1", body)
+    check(f"xor i8 {later}, {toggle}\n" in body, body)
     # Each probe reads the control before the key. The final update reads
     # the value first, so both earlier fields use negative displacements.
     check(len({test for test, _, _ in choices.values()}) == 3, body)

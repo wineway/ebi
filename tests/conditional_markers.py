@@ -1,6 +1,7 @@
 """Check explicit opt-in, preserved source checking and the unchanged call ABI."""
 
 import ctypes as c
+from itertools import product
 import json
 from pathlib import Path
 import re
@@ -153,6 +154,36 @@ def execute(cxx, folder):
     check(image.ebi_7_markers_literal_0(c.byref(one)) == 0 and one.value == 1, one.value)
 
 
+def stereo(cxx, folder, marked, direct):
+    ir = (folder / "stereo.ll").read_text()
+    body = function_ir(ir, "ebi_6_stereo_read_6")
+    # With no inlining the projections stay inside a separate helper.
+    check(("xor i8 " in ir) == (marked and not direct), ir)
+    check(("call fastcc void @ebi_6_stereo_channel_5" in body) == direct, body)
+    if not direct:
+        check(body.count("load i32,") == (1 if marked else 2), body)
+    image = folder / "stereo.so"
+    run(cxx, "-shared", folder / "stereo.o", "-o", image)
+    read = c.CDLL(str(image)).ebi_6_stereo_read_6
+    ptr = c.POINTER(c.c_uint32)
+    read.argtypes = [ptr, c.c_uint32, *([c.c_uint16] * 4), ptr, c.c_uint64]
+    data = (c.c_uint32 * 5)(0, 0x8050, 11, 12, 0xc0010001)
+    for phase, mode, n in product((0, 0x7fffffff, 0x80000000, 0xffffffff), range(5), (0, 4, 5)):
+        for left, right, mono in ((0, 0, 0), (0, 8, 65535), (11, 12, 13)):
+            high = phase >= 1 << 31
+            if mode in (1, 3):
+                wanted = data[1 if high == (mode == 1) else 4] if n == 5 else 0
+            else:
+                fallback = mono if mode == 2 else left or right
+                first = high if mode == 2 or left else not high
+                wanted = data[1 if first else 4] if n == 5 and fallback else fallback
+            out = c.c_uint32(0xffffffff)
+            status = read(c.byref(out), phase, mode, left, right, mono, data if n else None, n)
+            check((status, out.value) == (0, wanted), (phase, mode, n, status, out.value, wanted))
+    out = c.c_uint32(9)
+    check(read(c.byref(out), 0, 1, 1, 1, 1, None, 5) == 2 and out.value == 9, "null frame")
+
+
 def signature(folder, name, objdump):
     abi = json.loads((folder / f"{name}.abi.json").read_text())
     before = (folder / f"{name}.before.ll").read_text()
@@ -174,7 +205,8 @@ def verify(ebi, cxx, objdump, root):
     fixture = (SRC / "markers.ebi").read_text()
     for direct in (True, False):
         args = ["-O3", "--emit-llvm"] + (["--no-inline"] if direct else [])
-        for name, data in (("markers", fixture), ("batches", batches.read_text()), ("gates", guarded())):
+        for name, data in (("markers", fixture), ("batches", batches.read_text()),
+                           ("stereo", (SRC / "stereo.ebi").read_text()), ("gates", guarded())):
             path = root / f"{name}.ebi"
             pair = []
             for version in ("plain", "marked"):
@@ -184,7 +216,9 @@ def verify(ebi, cxx, objdump, root):
                 pair.append(signature(folder, name, objdump))
                 before = (folder / f"{name}.before.ll").read_text()
                 check(("!ebi.unpredictable" in before) == (version == "marked"), (name, version))
-                if name == "gates":
+                if name == "stereo":
+                    stereo(cxx, folder, version == "marked", direct)
+                elif name == "gates":
                     check_guards(cxx, folder, version == "marked", direct)
                 elif name == "markers":
                     execute(cxx, folder)

@@ -1,0 +1,35 @@
+-module(stereo).
+-export([read/6]).
+
+-spec bit(boolean()) -> u8().
+bit(true) -> 1;
+bit(false) -> 0.
+
+%% Select a direct or mirrored channel. Modes 1 and 3 need a real frame.
+%% Other modes can supply a fallback sample, with zero meaning muted.
+-spec channel(u32(), u16(), u16(), u16(), u16()) -> {u8(), u8(), u16()}.
+channel(Phase, Mode, Direct, Mirror, Mono) ->
+    High = Phase >= 16#80000000,
+    Left = bit(High),
+    Right = bit(not High),
+    if Mode =:= 1 -> {1, Left, Mode};
+       Mode =:= 2 -> {0, Left, Mono};
+       Mode =:= 3 -> {1, Right, Mode};
+       Direct =/= 0 -> {0, Left, Direct};
+       true -> {0, Right, Mirror}
+    end.
+
+-spec read(u32(), u16(), u16(), u16(), u16(), slice(u32())) -> u32().
+read(Phase, Mode, Direct, Mirror, Mono, Frame) ->
+    case channel(Phase, Mode, Direct, Mirror, Mono) of
+        {0, _, 0} -> 0;
+        {Required, Which, Fallback} ->
+            case ebi_slice:length(Frame) > 4 of
+                true ->
+                    case ebi:unpredictable(Which =:= 1) of
+                        true -> {ok, Value} = ebi_slice:at(Frame, 1), Value;
+                        false -> {ok, Value} = ebi_slice:at(Frame, 4), Value
+                    end;
+                false -> case Required of 0 -> Fallback; _ -> 0 end
+            end
+    end.

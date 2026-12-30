@@ -320,6 +320,101 @@ std::optional<IndexedAccess> indexed(Instruction* op) {
     return IndexedAccess{op, gep, sel, yes, no};
 }
 
+bool plain(const Instruction* op) {
+    return op && !op->hasMetadata() && !op->hasDbgRecords() && !op->isUsedByMetadata();
+}
+
+// A zero-extended comparison yields exactly zero or one. Recognize its
+// complement as another comparison, or the high bit of the same value.
+bool opposite(Instruction* left, Instruction* right) {
+    auto comparison = [](Instruction* op) -> ICmpInst* {
+        auto* ext = dyn_cast<ZExtInst>(op);
+        if (!ext || ext->hasNonNeg())
+            return nullptr;
+        auto* cmp = dyn_cast<ICmpInst>(ext->getOperand(0));
+        return plain(cmp) && !cmp->hasSameSign() ? cmp : nullptr;
+    };
+    auto* test = comparison(left);
+    if (!test)
+        return false;
+    auto* x = test->getOperand(0);
+    auto* y = test->getOperand(1);
+    auto pred = test->getPredicate();
+    if (auto* other = comparison(right)) {
+        if (other->getOperand(0) == y && other->getOperand(1) == x) {
+            std::swap(x, y);
+            pred = ICmpInst::getSwappedPredicate(pred);
+        }
+        return other->getOperand(0) == x && other->getOperand(1) == y &&
+               other->getPredicate() == ICmpInst::getInversePredicate(pred);
+    }
+    if (auto* narrow = dyn_cast<TruncInst>(right))
+        right = dyn_cast<Instruction>(narrow->getOperand(0));
+    if (!plain(right) || right->getOpcode() != Instruction::LShr || right->isExact())
+        return false;
+    auto* count = dyn_cast<ConstantInt>(right->getOperand(1));
+    if (!count || !count->equalsInt(right->getType()->getIntegerBitWidth() - 1))
+        return false;
+    if (x != right->getOperand(0)) {
+        std::swap(x, y);
+        pred = ICmpInst::getSwappedPredicate(pred);
+    }
+    auto* bound = dyn_cast<ConstantInt>(y);
+    bool negative;
+    return x == right->getOperand(0) && bound &&
+           isSignBitCheck(pred, bound->getValue(), negative) && !negative;
+}
+
+// Follow only single-use scalar joins feeding an actual converted test.
+// Keep the later projection so the earlier one need not stay live through
+// the choice. No projection, check or memory operation changes position.
+void shortenProjections(ArrayRef<IndexedAccess> fields, const DominatorTree& dom,
+                        const ConditionalInputs& inputs) {
+    SmallPtrSet<Value*, 8> indices, seen;
+    for (auto& field : fields)
+        indices.insert(field.index);
+    for (auto& field : fields) {
+        auto* cmp = dyn_cast<ICmpInst>(field.index->getCondition());
+        if (!plain(cmp) || !cmp->isEquality() || !seen.insert(cmp).second ||
+            !llvm::all_of(cmp->users(), [&](User* user) { return indices.contains(user); }))
+            continue;
+        SmallVector<Value*> pending{cmp->getOperand(0), cmp->getOperand(1)};
+        bool checked = false;
+        while (!pending.empty()) {
+            auto* op = dyn_cast<Instruction>(pending.pop_back_val());
+            if (!plain(op) || !op->hasOneUse() || !seen.insert(op).second)
+                continue;
+            if (auto* phi = dyn_cast<PHINode>(op)) {
+                if (llvm::none_of(phi->blocks(), [&](BasicBlock* pred) {
+                        return dom.dominates(phi->getParent(), pred);
+                    }))
+                    pending.append(phi->op_begin(), phi->op_end());
+                continue;
+            }
+            auto* choice = dyn_cast<SelectInst>(op);
+            if (!choice || !choice->getType()->isIntegerTy())
+                continue;
+            auto* a = dyn_cast<Instruction>(choice->getTrueValue());
+            auto* b = dyn_cast<Instruction>(choice->getFalseValue());
+            if (!plain(a) || !plain(b) || !(opposite(a, b) || opposite(b, a)))
+                continue;
+            // Both operands must be stable, even the one the original
+            // select would ignore. Check before constructing any new use.
+            if (!checked && !stable(cmp, dom, inputs))
+                break;
+            checked = true;
+            bool keepB = dom.dominates(a, b);
+            auto* flip = SelectInst::Create(
+                choice->getCondition(), ConstantInt::get(choice->getType(), keepB),
+                ConstantInt::get(choice->getType(), !keepB), "", choice->getIterator());
+            auto* result =
+                BinaryOperator::CreateXor(keepB ? b : a, flip, "", choice->getIterator());
+            choice->replaceAllUsesWith(result);
+            choice->eraseFromParent();
+        }
+    }
+}
+
 // A guard may skip the later access. Never move the arithmetic or any memory
 // operation across it. Stop at joins, calls, lifetime changes and unverified
 // writes. The converted stores themselves are already ordered and checked.
@@ -388,8 +483,8 @@ std::optional<ConditionalAccess> checkConditionalAccess(llvm::BranchInst& branch
     return site;
 }
 
-void shareConditionalOffsets(llvm::ArrayRef<llvm::WeakVH> accesses, const llvm::DominatorTree& dom,
-                             const ConditionalInputs& inputs) {
+void simplifyConditionalAddresses(llvm::ArrayRef<llvm::WeakVH> accesses,
+                                  const llvm::DominatorTree& dom, const ConditionalInputs& inputs) {
     using namespace llvm;
     SmallVector<IndexedAccess> fields;
     SmallPtrSet<Instruction*, 8> converted;
@@ -402,6 +497,7 @@ void shareConditionalOffsets(llvm::ArrayRef<llvm::WeakVH> accesses, const llvm::
             converted.insert(op);
         }
     }
+    shortenProjections(fields, dom, inputs);
     if (fields.size() < 2)
         return;
 

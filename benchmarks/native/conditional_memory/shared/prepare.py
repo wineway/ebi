@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -11,6 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compare
 from compare import check, measure
 from time_pairs import verify
+
+
+def revision(label):
+    if not re.fullmatch("[0-9a-f]{40}", label):
+        raise argparse.ArgumentTypeError("expected a full lowercase Git object ID")
+    return label
 
 
 def marked(root, compiler, args):
@@ -65,7 +72,7 @@ def prepare(args):
             for key in ("rows", "input_hash", "answer_hash"):
                 check(len({entry[key] for entry in rows.values()}) == 1, (case, key))
 
-    current["source"]["baseline"] = "c50f0ce1a4edc9a4f9daae2a7cfb21202c1b866e"
+    current["source"]["baseline"] = args.baseline_commit
     current["source"]["preparer"] = measure.fingerprint(Path(__file__))
     current["roles"].append("baseline")
     current["tools"]["baseline"] = prior["tools"]["candidate"]
@@ -79,7 +86,10 @@ def prepare(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", required=True, help="no-gc compiler built from c50f0ce")
+    parser.add_argument("--baseline", required=True, help="baseline no-gc compiler")
+    parser.add_argument("--baseline-commit", type=revision,
+                        default="c50f0ce1a4edc9a4f9daae2a7cfb21202c1b866e",
+                        help="source label only, no checkout or verification")
     parser.add_argument("--ebi", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cxx", default="clang++-21")

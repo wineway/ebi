@@ -239,10 +239,15 @@ def modes(ebi, cxx, dis, profdata, runtime, root):
 
     for kind in ("thin", "full"):
         inputs = SRC.parent / "llvm_lto"
-        folder, body = built(kind, inputs / "shop.ebi", inputs / "rates.ebi", "--lto", kind)
+        folder, body = built(kind, inputs / "shop.ebi", inputs / "rates.ebi",
+                             SRC / "stereo.ebi", "--lto", kind)
         selected(body)
         prelink = run(dis, folder / "samples.lto.bc", "-o", "-")
         selected(function_ir(prelink, symbol))
+        stereo = run(dis, folder / "stereo.lto.bc", "-o", "-")
+        channel = function_ir(stereo, "ebi_6_stereo_read_6")
+        selected(channel)
+        check("xor i8 " in channel, channel)
         evaluate(folder / "samples.o")
         evaluate(*sorted(folder.glob("*.lto.obj")))
 

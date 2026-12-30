@@ -499,8 +499,8 @@ bool convertConditionalAccesses(llvm::Module& module, const ConditionalInputs& i
             }
         // Preserve the original SSA witnesses until every decision has
         // been checked. Nested conversions may erase an earlier access.
-        if (accesses.size() > 1)
-            shareConditionalOffsets(accesses, tree, inputs);
+        if (!accesses.empty())
+            simplifyConditionalAddresses(accesses, tree, inputs);
     }
     return changed;
 }

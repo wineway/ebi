@@ -6,6 +6,9 @@ unmarked inputs, explicitly selected accesses and independent C++ implementation
 [Results](results.md) include the cost of choosing poorly on predictable inputs.
 The [shared offset follow-up](shared/README.md) compares two explicitly marked
 versions and tracks both the table update and the effect on neighboring code.
+The [dependency study](schedule/README.md) measures how retaining one
+Boolean projection affects register use, code placement and the time
+remaining on the overwrite path.
 
 ## Reproduce
 
