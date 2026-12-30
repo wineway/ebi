@@ -230,6 +230,8 @@ bool Emitter::forwardTail(const RuntimeNode& node, const Definition& callee, std
         args.insert(args.begin(), runtimeContext);
     args.insert(args.begin(), out);
     auto* status = b.CreateCall(callee.function, args);
+    if (conditionalInputs)
+        noteMarkedCall(node, *status);
     // Finish the pointer lifetime check after every loop PHI has
     // received its backedges and before running the LLVM passes.
     tailEdges[current->function].push_back({callee.function, loc, status, operations.size()});

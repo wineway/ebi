@@ -1,9 +1,10 @@
+#include "continuation.hpp"
 #include "ebi/arrays.hpp"
 #include "ebi/contracts.hpp"
 #include "ebi/heap.hpp"
 #include "ebi/layout.hpp"
 #include "ebi/updates.hpp"
-#include "continuation.hpp"
+#include "if_conversion.hpp"
 #include "record_reuse_ir.hpp"
 #include "resource_specialization.hpp"
 #include "wait_callbacks.hpp"
@@ -78,9 +79,11 @@ Block* Emitter::block(std::string_view name) {
     return Block::Create(context, llvm::StringRef(name), current->function);
 }
 
-void Emitter::branch(V* condition, Block* failure) {
+void Emitter::branch(V* condition, Block* failure, const Value* subject) {
     auto* next = block("pass");
-    b.CreateCondBr(condition, next, failure);
+    auto* test = b.CreateCondBr(condition, next, failure);
+    if (conditionalInputs && subject)
+        decision(*test, *subject);
     b.SetInsertPoint(next);
 }
 
@@ -705,7 +708,8 @@ void Emitter::define(Definition& definition) {
         auto type = scalarDomain(arg);
         // A private working slot occupies argument zero. It supplies the
         // old fields at the original position in source evaluation order.
-        auto* data = definition.slotInput(inputs.size()) ? func->getArg(0) : func->getArg(n++);
+        bool fromSlot = definition.slotInput(inputs.size());
+        auto* data = fromSlot ? func->getArg(0) : func->getArg(n++);
         if (writableSlice(arg)) {
             auto* offset = func->getArg(n++);
             auto* length = func->getArg(n++);
@@ -743,6 +747,20 @@ void Emitter::define(Definition& definition) {
             require(valid, BadArgument);
         }
         inputs.push_back(unpack(type, data, length, fn.loc));
+        if (conditionalInputs) {
+            if (booleanType(type) && func->hasLocalLinkage() && !fn.exported && !fn.checkedExport)
+                booleanInputs.emplace(data, inputs.size() - 1);
+            // A scalar at the controlled boundary is supplied by the host.
+            // For private scalars the optimizer must also prove every caller.
+            if (definition.boundary && (booleanType(type) || simpleInt(type)) &&
+                data->getType()->isIntegerTy())
+                conditionalInputs->note(*data);
+            // Only the host and a separately verified writable parameter
+            // guarantee a complete initialized object at the call boundary.
+            if ((definition.boundary || fromSlot) &&
+                (flatIntegerRecord(type) || flatIntegerTuple(type)))
+                conditionalInputs->note(*data, llvm::cast<llvm::StructType>(storage(type, fn.loc)));
+        }
     }
     if (definition.boundary)
         validateInputs(inputs);
@@ -928,6 +946,8 @@ llvm::json::Object Emitter::generate(RecordReuseIR* trace, const RecordReusePlan
     for (const auto& read : resultReads)
         auditResultRead(read);
     finishLocalChoices();
+    if (conditionalInputs)
+        finishDecisions();
     llvm::json::Object reasons;
     for (const auto& [atom, number] : atoms)
         reasons[atom] = number;

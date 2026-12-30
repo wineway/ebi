@@ -50,6 +50,12 @@ ctest --preset clang -R '^(module_contracts|interface_encoding|llvm_module_contr
 
 The [initialization tests](initialization.py) check which handler sees a failed match. The [typed-cell host](heap_updates/cell_select_native.cpp) counts scrutinee loads, selected writes and releases. The [resumption host](llvm_catch/driver.cpp) checks the same failure before and after a message wait, including a second wait in the handler.
 
+## Conditional memory access
+
+[Marker tests](conditional_markers.py) compile otherwise identical [sources](conditional_memory/markers.ebi) with and without `ebi:unpredictable/1`. They compare the full IR before optimization apart from the authorization token, public signatures, ELF symbols and independently computed outputs. A private dispatcher also has mixed, rebound, public and indirect caller controls. Merged guards exercise partial and whole opt-ins, negation, short-circuit results and inlined arguments. The loop fixture compares the same private writer with and without a marked Boolean argument.
+
+[LLVM tests](conditional_access.cpp) check both the accepted shapes and rejection of unstable inputs, stale evidence, extra effects, invalid joins, partial initialization and incompatible accesses. [Linked tests](llvm_conditional_memory.py) follow actual host addresses and status values, check the profile, LTO and fixed contract paths, then replay submitted objects and reports. The [benchmark](../benchmarks/native/conditional_memory/README.md) separates the correctness smoke test from paired timing.
+
 ## Private record updates
 
 The [native record test](llvm_record_reuse.py) links the [C++ reference checks](record_reuse/verify.cpp) against objects built with `-O0`, `-O2`, `-O3` and `-O3 --no-inline`. The host tries all 65,536 pairs of byte inputs. The [six-field record](record_reuse/word.ebi) distinguishes reading only the latest version, keeping both versions and exchanging fields. Follow the [call arguments and stores](../docs/native-optimization.md#reusing-a-local-record) in LLVM IR and the object file with inlining disabled.

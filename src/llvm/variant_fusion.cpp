@@ -98,6 +98,12 @@ unsigned discriminants(const llvm::Function& fn) {
 
 llvm::json::Array fuseVariants(llvm::Module& module, llvm::FunctionAnalysisManager& analyses) {
     llvm::json::Array report;
+    // A string lookup on an instruction with unrelated metadata registers
+    // a new kind in the shared context. That changes replayed LTO bitcode.
+    llvm::SmallVector<llvm::StringRef> kinds;
+    module.getMDKindNames(kinds);
+    if (!llvm::is_contained(kinds, "ebi.variant"))
+        return report;
     for (auto& fn : module) {
         auto incoming = discriminants(fn);
         if (!incoming)

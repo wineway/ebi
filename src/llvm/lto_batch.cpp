@@ -1,6 +1,7 @@
 #include "lto_batch.hpp"
 
 #include "binding.hpp"
+#include "if_conversion.hpp"
 #include "integer_division.hpp"
 #include "lto_engine.hpp"
 #include "pgo_engine.hpp"
@@ -52,7 +53,7 @@ Exports collect(const RuntimeProgram& program, const TranslationUnits& units) {
             if (!fn.exported)
                 continue;
             auto name = symbol(source.name, fn.key);
-            auto* def = units.at(source.name)->getFunction(name);
+            auto* def = units.at(source.name).ir->getFunction(name);
             require(def && def->hasExternalLinkage() && !def->isDeclaration() &&
                         def->hasDefaultVisibility() &&
                         exports.emplace(name, Export{source.name, fn, *def}).second,
@@ -69,7 +70,8 @@ Exports collect(const RuntimeProgram& program, const TranslationUnits& units) {
 // report can neither introduce a selector nor authorize a machine variant.
 DispatchSymbols dispatchSymbols(const TranslationUnits& units) {
     DispatchSymbols result;
-    for (const auto& [owner, ir] : units) {
+    for (const auto& [owner, unit] : units) {
+        const auto* ir = unit.ir;
         const auto name = cpuSelectorName(owner);
         auto* query = ir->getFunction(name);
         if (!query)
@@ -258,11 +260,12 @@ llvm::json::Object emitLto(const RuntimeProgram& program, const TranslationUnits
         writeFile(staging / path, bytes);
     };
     for (const auto& [name, original] : units) {
-        auto module = llvm::CloneModule(*original);
+        ConditionalInputs copy;
+        auto module = original.inputs->clone(*original.ir, copy);
         auto candidates = separate(name, *module, exports);
         if (profile)
             profileModule(*module, name, *profile, records);
-        inputs[name] = ltoBitcode(*module, thin, level);
+        inputs[name] = ltoBitcode(*module, thin, level, copy);
         // Pre-link optimization can fold an entire branch. Record only
         // calls that actually survived into this module's bitcode.
         for (const auto& symbol : candidates) {

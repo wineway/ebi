@@ -93,7 +93,12 @@ add_test(NAME llvm_pgo COMMAND "${Python3_EXECUTABLE}" -B
 add_test(NAME llvm_dispatch_profile COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/llvm_dispatch_profile.py" "$<TARGET_FILE:ebi>" "${CMAKE_CXX_COMPILER}"
     "${EBI_OBJDUMP}" "${EBI_PROFDATA}" "${EBI_PROFILE_RUNTIME}" "${EBI_LLVM_DIS}")
-set_tests_properties(llvm_pgo llvm_dispatch_profile PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
+add_test(NAME llvm_conditional_memory COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/llvm_conditional_memory.py" "$<TARGET_FILE:ebi>"
+    "${EBI_BENCH_CLANG}" "${EBI_OBJDUMP}" "$<TARGET_FILE:test_llvm_probe>" "${EBI_LLVM_DIS}"
+    "${EBI_PROFDATA}" "${EBI_PROFILE_RUNTIME}")
+set_tests_properties(llvm_pgo llvm_dispatch_profile llvm_conditional_memory
+    PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 if(EBI_PROFILE_RUNTIME)
     set(cpu_profile_tools "${EBI_PROFDATA}" "${EBI_PROFILE_RUNTIME}")
     set(pgo_measure_command "${Python3_EXECUTABLE}" -B
@@ -123,6 +128,10 @@ add_test(NAME record_reuse_measurement COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/benchmarks/native/record_reuse/measure.py" --smoke
     --ebi "$<TARGET_FILE:ebi>" --cxx "${EBI_BENCH_CLANG}" --objdump "${EBI_OBJDUMP}")
 set_tests_properties(record_reuse_measurement PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
+add_test(NAME conditional_memory_measurement COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/benchmarks/native/conditional_memory/compare.py" --smoke
+    --ebi "$<TARGET_FILE:ebi>" --cxx "${EBI_BENCH_CLANG}" --objdump "${EBI_OBJDUMP}")
+set_tests_properties(conditional_memory_measurement PROPERTIES TIMEOUT 240 ENVIRONMENT "${compiler_env}")
 add_test(NAME cpu_measurement COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/benchmarks/native/dispatch.py" --smoke
     --ebi "$<TARGET_FILE:ebi>" --cxx "${CMAKE_CXX_COMPILER}" --objdump "${EBI_OBJDUMP}"

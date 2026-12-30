@@ -1,0 +1,49 @@
+-module(press).
+-export([run/4, batch/4]).
+
+%% Each channel occupies three disjoint ranges. Its id survives both
+%% alternatives and padding is never part of a field.
+-record(board, {left :: u16(), left_id :: u8(), r :: u32(),
+                right :: u16(), right_id :: u8(), s :: u32(),
+                a :: u64(), b :: u64()}).
+-layout(board, native).
+-record(sensor, {id :: u8(), n :: u16(), total :: u64(), count :: u32()}).
+-layout(sensor, native).
+
+-spec seed(#board{}) -> #board{}.
+seed(T) ->
+    #board{left_id=T#board.left_id, left=T#board.left,
+           right=T#board.right, right_id=T#board.right_id,
+           a=T#board.a, b=T#board.b, r=T#board.r, s=T#board.s}.
+
+-spec channel(boolean(), #board{}) -> #sensor{}.
+channel(false, T) ->
+    #sensor{id=T#board.right_id, n=T#board.right, total=T#board.b, count=T#board.s};
+channel(true, T) ->
+    #sensor{id=T#board.left_id, n=T#board.left, total=T#board.a, count=T#board.r}.
+
+-spec commit(#sensor{}, boolean(), #board{}) -> #board{}.
+commit(S, false, T) ->
+    T#board{right_id=S#sensor.id, right=S#sensor.n, b=S#sensor.total, s=S#sensor.count};
+commit(S, true, T) ->
+    T#board{left_id=S#sensor.id, left=S#sensor.n, a=S#sensor.total, r=S#sensor.count}.
+
+-spec revise(u8(), #board{}, u16(), u64()) -> #board{}.
+revise(Code, T, K, R) ->
+    Left = (Code band 1) =:= 1,
+    P = channel(Left, T),
+    Q = case (Code band 2) =:= 2 of
+        true -> P#sensor{n=K, total=R, count=Code};
+        false -> P#sensor{n=K bxor 65535, total=R bxor 255, count=Code bxor 255}
+    end,
+    commit(Q, ebi:unpredictable(Left), T).
+
+-spec run(u8(), #board{}, u16(), u64()) -> #board{}.
+run(Code, T, K, R) ->
+    B = seed(T),
+    Y = revise(Code, B, K, R),
+    Y.
+
+-spec batch(u32(), #board{}, u16(), u64()) -> #board{}.
+batch(0, T, _, _) -> T;
+batch(N, T, K, R) -> batch(N-1, revise(N band 3, T, K, R), K, R).

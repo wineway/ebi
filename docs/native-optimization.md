@@ -123,6 +123,38 @@ For a retained machine loop, `instruction_bound` charges the entire decoded body
 
 The [fixed-capacity benchmark](../benchmarks/native/record_reuse/README.md) compares Ebi builds with the [C++ implementation](../benchmarks/native/record_reuse/reference.cpp) using one update per call with inlining disabled and eight per batch with optimization enabled. It checks complete tables, including the previous version when requested. The [paired measurements](../benchmarks/native/record_reuse/pairs.py) separate overwrites, mixed insertions, cross-group hits, full-table failures and retained versions.
 
+## Marking a conditional read or write
+
+Use [`ebi:unpredictable/1`](../spec/10-library.md#unpredictable) on the Boolean test whose outcomes are hard to predict. For example, [`sample/2`](../tests/conditional_memory/samples.ebi) checks the length of a slice before it chooses a channel.
+
+```erlang
+case ebi:unpredictable(Left) of
+    true -> {ok, V} = ebi_slice:at(A, 1), V;
+    false -> {ok, V} = ebi_slice:at(A, 4), V
+end
+```
+
+The marked expression has the same type, value, effects and failure behavior as `Left`. The compiler evaluates it once. You can also mark an `if` test or a clause guard. A false guard may lead to another clause. An exception in the guard still propagates. A marker on a separate use of `Left` does not authorize this choice.
+
+For a combined test, mark the whole expression, as in `if ebi:unpredictable(G andalso F) -> ...`. The guard sequence `if ebi:unpredictable(G), F -> ...` marks only `G`. If LLVM combines the latter two checks into one branch, Ebi leaves the combined choice alone. The compiler checks the surviving predicate independently of the branch annotation, including the actual Boolean used by an inlined private dispatcher.
+
+In [`press.ebi`](../tests/conditional_memory/press.ebi), `commit(Q, ebi:unpredictable(Left), T)` passes an ordinary Boolean to `commit/3`. The caller and callee signatures stay unchanged. The compiler must resolve the same private parameter at every call in the module, and each argument in that position must be explicitly marked. An unmarked call, an escaped reference, a public entry or a new binding can prevent propagation. The marker creates no wrapper, extra argument or runtime call.
+
+```sh
+build/no-gc/ebi build tests/conditional_memory/samples.ebi -O3 --emit-llvm -o build/channels
+grep -nE 'unpredictable|select i1|load i32,' build/channels/samples{.before,}.ll
+```
+
+Compare the two reads in the original LLVM IR with the selected offset and one load in the optimized `sample/2`. A short slice still follows its own path without reading anything. Use `--no-inline` to see which pairs depend on inlining. [`late.ebi`](../tests/conditional_memory/late.ebi) puts the two reads in separate helpers. The marker leaves inlining decisions to the normal pipeline.
+
+At `-O2` or `-O3`, Ebi examines residual branches after ordinary LLVM optimization. A mark opts into [conditional address selection](../spec/11-runtime-interop.md#conditional-memory-access) when the target proves that the two paths match. Ordinary LLVM optimization still runs on unmarked code. The marker makes no promise about the final machine instructions. A roughly even split can still be easy to predict, for instance when the outcomes alternate. Check the [paired measurements](../benchmarks/native/conditional_memory/README.md) on representative inputs before using it.
+
+The target can replace one pair of integer reads or two matching sequences of integer stores. The latter need the same values in the same order on both paths. Each operation retains its width, alignment and original address. Ebi can use existing pointers or select one byte offset before computing the address. An unproved lifetime, an extra effect or an additional guard within one arm leaves the branch in place. Guards above the choice still run first.
+
+A build with this transformation enabled independently regenerates the requested artifacts before publication. The ABI check alone cannot establish which source decision authorized a selected access. Builds already subject to independent replay use that same check. This extra compilation step can be noticeable on small ordinary functions, as the [build measurements](../benchmarks/native/conditional_memory/results.md#build-cost) show.
+
+The current proof covers an ordinary host entry and its supported private calls. Programs requiring a runtime context, including process stacks and mailbox operations, use a different calling convention throughout the program. Those paths retain ordinary lowering. A fixed host contract protects the entry and its checked call closure. Other functions in the same module can still use the optimization. A profile cannot supply the opt-in or veto a matched choice based on its frequency. Training counters, guards, calls and cleanup operations still require their own effects and ordering.
+
 ## CPU selection for integer reductions
 
 ```sh

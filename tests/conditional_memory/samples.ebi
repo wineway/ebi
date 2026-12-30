@@ -1,0 +1,58 @@
+-module(samples).
+-export([sample/2, reverse/2, first/2, paired/3, ratio/3, finish/4]).
+
+%% Both channels share a length guard. A short frame contributes a third
+%% incoming value and must reach the result without touching the slice.
+-spec sample(boolean(), slice(u32())) -> u32().
+sample(Left, A) ->
+    case ebi_slice:length(A) > 4 of
+        true ->
+            case ebi:unpredictable(Left) of
+                true -> {ok, V} = ebi_slice:at(A, 1), V;
+                false -> {ok, V} = ebi_slice:at(A, 4), V
+            end;
+        false -> case Left of true -> 0; false -> 1 end
+    end.
+
+%% Different widths and opposite address order.
+-spec reverse(boolean(), slice(u16())) -> u16().
+reverse(Left, A) ->
+    case ebi_slice:length(A) > 5 of
+        true ->
+            case ebi:unpredictable(Left) of
+                true -> {ok, V} = ebi_slice:at(A, 5), V;
+                false -> {ok, V} = ebi_slice:at(A, 2), V
+            end;
+        false -> case Left of true -> 0; false -> 1 end
+    end.
+
+-spec first(boolean(), slice(u64())) -> u64().
+first(Left, A) ->
+    case ebi_slice:length(A) > 11 of
+        true ->
+            case ebi:unpredictable(Left) of
+                true -> {ok, V} = ebi_slice:at(A, 0), V;
+                false -> {ok, V} = ebi_slice:at(A, 11), V
+            end;
+        false -> 0
+    end.
+
+%% The sources may overlap. Only the selected index must be in bounds.
+-spec paired(boolean(), slice(u32()), slice(u32())) -> u32().
+paired(true, A, _) -> {ok, V} = ebi_slice:at(A, 1), V;
+paired(false, _, B) -> {ok, V} = ebi_slice:at(B, 4), V.
+
+%% A failed match precedes the division. The right branch never divides.
+-spec ratio(boolean(), slice(u32()), u32()) -> u32().
+ratio(true, A, D) -> {ok, V} = ebi_slice:at(A, 1), V div D;
+ratio(false, A, _) -> {ok, V} = ebi_slice:at(A, 4), V.
+
+-spec finish(boolean(), slice(u32()), u32(), u8()) -> u32().
+finish(Left, A, D, Keep) ->
+    try ratio(Left, A, D)
+    after
+        case Keep of
+            0 -> erlang:error(badarg);
+            _ -> ok
+        end
+    end.

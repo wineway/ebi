@@ -1,0 +1,98 @@
+-module(markers).
+-export([via_if/2, via_guard/2, propagated/2, second/2, alias/2,
+         checked/2, fail/2, cleanup/2, twins/3, literal/0]).
+
+-type decision() :: boolean().
+-type choice() :: true | false.
+
+-spec via_if(boolean(), slice(u32())) -> u32().
+via_if(B, A) ->
+    case ebi_slice:length(A) > 4 of
+        true -> if ebi:unpredictable(B) -> {ok, X} = ebi_slice:at(A, 1), X;
+                   true -> {ok, X} = ebi_slice:at(A, 4), X
+                end;
+        false -> case B of true -> 0; false -> 1 end
+    end.
+
+-spec via_guard(decision(), slice(u32())) -> u32().
+via_guard(B, A) ->
+    case ebi_slice:length(A) > 4 of
+        true when ebi:unpredictable(B) -> {ok, X} = ebi_slice:at(A, 1), X;
+        true -> {ok, X} = ebi_slice:at(A, 4), X;
+        false -> case B of true -> 0; false -> 1 end
+    end.
+
+-spec private(choice(), slice(u32())) -> u32().
+private(B, A) ->
+    case ebi_slice:length(A) > 4 of
+        true -> case B of
+                    true -> {ok, X} = ebi_slice:at(A, 1), X;
+                    false -> {ok, X} = ebi_slice:at(A, 4), X
+                end;
+        false -> case B of true -> 0; false -> 1 end
+    end.
+
+-spec propagated(boolean(), slice(u32())) -> u32().
+propagated(B, A) -> private(ebi:unpredictable(B), A).
+
+%% Both callers need to mark the dispatcher's first parameter.
+-spec second(boolean(), slice(u32())) -> u32().
+second(B, A) -> private(ebi:unpredictable(B), A).
+
+%% Selecting a previous use must never select the unrelated test of R.
+-spec alias(boolean(), slice(u32())) -> u32().
+alias(B, A) ->
+    R = ebi:unpredictable(B),
+    case ebi_slice:length(A) > 4 of
+        true -> case R of
+                    true -> {ok, X} = ebi_slice:at(A, 1), X;
+                    false -> {ok, X} = ebi_slice:at(A, 4), X
+                end;
+        false -> case B of true -> 0; false -> 1 end
+    end.
+
+%% The direct call may fail before the condition is available.
+-spec decide(u32()) -> boolean().
+decide(D) -> (1 div D) =:= 0.
+
+-spec checked(u32(), u32()) -> u32().
+checked(D, V) ->
+    case ebi:unpredictable(decide(D)) of
+        true -> 7;
+        false -> V div D
+    end.
+
+%% A false guard continues. Division by zero still raises badarith.
+-spec fail(u32(), u32()) -> u32().
+fail(D, V) -> if ebi:unpredictable((1 div D) =:= 0) -> 7; true -> V end.
+
+-spec literal() -> true.
+literal() -> ebi:unpredictable(true).
+
+%% A failing cleanup can replace a failure from the marked guard.
+-spec cleanup(u32(), u8()) -> u32().
+cleanup(D, Keep) ->
+    try
+        if ebi:unpredictable((1 div D) =:= 0) -> 7; true -> 11 end
+    after
+        case Keep of 0 -> erlang:error(badarg); _ -> ok end
+    end.
+
+%% Two decisions use the same value, load the same fields and share
+%% the same successor. Only one of the two uses has been selected.
+-spec twins(boolean(), boolean(), slice(u32())) -> u32().
+twins(G, B, A) ->
+    case ebi_slice:length(A) > 4 of
+        true ->
+            case G of
+                true -> case ebi:unpredictable(B) of
+                            true -> {ok, X} = ebi_slice:at(A, 1), X;
+                            false -> {ok, X} = ebi_slice:at(A, 4), X
+                        end;
+                false -> case B of
+                             true -> {ok, X} = ebi_slice:at(A, 1), X;
+                             false -> {ok, X} = ebi_slice:at(A, 4), X
+                         end
+            end;
+        false -> case B of true -> 0; false -> 1 end
+    end.

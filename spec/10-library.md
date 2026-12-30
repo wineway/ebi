@@ -157,6 +157,23 @@ encode_binary(Data) ->
 - When the read returns normally, `preview/1` explicitly releases the buffer once, even if the result is an error. If the read raises an exception, an implicit destructor cleans up. Omitting the explicit release also permits cleanup at scope exit. The source must stay live until the read finishes.
 - After freezing, `encode_binary/1` exposes only ordinary data. Account separately for the outer result wrapper and any copying. An external host can obtain results only through public entry points and cannot obtain the resource from `encode/1` directly. When the native entry point's return descriptor specifies `release = ebi_rt_v1_release_binary`, the host calls that release function once after its last use of the snapshot. The host must never treat the snapshot as a buffer handle.
 
+<a id="unpredictable"></a>
+
+## Marking a hard-to-predict decision
+
+`ebi:unpredictable(Condition)` accepts one `boolean()` expression and returns the same value. It tells the compiler that the developer expects this decision to be hard to predict. A regularly alternating sequence can be evenly split and still predictable. The marker makes no claim about the relative frequency of `true` and `false`.
+
+```erlang
+case ebi:unpredictable(IsLeft) of
+    true -> read_left(Data);
+    false -> read_right(Data)
+end
+```
+
+Use the marker directly on a `case` subject, an `if` or clause guard test, or an actual Boolean argument to a private dispatcher in the same module. Passing `ebi:unpredictable(IsLeft)` to a function leaves its signature, parameter positions and calling convention unchanged. Only when every incoming argument for that parameter is explicitly marked and the compiler can trace that exact parameter to the decision can the dispatcher use the opt-in. A marker on one use does not select a different test of the same expression.
+
+The marker does not permit new guard operations, speculation or additional memory accesses. It requests [conditional address selection](11-runtime-interop.md#conditional-memory-access) wherever the compiler can prove that transformation legal. It does not guarantee branchless machine code.
+
 ## Arrays, slices, and tuples
 
 | Operation | Checkable contract |

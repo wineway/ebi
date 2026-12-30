@@ -260,6 +260,8 @@ Ty Checker::domain(const Clauses& cs,size_t i) {
 
 void Checker::bind(const Node& pat,Ty t,Env& env,bool& linear,bool erased,Origin origin,
                    bool scoped,const Node& source) {
+    if (pat->unpredictable)
+        fail(pat->loc,"ebi:unpredictable/1 requires an expression, not a pattern");
     auto& xs=pat->args;
     pat->origin=origin;
     Ty original;

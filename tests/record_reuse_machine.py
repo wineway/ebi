@@ -1,4 +1,4 @@
-"""Observe executed load and store addresses in the Linux x86-64 record fixtures."""
+"""Observe executed load and store addresses in linked Linux x86-64 fixtures."""
 
 from dataclasses import dataclass, field
 import json
@@ -15,10 +15,33 @@ SIZES = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "xmmword": 16}
 SENTINEL = 0xa5a5a5a5a5a5a5a5
 
 
+def public_calls(objdump, obj, code):
+    """Bind unresolved calls to exported fixture definitions by ELF relocation."""
+    pending = bytes.fromhex("e8 00 00 00 00")
+    if not any(raw == pending for ops in code.values() for raw, _, _ in ops):
+        return {}
+    table = command(objdump, "-rt", obj).stdout
+    starts = {name: int(pc, 16) for pc, name in re.findall(
+        r"^([\da-f]+)\s+\w+\s+F\s+\.text\s+\w+\s+(\S+)$", table, re.M)}
+    text = table.split("RELOCATION RECORDS FOR [.text]:")[1].split("\n\n")[0]
+    targets = {int(offset, 16): target for offset, target in re.findall(
+        r"^([\da-f]+)\s+R_X86_64_PLT32\s+(\w+)-0x4$", text, re.M)}
+    calls = {}
+    for name, ops in code.items():
+        offset = 0
+        for raw, op, _ in ops:
+            if raw == pending:
+                check(op == "call", (name, offset, op))
+                calls[name, offset] = targets[starts[name] + offset + 1]
+            offset += len(raw)
+    return calls
+
+
 def linked(objdump, image, objects, *, exports=None):
-    # Resolve the PC-relative constant-pool displacements in the linked image.
-    # All direct calls have local targets and keep the same displacement.
+    # Check linked instruction bytes, resolving only declared calls and
+    # PC-relative constant-pool displacements.
     bodies = {}
+    calls = {}
     for obj in objects:
         code, public = disassemble(objdump, obj)
         if exports is not None and obj in exports:
@@ -28,6 +51,7 @@ def linked(objdump, image, objects, *, exports=None):
             expected = {e["symbol"] for e in abi["entries"] if e["visibility"] == "external"}
         check(public == expected, (obj, public))
         check(bodies.keys().isdisjoint(code), obj)
+        calls.update(public_calls(objdump, obj, code))
         bodies.update(code)
     dump = command(objdump, "-d", "--disassemble-symbols=" + ",".join(bodies), image).stdout
     starts = {name: int(pc, 16) for pc, name in re.findall(r"^([\da-f]+) <(.+)>:$", dump, re.M)}
@@ -38,6 +62,10 @@ def linked(objdump, image, objects, *, exports=None):
         pc = starts[name]
         for raw, op, args in ops:
             args = args.partition("#")[0].rstrip()
+            if target := calls.get((name, pc - starts[name])):
+                displacement = starts[target] - (pc + len(raw))
+                raw = raw[:1] + displacement.to_bytes(4, "little", signed=True)
+                args = f"{starts[target]:#x} <{target}>"
             if "[rip]" in args:
                 check(raw[-4:] == bytes(4) and actual[pc][:-4] == raw[:-4], (name, op, args))
                 offset = int.from_bytes(actual[pc][-4:], "little", signed=True)
@@ -60,9 +88,9 @@ def accesses(op, args, regs):
     if op in ("ret", "pop"):
         return ((False, regs["rsp"], 8),)
     if "[" not in args:
-        check(op in ("add", "and", "cmp", "dec", "imul", "inc", "mov", "movabs", "movzx",
+        check(op in ("add", "and", "cmp", "dec", "div", "imul", "inc", "mov", "movabs", "movzx",
                      "movd", "movq", "pshufd", "neg", "not",
-                     "or", "sar", "shl", "shr", "sub", "test", "xor", "xorps")
+                     "or", "sar", "sbb", "shl", "shr", "sub", "test", "xor", "xorps")
               or op.startswith(("j", "cmov", "set")), (op, args))
         return ()
     operand = re.search(r"(\w+) ptr \[([^]]+)\]", args)

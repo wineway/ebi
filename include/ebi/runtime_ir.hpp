@@ -38,6 +38,7 @@ struct RuntimeExpr {
     unsigned valueId{}, binding{};
     std::optional<TargetFunction> target;
     bool tail{}, mayThrow{}, maySuspend{}, fullExpression{};
+    bool unpredictable{};
     std::vector<unsigned> captures;
     std::vector<BindingMerge> merges;
     // Only the explicitly marked allocation, never a nested operand.

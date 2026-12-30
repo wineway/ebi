@@ -1,6 +1,7 @@
 #include "lto_engine.hpp"
 
 #include "ebi/source.hpp"
+#include "if_conversion.hpp"
 
 #include <llvm/Analysis/ModuleSummaryAnalysis.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -60,7 +61,8 @@ void verify(const llvm::Module& module) {
 }
 } // namespace
 
-std::string ltoBitcode(llvm::Module& module, bool thin, unsigned level) {
+std::string ltoBitcode(llvm::Module& module, bool thin, unsigned level,
+                       ConditionalInputs& inputs) {
     auto cg = initializeTarget(level);
     if (module.getTargetTriple().str() != triple)
         reject("expected Linux x86-64 bitcode");
@@ -92,8 +94,12 @@ std::string ltoBitcode(llvm::Module& module, bool thin, unsigned level) {
     auto opt = level == 3 ? llvm::OptimizationLevel::O3 : llvm::OptimizationLevel::O2;
     auto prelink = thin ? passes.buildThinLTOPreLinkDefaultPipeline(opt)
                         : passes.buildLTOPreLinkDefaultPipeline(opt);
-    prelink.run(module, modules);
+    inputs.optimize(module, [&] { prelink.run(module, modules); });
     verify(module);
+    if (convertConditionalAccesses(module, inputs)) {
+        modules.invalidate(module, llvm::PreservedAnalyses::none());
+        verify(module);
+    }
 
     // Build the summary after pre-link optimization, so imports and the
     // module hash describe exactly the definitions written to bitcode.

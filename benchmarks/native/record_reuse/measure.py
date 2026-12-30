@@ -107,7 +107,13 @@ def contract(folder, role):
     return entries
 
 
-def build(args, directory, tools):
+def program():
+    live = (FIXTURES / "live.ebi").read_text()
+    helpers = live[live.index("-record(group,"):live.index("-spec empty()")].rstrip()
+    return (HERE / "reuse.ebi.in").read_text().replace("%% TABLE_HELPERS", helpers)
+
+
+def build(args, directory, tools, *, text=None):
     commands = []
 
     def run(*cmd):
@@ -115,10 +121,8 @@ def build(args, directory, tools):
         commands.append(meta)
         return stdout
 
-    live = (FIXTURES / "live.ebi").read_text()
-    helpers = live[live.index("-record(group,"):live.index("-spec empty()")].rstrip()
     source = directory / "reuse.ebi"
-    source.write_text((HERE / "reuse.ebi.in").read_text().replace("%% TABLE_HELPERS", helpers))
+    source.write_text(program() if text is None else text)
     cxx = tools["cxx"]
     for name in ("host", "trace"):
         run(cxx, *FLAGS, "-I", FIXTURES, "-c", HERE / f"{name}.cpp", "-o", directory / f"{name}.o")

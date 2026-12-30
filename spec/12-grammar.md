@@ -77,6 +77,7 @@ Mode           ::= "borrow" | "borrow_mut" | "unique" | "local" | "once"
 | Position | Interpretation |
 |---|---|
 | `M(A)` and `ebi:app(M, A)` in a type | For a unary constructor parameter, both forms produce the same application. See [Generics](03-generics.md) |
+| `ebi:unpredictable(Condition)` in an expression | A qualified call to the [Boolean decision marker](10-library.md#unpredictable). It has one expression argument and introduces no keyword or pattern form |
 | `M(A)` in an expression | Calls a function value. Account for its actual evaluation and effects |
 | `option(T)` and `ebi:app(option, T)` | The first looks up a type. The second gives priority to a function of the same name and arity. If that function exists and fails checking, report the error immediately |
 | `ebi:app(payload, K)` | Interpret `K` as a value index according to the declaration of `payload/1`. See [Dependent types](08-dependent-types.md) |

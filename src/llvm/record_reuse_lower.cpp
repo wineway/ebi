@@ -102,6 +102,8 @@ bool Emitter::forwardRecord(const RuntimeNode& node, const Definition& callee,
     reportOperation(node, false);
     tailEdges[current->function].push_back({target, node->loc});
     auto* status = b.CreateCall(target, args);
+    if (conditionalInputs)
+        noteMarkedCall(node, *status);
     status->setTailCallKind(llvm::CallInst::TCK_NoTail);
     if (recordTrace)
         recordTrace->noteCall(current->source, *node, *status);

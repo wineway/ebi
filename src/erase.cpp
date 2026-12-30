@@ -166,6 +166,7 @@ class Lowering {
         auto out = std::make_shared<RuntimeExpr>(x->op, x->loc, x->text);
         out->module = x->module;
         out->fullExpression = full;
+        out->unpredictable = x->unpredictable;
         out->type = x->type ? layoutType(erasedType(x->type), LayoutView::Runtime) : Ty{};
         out->valueId = x->valueId;
         out->binding = x->binding;

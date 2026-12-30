@@ -77,6 +77,8 @@ struct Expr {
     // Computed constants (e.g. a layout query) also use Op::Int. Only a
     // literal written in source can take a type from a comparison.
     bool numericLiteral{};
+    // An opt-in on this use of a Boolean expression, never a second operation.
+    bool unpredictable{};
     // Keep the expected domain when a record field or generated callback
     // moves out of the expression that originally supplied the context.
     Ty sourceConstraint, layoutQuery;

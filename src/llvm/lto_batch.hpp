@@ -4,7 +4,11 @@
 
 namespace ebi::aot {
 struct ProfileInput;
-using TranslationUnits = std::map<std::string, const llvm::Module*>;
+struct TranslationUnit {
+    const llvm::Module* ir;
+    const ConditionalInputs* inputs;
+};
+using TranslationUnits = std::map<std::string, TranslationUnit>;
 
 // Build a second set of link inputs from the original lowering. The regular
 // objects can still be linked independently and retain their private copies.

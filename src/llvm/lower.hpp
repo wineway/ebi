@@ -48,6 +48,7 @@ struct HostInteger {
 };
 HostInteger hostInteger(std::string_view selection);
 struct RecordReuseResult;
+class ConditionalInputs;
 struct LoweringOptions {
     bool layout{true};
     bool normalize{true};
@@ -56,6 +57,7 @@ struct LoweringOptions {
     std::optional<CpuLimit> dispatch;
     bool separateUnits{};
     RecordReuseResult* recordReuse{};
+    ConditionalInputs* conditionalInputs{};
 };
 bool auditCells(const RuntimeProgram& program, const llvm::Module& ir, bool optimized,
                 const LoweringOptions& options = {});

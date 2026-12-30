@@ -771,7 +771,7 @@ class Parser {
         if (!sequence) value.emplace(choices, Kind::Value, peek().loc, pos);
         auto x = primary();
         for (;;) {
-            if (is(":") && isAtom(1) && is("(",2) &&
+            if (!x->unpredictable && is(":") && isAtom(1) && is("(",2) &&
                 (x->op == Op::Atom || x->op == Op::Var)) {
                 take();
                 auto id = take();
@@ -783,11 +783,20 @@ class Parser {
                 auto remote = node(Op::Call,x->loc,id.text,exprList(")"));
                 remote->module = x->text;
                 remote->moduleVariable = x->op==Op::Var;
-                x = !remote->moduleVariable && placementName(remote->module,remote->text)
-                    ? placement(remote) : remote;
+                if (!remote->moduleVariable && remote->module=="ebi" &&
+                    remote->text=="unpredictable") {
+                    if (remote->args.size()!=1)
+                        fail(remote->loc,"expected ebi:unpredictable/1");
+                    // Keep the original term and all of its ordinary checking,
+                    // refinement, control-flow and evaluation obligations.
+                    x=remote->args.front();
+                    x->unpredictable=true;
+                } else
+                    x = !remote->moduleVariable && placementName(remote->module,remote->text)
+                        ? placement(remote) : remote;
             } else if (eat("(")) {
                 auto args = exprList(")");
-                if (x->op == Op::Atom)
+                if (x->op == Op::Atom && !x->unpredictable)
                     x = node(Op::Call,x->loc,x->text,args);
                 else {
                     args.insert(args.begin(),x);

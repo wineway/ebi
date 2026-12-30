@@ -1483,6 +1483,7 @@ Ty Checker::infer(const Node& e,Env& env,Ty hint) {
     // the original field domains, including any fields with their own mode.
     if (e->stack) e->type=ty(K::Name,"local",{e->type},"ebi",*e->stack);
     if (e->sourceConstraint) require(e,e->type,e->sourceConstraint,env);
+    if (e->unpredictable) require(e,e->type,boolean(),env);
     return e->type;
 }
 Ty Checker::inferNode(const Node& e,Env& env,Ty hint) {

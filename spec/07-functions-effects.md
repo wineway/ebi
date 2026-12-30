@@ -78,6 +78,10 @@ The internal representation `Comp[ε,T]` describes ordered evaluation and possib
 
 Track owners, borrows, temporaries, handoffs, and cleanup separately for each exit. All five `ebi_heap` operations contribute `resource`. Implicit destruction contributes `drop` separately. A read-only `load` depends on the current contents, so a prior read cannot be reused after a write. Even if allocation ultimately fails or the result is ignored, preserve evaluation of the initializer and all calls, sends, exceptions, and resource effects reached during execution.
 
+The built-in [`ebi:unpredictable/1`](10-library.md#unpredictable) marks a use of a Boolean decision. Type-check its argument in its original context, including all guard restrictions. Evaluate the argument once, retaining its exact result, refinements, effects, failures and cleanup obligations. The marker has no additional evaluation step, call edge, allocation or suspension. An erroneous prediction cannot change behavior.
+
+A target that [selects an address for a conditional access](11-runtime-interop.md#conditional-memory-access) must use the original decision and preserve exactly the accesses of the chosen path. It may neither repeat the condition nor evaluate a potentially failing operation on the other path. Keep permission checks, the first failure and cleanup in their original order. This ordering also applies when an early normalization shares a checked access between two continuations.
+
 ## Checking callback and enclosing permissions separately
 
 ```erlang

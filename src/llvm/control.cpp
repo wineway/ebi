@@ -143,14 +143,15 @@ std::map<unsigned, size_t> knownStatuses(const RuntimeClauses& rows, const Env& 
 }
 } // namespace
 
-void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure) {
+void Emitter::pattern(const RuntimeNode& pat, const Value& value, Env& env, Block* failure,
+                      bool direct) {
     auto check = [&](V* matched) {
         // The only alternative is the implicit clause error. Do not
         // prune a later checked row that can contain audited operations.
         if (matchingOnlyClause && matched == b.getTrue())
             return;
         if (failure)
-            branch(matched, failure);
+            branch(matched, failure, direct && pat->op == Op::Atom ? &value : nullptr);
         else
             require(matched, NoMatch);
     };
@@ -303,7 +304,7 @@ void Emitter::guards(const RuntimeClause& clause, Env& env, Block* failure) {
                 break;
             if (result->kind != Value::Bool)
                 reject(test->loc, "expected a boolean guard");
-            branch(result->data, next);
+            branch(result->data, next, &*result);
         }
         if (!b.GetInsertBlock()->getTerminator())
             b.CreateBr(matched);
@@ -350,7 +351,7 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
                     pattern(clause.patterns.front()->args[i], fields[i], local, failure);
             }
             for (size_t i = keyed ? 1 : 0; i < inputs.size(); ++i)
-                pattern(clause.patterns[i], inputs[i], local, failure);
+                pattern(clause.patterns[i], inputs[i], local, failure, true);
         }
         guards(clause, local, failure);
         emit(index, local);
@@ -367,7 +368,7 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
         size_t yes = literal(0, "true") ? 0 : 1;
         if (literal(yes, "true") && literal(1 - yes, "false")) {
             auto* no = block("bool.false");
-            branch(column->data, no);
+            branch(column->data, no, column);
             row(yes, true, nullptr);
             b.SetInsertPoint(no);
             row(1 - yes, true, nullptr);
@@ -470,6 +471,8 @@ void Emitter::dispatchClauses(const RuntimeClauses& choices, const Values& input
             }
             auto width = std::max(signedBits, unsignedBits + (signedBits != 0));
             auto* test = b.CreateSwitch(extend(*column, width), next, keys.size());
+            if (conditionalInputs && !tuple)
+                decision(*test, *column);
             std::vector<Block*> entries(keys.size()), failures(keys.size(), next);
             std::map<llvm::ConstantInt*, size_t> last;
             for (size_t j = 0; j < keys.size(); ++j) {
@@ -619,6 +622,8 @@ Emitter::arguments(const RuntimeNode& node, const Definition& callee, Env& env, 
             values.push_back(slot);
         } else {
             values.push_back(pack(value, type, x->loc));
+            if (conditionalInputs && x->unpredictable && value.kind == Value::Bool)
+                markedOperands[x.get()] = values.back();
         }
     }
     // An older callee can assume its complete buffer arguments are readable.
@@ -758,6 +763,8 @@ std::optional<Value> Emitter::directCall(const RuntimeNode& node, const Definiti
         args.insert(args.begin(), runtimeContext);
     args.insert(args.begin(), dest);
     auto* status = b.CreateCall(targetFn, args);
+    if (conditionalInputs)
+        noteMarkedCall(node, *status);
     if (targetFn != callee.function)
         status->setTailCallKind(llvm::CallInst::TCK_NoTail);
     if (recordTrace)
@@ -933,6 +940,8 @@ Normal Emitter::expression(const RuntimeNode& node, Env& env, bool resultUsed) {
         refineValue(*value, node->type, node->loc);
     if (value && !value->logical)
         value->logical = node->type;
+    if (conditionalInputs && value && value->kind == Value::Bool)
+        value->decisionUse = node.get();
     return value;
 }
 

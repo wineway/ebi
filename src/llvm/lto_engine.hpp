@@ -8,8 +8,10 @@ class Module;
 }
 
 namespace ebi::aot {
+class ConditionalInputs;
 // Run the pre-link pipeline on a private copy of the batch member.
-std::string ltoBitcode(llvm::Module& module, bool thin, unsigned level);
+std::string ltoBitcode(llvm::Module& module, bool thin, unsigned level,
+                       ConditionalInputs& inputs);
 
 // Module names identify both the independent bitcode inputs and the
 // corresponding ThinLTO outputs. Full LTO has a single object at entry.

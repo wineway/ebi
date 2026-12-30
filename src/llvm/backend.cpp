@@ -1,10 +1,12 @@
 #include "binding.hpp"
 #include "ebi/contracts.hpp"
 #include "entry_contracts.hpp"
+#include "if_conversion.hpp"
 #include "lower.hpp"
 #include "lto_batch.hpp"
 #include "pgo_engine.hpp"
 #include "record_reuse.hpp"
+#include "runtime_visit.hpp"
 #include "stack_contracts.hpp"
 #include "stack_variants.hpp"
 #ifdef EBI_NATIVE_BINDINGS
@@ -40,6 +42,7 @@ struct PreparedModule {
     std::unique_ptr<llvm::LLVMContext> context;
     std::unique_ptr<llvm::Module> ir;
     llvm::json::Object report;
+    ConditionalInputs inputs;
 };
 
 struct RecordTrial {
@@ -53,7 +56,7 @@ struct Plan final : TargetPlan {
     LoweringOptions lowering;
     std::optional<HostInteger> host;
     bool ir{}, assembly{}, layout{}, allocation{}, optimization{}, versionLoops{true}, stack{}, cells{};
-    bool standalone{};
+    bool standalone{}, conditional{};
     std::optional<Loc> handoff;
     EntryClosures fixedEntries;
     std::optional<RecordTrial> recordTrial;
@@ -562,6 +565,14 @@ public:
                                link == options.nativeOptions.end();
         if (fixedHost)
             plan->fixedEntries = fixedEntryClosures(program);
+        // A process stack or another context requirement changes the ABI
+        // of every entry. The input proof covers the ordinary host ABI.
+        if (plan->level >= 2 && !needsContext(program))
+            for (const auto& unit : program.modules)
+                for (const auto& fn : unit.functions)
+                    visitTerms(fn.clauses, [&](const RuntimeNode& node) {
+                        plan->conditional |= node->unpredictable;
+                    });
         const bool recordHost = tryRecords && fixedHost && !plan->host &&
                                 plan->fixedEntries.empty() && program.modules.size() == 1 &&
                                 plan->level >= 2 && hasRecordUpdates(program.modules.front());
@@ -670,6 +681,9 @@ public:
             ir->setDataLayout(machine->createDataLayout());
             RecordReuseResult trial;
             auto lowering = plan->lowering;
+            ConditionalInputs inputs;
+            if (plan->conditional)
+                lowering.conditionalInputs = &inputs;
             if (recordHost)
                 lowering.recordReuse = &trial;
             auto report =
@@ -704,8 +718,9 @@ public:
                 plan->cells |= auditCells(program, *ir, false, plan->lowering);
             auditTransfers(program, *ir);
             auditUpdates(program, *ir);
-            plan->prepared.emplace(
-                source.name, PreparedModule{std::move(context), std::move(ir), std::move(report)});
+            plan->prepared.emplace(source.name,
+                                   PreparedModule{std::move(context), std::move(ir),
+                                                  std::move(report), std::move(inputs)});
         }
         if (plan->host && !usedHost)
             throw Error("E_LLVM_OPTION: --host-integer must select a used external call");
@@ -727,22 +742,34 @@ public:
     void emit(const RuntimeProgram& program, const TargetPlan& targetPlan,
               const fs::path& staging) const override {
         const auto& plan = dynamic_cast<const Plan&>(targetPlan);
+        emitBatch(program, plan, staging, plan.conditional);
+    }
+
+    void emitBatch(const RuntimeProgram& program, const Plan& plan, const fs::path& staging,
+                   bool conditional) const {
         auto machine = makeMachine(plan);
         std::vector<llvm::json::Object> reports;
         const bool split = !plan.runtime.empty() && program.modules.size() > 1;
         llvm::json::Object lto, profile, group;
         llvm::json::Array records;
         std::map<std::string, std::unique_ptr<llvm::Module>> profiled;
+        std::map<std::string, ConditionalInputs> inputs;
+        auto clone = [&](const std::string& name) {
+            const auto& prepared = plan.prepared.at(name);
+            return prepared.inputs.clone(*prepared.ir, inputs[name]);
+        };
         if (!plan.lto.empty()) {
             TranslationUnits units;
-            for (const auto& source : program.modules)
-                units.emplace(source.name, plan.prepared.at(source.name).ir.get());
+            for (const auto& source : program.modules) {
+                const auto& member = plan.prepared.at(source.name);
+                units.emplace(source.name, TranslationUnit{member.ir.get(), &member.inputs});
+            }
             lto = emitLto(program, units, staging, plan.lto == "thin", plan.level,
                           plan.profile ? &*plan.profile : nullptr, records);
             lto["link_inputs_sha256"] = plan.linkInputs;
         } else if (plan.profile) {
             for (const auto& source : program.modules) {
-                auto ir = llvm::CloneModule(*plan.prepared.at(source.name).ir);
+                auto ir = clone(source.name);
                 profileModule(*ir, source.name, *plan.profile, records);
                 check(*ir, source.loc);
                 profiled.emplace(source.name, std::move(ir));
@@ -773,8 +800,8 @@ public:
         }
         for (const auto& source : program.modules) {
             const auto& prepared = plan.prepared.at(source.name);
-            auto working = profiled.empty() ? llvm::CloneModule(*prepared.ir)
-                                            : std::move(profiled.at(source.name));
+            auto working =
+                profiled.empty() ? clone(source.name) : std::move(profiled.at(source.name));
             auto& module = *working;
             auto report = prepared.report;
             if (!plan.lto.empty())
@@ -817,8 +844,18 @@ public:
                     handoffChecks[optimized ? "after_sha256" : "before_sha256"] = digest(text);
             };
             snapshot(false);
-            optimize(module, *machine, plan, report, source.loc);
+            auto& bindings = inputs.at(source.name);
+            bindings.optimize(module, [&] { optimize(module, *machine, plan, report, source.loc); });
             check(module, source.loc);
+            auto fixed = [&](const llvm::Function& fn) {
+                return std::ranges::any_of(plan.fixedEntries, [&](const auto& entry) {
+                    return entry.second.contains(fn.getName().split('.').first.str());
+                });
+            };
+            bool converted =
+                conditional && convertConditionalAccesses(module, bindings, fixed);
+            if (converted)
+                check(module, source.loc);
             if (!plan.fixedEntries.empty())
                 auditEntryContracts(source, plan.fixedEntries, module);
             auto path = staging / (source.name + ".o");
@@ -886,6 +923,10 @@ public:
                     recordReuseBounds(source, trial->implementations, trial->countdowns,
                                       *prepared.ir, module, *openObject(path).getBinary());
                 if (!recordBounds) {
+                    // Try the same checked private graph without address selection
+                    // before giving up on the independent storage optimization.
+                    if (converted)
+                        return emitBatch(program, plan, staging, false);
                     // This single host object is still private staging data.
                     // Regenerate its entire batch with the same checks, but
                     // without the optional implementation. Never retry an
@@ -1040,8 +1081,8 @@ public:
         // Always reproduce submitted bytes after the structural audits.
         const bool verifyHost = plan.host || plan.lowering.dispatch || !plan.fixedEntries.empty() ||
                                 !plan.lto.empty() || plan.profile || plan.recordTrial;
-        if (stage == ArtifactStage::Compile && !verifyHost && !plan.standalone && !plan.cells &&
-            !plan.handoff && updateReport(program).empty())
+        if (stage == ArtifactStage::Compile && !plan.conditional && !verifyHost &&
+            !plan.standalone && !plan.cells && !plan.handoff && updateReport(program).empty())
             return;
         TempDir reference;
         emit(program, targetPlan, reference.path());

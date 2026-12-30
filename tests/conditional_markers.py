@@ -1,0 +1,219 @@
+"""Check explicit opt-in, preserved source checking and the unchanged call ABI."""
+
+import ctypes as c
+import json
+from pathlib import Path
+import re
+
+from llvm_entry_contracts import run
+from llvm_host import check
+from llvm_record_loops import batches_source
+from variant_local import function_ir
+
+
+SRC = Path(__file__).with_name("conditional_memory")
+
+
+def diagnostics(ebi, root):
+    path = root / "invalid.ebi"
+    head = """-module(invalid).
+-export([test/0]).
+-spec local() -> boolean().
+local() -> true.
+-spec test() -> boolean().
+test() -> """
+    for body, reason in [
+        ("ebi:unpredictable()", "expected ebi:unpredictable/1"),
+        ("ebi:unpredictable(true, false)", "expected ebi:unpredictable/1"),
+        ("ebi:unpredictable(0), true", "type mismatch"),
+        ("ebi:unpredictable(local)()", "type mismatch"),
+        ("case true of ebi:unpredictable(true) -> true end", "requires an expression"),
+        ("if ebi:unpredictable(local()) -> true; true -> false end", "not allowed in a guard"),
+        ("if ebi:unpredictable(ebi_slice:length(A) > 0) -> true; true -> false end",
+         "E_ARRAY_CONTEXT"),
+    ]:
+        path.write_text(head + body + ".\n")
+        run(ebi, "check", path, error=reason)
+
+
+def indirect(ebi, root):
+    # A taken reference is a use of the helper even if later lowering
+    # resolves that callback to a direct call.
+    path = root / "func.ebi"
+    template = """-module(func).
+-export([direct/1, indirect/1]).
+-spec choose(boolean()) -> u32().
+choose(true) -> 1;
+choose(false) -> 0.
+-spec direct(boolean()) -> u32().
+direct(B) -> choose(ebi:unpredictable(B)).
+-spec indirect(boolean()) -> u32().
+indirect(B) -> """
+    for body, active in [("choose(ebi:unpredictable(B))", True),
+                         ("F = fun choose/1, F(ebi:unpredictable(B))", False)]:
+        path.write_text(template + body + ".\n")
+        folder = root / "callbacks"
+        run(ebi, "build", path, "-O3", "--no-inline", "--emit-llvm", "-o", folder)
+        ir = (folder / "func.before.ll").read_text()
+        check(("!ebi.unpredictable" in function_ir(ir, "ebi_4_func_choose_1")) == active, ir)
+
+
+# LLVM can replace a guard with the conjunction of adjacent tests while
+# keeping metadata from the first branch. Only a marked whole expression
+# authorizes its combined result, even for an inlined private dispatch.
+GUARDS = {
+    "first": "ebi:unpredictable(G), F",
+    "last": "G, ebi:unpredictable(F)",
+    "both": "ebi:unpredictable(G), ebi:unpredictable(F)",
+    "part": "ebi:unpredictable(G) andalso F",
+    "whole": "ebi:unpredictable(G andalso F)",
+    "either": "ebi:unpredictable(G orelse F)",
+    "negated": "ebi:unpredictable(not G)",
+    "dispatch": "G, F",
+}
+
+
+def guarded():
+    exports = [key + "/3" for key in GUARDS if key != "dispatch"]
+    source = f"-module(gates).\n-export([{', '.join(exports)}, via/3]).\n"
+    for name, guard in GUARDS.items():
+        source += f"""
+-spec {name}(boolean(), boolean(), slice(u32())) -> u32().
+{name}(G, F, A) ->
+    case ebi_slice:length(A) > 4 of
+        true -> if {guard} -> {{ok, X}} = ebi_slice:at(A, 1), X;
+                   true -> {{ok, X}} = ebi_slice:at(A, 4), X end;
+        false -> case F of true -> 0; false -> 1 end
+    end.
+"""
+    return source + """
+-spec via(boolean(), boolean(), slice(u32())) -> u32().
+via(G, F, A) -> dispatch(ebi:unpredictable(G), F, A).
+"""
+
+
+def check_guards(cxx, folder, marked, direct):
+    so = folder / "gates.so"
+    run(cxx, "-shared", folder / "gates.o", "-o", so)
+    image = c.CDLL(str(so))
+    ir = (folder / "gates.ll").read_text()
+    data = (c.c_uint32 * 5)(17, 11, 33, 24, 89)
+    for name in GUARDS:
+        caller = "via" if name == "dispatch" else name
+        body = function_ir(ir, f"ebi_5_gates_{name if direct else caller}_3")
+        converted = marked and name in ("whole", "either", "negated")
+        check(body.count("load i32,") == (1 if converted else 2), body)
+        fn = getattr(image, f"ebi_5_gates_{caller}_3")
+        fn.argtypes = [c.POINTER(c.c_uint32), c.c_uint8, c.c_uint8, c.POINTER(c.c_uint32), c.c_uint64]
+        for g in (0, 1):
+            for f in (0, 1):
+                match = {"negated": not g, "either": g or f}.get(name, g and f)
+                out = c.c_uint32(0)
+                check(fn(c.byref(out), g, f, data, 5) == 0 and
+                      out.value == data[1 if match else 4], (name, g, f, out.value))
+
+
+def execute(cxx, folder):
+    so = folder / "markers.so"
+    run(cxx, "-shared", folder / "markers.o", "-o", so)
+    image = c.CDLL(str(so))
+    data = (c.c_uint32 * 5)(99, 0xabcdef, 23, 57, 0xdeadbeef)
+    for name in ("via_if", "via_guard", "propagated", "second", "alias"):
+        fn = getattr(image, "ebi_7_markers_" + name + "_2")
+        fn.argtypes = [c.POINTER(c.c_uint32), c.c_uint8, c.POINTER(c.c_uint32), c.c_uint64]
+        for n in (0, 4, 5):
+            for flag in (0, 1, 2, 255):
+                out = c.c_uint32(0xffffffff)
+                status = fn(c.byref(out), flag, data, n)
+                if flag > 1:
+                    check(status == 2 and out.value == 0xffffffff, (name, n, flag))
+                else:
+                    expected = data[1 if flag else 4] if n == 5 else 1 - flag
+                    check(not status and out.value == expected, (name, n, flag, status))
+    for d in (0, 1, 4):
+        out = c.c_uint32(0xffffffff)
+        result = image.ebi_7_markers_checked_2(c.byref(out), d, 11)
+        check((result, out.value) == ((1, 0xffffffff) if not d else (0, 7 if d > 1 else 11)), d)
+        out = c.c_uint32(0xffffffff)
+        result = image.ebi_7_markers_fail_2(c.byref(out), d, 11)
+        check((result, out.value) == ((1, 0xffffffff) if not d else (0, 7 if d > 1 else 11)), d)
+        for keep in (0, 1):
+            out = c.c_uint32(0xffffffff)
+            status = image.ebi_7_markers_cleanup_2(c.byref(out), d, keep)
+            expected = (0, 7 if d > 1 else 11) if d else (1, 0xffffffff)
+            check((status, out.value) == (expected if keep else (2, 0xffffffff)), (d, keep))
+    twins = image.ebi_7_markers_twins_3
+    twins.argtypes = [c.POINTER(c.c_uint32), c.c_uint8, c.c_uint8, c.POINTER(c.c_uint32), c.c_uint64]
+    for gate in (0, 1):
+        for flag in (0, 1):
+            out = c.c_uint32(0xffffffff)
+            status = twins(c.byref(out), gate, flag, data, 5)
+            check(not status and out.value == data[1 if flag else 4], (gate, flag))
+    one = c.c_uint8()
+    check(image.ebi_7_markers_literal_0(c.byref(one)) == 0 and one.value == 1, one.value)
+
+
+def signature(folder, name, objdump):
+    abi = json.loads((folder / f"{name}.abi.json").read_text())
+    before = (folder / f"{name}.before.ll").read_text()
+    # Compare every definition, call, access and status in unoptimized IR,
+    # including private signatures. Only the decision token may differ.
+    plain = re.sub(r", !ebi\.unpredictable !\d+", "", before)
+    plain = re.sub(r"^!\d+ = distinct !\{\}$", "", plain, flags=re.M)
+    symbols = run(objdump, "--syms", folder / f"{name}.o").splitlines()
+    external = {line.split()[-1] for line in symbols if " g " in line or "*UND*" in line}
+    contract = {k: abi[k] for k in ("calling_convention", "data_layout", "atoms", "entries")}
+    return contract, plain.strip(), external
+
+
+def verify(ebi, cxx, objdump, root):
+    root.mkdir()
+    diagnostics(ebi, root)
+    indirect(ebi, root)
+    batches = batches_source(root, "direct")
+    fixture = (SRC / "markers.ebi").read_text()
+    for direct in (True, False):
+        args = ["-O3", "--emit-llvm"] + (["--no-inline"] if direct else [])
+        for name, data in (("markers", fixture), ("batches", batches.read_text()), ("gates", guarded())):
+            path = root / f"{name}.ebi"
+            pair = []
+            for version in ("plain", "marked"):
+                folder = root / f"{version}-{direct}"
+                path.write_text(data if version == "marked" else data.replace("ebi:unpredictable(", "("))
+                run(ebi, "build", path, *args, "-o", folder)
+                pair.append(signature(folder, name, objdump))
+                before = (folder / f"{name}.before.ll").read_text()
+                check(("!ebi.unpredictable" in before) == (version == "marked"), (name, version))
+                if name == "gates":
+                    check_guards(cxx, folder, version == "marked", direct)
+                elif name == "markers":
+                    execute(cxx, folder)
+                    ir = (folder / "markers.ll").read_text()
+                    callees = ["private"] if direct else ["propagated", "second"]
+                    for fn in ["via_guard", "via_if", "alias", *callees]:
+                        body = function_ir(ir, "ebi_7_markers_" + fn + "_2")
+                        converted = version == "marked" and fn != "alias"
+                        check(body.count("load i32,") == (1 if converted else 2), body)
+                    twins = function_ir(ir, "ebi_7_markers_twins_3")
+                    check(twins.count("load i32,") == (3 if version == "marked" else 4), twins)
+                    check(before.count("call i32 @ebi_7_markers_decide_1(") == 1, name)
+                else:
+                    check("ebi_7_batches_replace_group_3.local." in before, name)
+            check(pair[0] == pair[1], ("unexpected ABI or evaluation change", name, direct))
+
+    # All direct incoming uses must agree, and only the bound Boolean
+    # parameter can dispatch. A public entry has unknown external users.
+    private = fixture[fixture.index("private(B, A) ->"):fixture.index("-spec propagated")]
+    rebound = private.replace(" ->\n", " ->\n    R = B,\n", 1).replace("case B of", "case R of")
+    for kind, data in {
+        "mixed": fixture.replace("private(ebi:unpredictable(B), A)", "private(B, A)", 1),
+        "external": fixture.replace("-export([", "-export([private/2, "),
+        "rebound": fixture.replace(private, rebound),
+    }.items():
+        path = root / "markers.ebi"
+        path.write_text(data)
+        run(ebi, "build", path, "-O3", "--no-inline", "--emit-llvm", "-o", root / kind)
+        for suffix in ("before.ll", "ll"):
+            ir = (root / kind / ("markers." + suffix)).read_text()
+            body = function_ir(ir, "ebi_7_markers_private_2")
+            check("!ebi.unpredictable" not in body and body.count("load i32,") == 2, (kind, body))

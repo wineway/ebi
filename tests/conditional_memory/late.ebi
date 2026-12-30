@@ -1,0 +1,17 @@
+-module(late).
+-export([read/2]).
+
+%% The two reads become a pair only after ordinary inlining.
+-spec early(slice(u32())) -> u32().
+early(A) -> {ok, V} = ebi_slice:at(A, 1), V.
+
+-spec recent(slice(u32())) -> u32().
+recent(A) -> {ok, V} = ebi_slice:at(A, 4), V.
+
+-spec read(boolean(), slice(u32())) -> u32().
+read(Left, A) ->
+    case ebi_slice:length(A) > 4 of
+        true ->
+            case ebi:unpredictable(Left) of true -> early(A); false -> recent(A) end;
+        false -> case Left of true -> 0; false -> 1 end
+    end.

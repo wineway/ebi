@@ -73,6 +73,10 @@ A sufficient length bound for accumulating `u32` into `u64` is 4294967297. The o
 
 The counts of instructions, branches, calls, reads, writes, and stack slots in `.opt.json` and `.allocation.json` refer to static sites in LLVM IR. Dynamic costs without execution data remain `null`. A view pointing to its original source establishes only the identity of the storage at delivery. Separate runtime tests exercise pinning, relocation, and address lookup after relocation for [registered read-only byte roots](../../src/runtime/views.md). General GC root maps, comprehensive copy tracking, and a stable FFI await later validation.
 
+## Conditional address selection
+
+The [conditional access comparison](conditional_memory/README.md) uses position-based slice reads, a mixed-width update and a fixed-capacity table. It varies the order of identical input rows, compares explicit selection with unmarked code and C++, and checks the final linked accesses.
+
 ## CPU dispatch and profile measurements
 
 [The dispatch driver](dispatch.py) builds the same Ebi source five ways. It compares checked loops, ordinary versioned loops and three dispatch ceilings. Run on a permitted CPU, with the first short call and the first eligible call timed separately.

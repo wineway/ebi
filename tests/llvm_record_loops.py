@@ -22,6 +22,7 @@ TRAY_FIELDS = [0, 1, 4, 5, 6, 7, 8, 9]
 VALUE = r"(%[-\w.]+)"
 PHI = (VALUE + r" = phi ptr \[ " + VALUE + r", " + VALUE + r" \], \[ "
        + VALUE + r", " + VALUE + r" \]")
+INLINE = ("O2", "O3")
 
 
 def carried(body, target, layout, count, identity):
@@ -97,6 +98,10 @@ def batches_source(root, mode):
     """Vary the users of the private updater and reader independently."""
     source = batch_source(root)
     text = source.read_text()
+    if mode in INLINE or mode == "direct":
+        text = text.replace("replace_group(T, Which =:= 1, Next)",
+                            "replace_group(T, ebi:unpredictable(Which =:= 1), Next)")
+        source.write_text(text)
     if mode == "shared":
         # The same local updater now has a selected acyclic caller as well.
         step = ENTRIES[:ENTRIES.index("-spec borrowed(")]
@@ -124,7 +129,7 @@ def inlining(before, after, mode, users, reader):
         if call:
             forced.update((call[1], tag) for tag in hints(line))
     updates = set(users.values())
-    qualified = mode == "O3"
+    qualified = mode in INLINE
     expected = Counter()
     if qualified:
         expected.update((target, "noinline") for target in users.values())
@@ -137,7 +142,7 @@ def inlining(before, after, mode, users, reader):
         local = function_ir(before, target)
         [[dest, slot]] = calls(local, reader)
         check(slot == re.search(r"\(ptr " + VALUE, local)[1] and dest != slot, local)
-        if mode in ("O3", "direct"):
+        if qualified or mode == "direct":
             optimized = function_ir(after, target)
             check(len(calls(optimized, reader)) == int(mode == "direct"), optimized)
     for name, target in users.items():
@@ -145,6 +150,35 @@ def inlining(before, after, mode, users, reader):
         keep = mode == "direct" or qualified
         check(len(calls(body, target)) == int(keep)
               and len(calls(body, reader)) == int(not keep), body)
+
+
+def selected_stores(body):
+    """Hit and insertion share the updated value but have distinct write sets."""
+    choices = {index: (test, int(yes), int(no)) for index, test, yes, no in re.findall(
+        VALUE + r" = select i1 " + VALUE + r", i64 (\d+), i64 (\d+)", body)}
+    selected = {ptr: choices[index] for ptr, index in re.findall(
+        VALUE + r" = getelementptr [^\n]*?i8, ptr %slot, i64 " + VALUE, body)}
+    reads = re.findall(r"load i64, ptr " + VALUE + r", align 1\b", body)
+    stores = re.findall(r"store i64 " + VALUE + r", ptr " + VALUE + r", align 1\b", body)
+    check(len(stores) == body.count("store ") == 4, body)
+    # Each store must use the same selected address as the prior field
+    # read. The probe's home group can differ from the actual destination.
+    check(all(ptr in selected and reads.count(ptr) == 1 for _, ptr in stores), body)
+    [test] = {selected[ptr][0] for _, ptr in stores}
+    check(f"br i1 {test}," not in body, body)
+    paths = []
+    for block in body.split("\n\n"):
+        path = [selected[ptr][1:] for ptr in re.findall(r"store i64 %[-\w.]+, ptr " + VALUE, block)]
+        if path:
+            paths.append(path)
+    check(sorted(paths) == [[(24, 0), (32, 8), (40, 16)], [(40, 16)]], body)
+    check(len({(value, ptr) for value, ptr in stores if selected[ptr][1] == 40}) == 1, body)
+
+
+def asymmetric_stores(body, longer):
+    """Without matching accesses on each side, both decisions must survive."""
+    counts = sorted(block.count("store ") for block in body.split("\n\n") if "store " in block)
+    check(counts == [1, 1, longer, longer] and body.count("br i1 ") == 3, body)
 
 
 def structure(out, module, mode):
@@ -206,8 +240,16 @@ def structure(out, module, mode):
         check(".local" not in before and ".local" not in after, module)
     elif module == "batches":
         inlining(before, after, mode, users, BATCHES + "locate_3")
+        if mode in INLINE:
+            selected_stores(function_ir(after, BATCHES + "put_3.local"))
+        elif direct:
+            [writer] = re.findall(r"^define .*?@(" + BATCHES + r"replace_group_3\.local\.\d+)\(",
+                                  after, re.M)
+            asymmetric_stores(function_ir(after, writer), 3)
     elif module == "meters":
         inlining(before, after, "direct" if direct else "O3", users, METERS + "signal_2")
+        if mode in INLINE:
+            asymmetric_stores(function_ir(after, METERS + "adjust_3.local"), 2)
     return rows
 
 
@@ -435,6 +477,7 @@ def batches():
 
 def tables(samples, cases, rows, mode):
     zero = {}
+    committed = defaultdict(dict)
     for args, expected, attempts in cases:
         count, n = args[:2]
         root, status, out = next(samples)
@@ -451,17 +494,27 @@ def tables(samples, cases, rows, mode):
         if mode == "direct":
             for put, info in zip(root.children, attempts, strict=True):
                 put_path(put, BATCHES, put.regs["rdi"], *info)
-        elif mode == "O3":
+        elif mode in INLINE:
             # Both locate and the final writer are now inside the retained
             # updater. Check the executed writes, including failed probes.
             for put, (_, group, hit) in zip(root.children, attempts, strict=True):
                 check(put.name == BATCHES + "put_3.local" and not put.children, put.name)
-                stores = put.extent(put.regs["rdi"], 48)
+                slot = put.regs["rdi"]
+                stores = put.extent(slot, 48)
                 expected = [] if group is None else list(range(24 * group + 16 * hit,
                                                                  24 * (group + 1)))
                 check(stores == expected, (put.name, stores, expected))
+                if group is not None:
+                    # Across both destinations the same instructions must
+                    # perform the writes, including after a cross-group probe.
+                    pcs = [event[1] for event in put.events if event[3] and overlap(event, slot, 48)]
+                    check(committed[hit].setdefault(group, pcs) == pcs, (hit, group, pcs))
         print(name, "n", n, "attempts", len(attempts), "peak", root.peak_stack,
               "instructions", root.instructions, "read/write bytes", root.traffic())
+    if mode in INLINE:
+        for hit in (False, True):
+            paths = committed[hit]
+            check(paths.keys() == {0, 1} and paths[0] == paths[1], (hit, paths))
 
 
 def exercise(ebi, cxx, objdump, root):
@@ -469,13 +522,13 @@ def exercise(ebi, cxx, objdump, root):
     args = [f"{value:x}" for request, _, _ in cases for value in request]
     host = root / "loop_trace.o"
     command(cxx, "-std=c++20", "-O2", "-pthread", "-c", SRC / "loop_trace.cpp", "-o", host)
-    for mode in ("O0", "O3", "direct", "shared", "duplicate"):
+    for mode in ("O0", *INLINE, "direct", "shared", "duplicate"):
         out = root / mode
         sources = (SRC / "turns.ebi", SRC / "zero.ebi", SRC / "meters.ebi",
                    batches_source(root, mode))
         rows = {}
         direct = mode == "direct"
-        flags = ["-O0" if mode == "O0" else "-O3"]
+        flags = ["-" + mode if mode in ("O0", *INLINE) else "-O3"]
         if direct:
             flags.append("--no-inline")
         print("loop profile", mode)

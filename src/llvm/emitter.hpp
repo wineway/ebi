@@ -13,6 +13,7 @@
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/ValueHandle.h>
 
 #include <algorithm>
 
@@ -96,6 +97,8 @@ struct Value {
     bool inactiveHandle{};
     // Identify a direct constructor when checking its actual publication.
     const RuntimeExpr* construction{};
+    // Only a direct Boolean test may consume the source opt-in.
+    const RuntimeExpr* decisionUse{};
     static Value bufferView(V* handle, V* start, V* size, bool writable) {
         Value result{BufferView, handle, false, size, {}, {}, start};
         result.writableBytes = writable;
@@ -265,6 +268,24 @@ class Emitter {
     const HostInteger* host;
     std::optional<CpuLimit> cpuLimit;
     bool separateUnits;
+    ConditionalInputs* conditionalInputs;
+    struct Decision {
+        llvm::WeakVH test, argument;
+        const RuntimeFunction* source;
+        unsigned index;
+    };
+    struct Actual {
+        llvm::WeakVH call, value;
+        const RuntimeExpr* source;
+        unsigned index;
+    };
+    std::map<llvm::Argument*, unsigned> booleanInputs;
+    std::map<const RuntimeExpr*, V*> markedOperands;
+    std::vector<Actual> markedCalls;
+    std::vector<Decision> pendingDecisions;
+    void decision(llvm::Instruction& test, const Value& subject);
+    void noteMarkedCall(const RuntimeNode& node, llvm::CallInst& call);
+    void finishDecisions();
     llvm::SmallVector<llvm::Argument*> reductionLengths;
     std::set<KeyedFunction> listLookups;
     llvm::json::Array hostCalls;
@@ -366,7 +387,7 @@ class Emitter {
 
     [[noreturn]] static void reject(const Loc& loc, const std::string& reason);
     Block* block(std::string_view name);
-    void branch(V* condition, Block* failure);
+    void branch(V* condition, Block* failure, const Value* subject = nullptr);
     void require(V* condition, unsigned status);
     void propagate(V* status, bool tagged, bool runtimeOnly = false);
     void failBlock(Block* failure, V* status);
@@ -520,7 +541,8 @@ class Emitter {
     Value bufferSlice(const RuntimeNode& node, const Value& data, V* valid, V* index, V* size,
                       V* storedByte);
 
-    void pattern(const RuntimeNode& pattern, const Value& value, Env& env, Block* failure);
+    void pattern(const RuntimeNode& pattern, const Value& value, Env& env, Block* failure,
+                 bool direct = false);
     void guards(const RuntimeClause& clause, Env& env, Block* failure);
     void dispatchClauses(const RuntimeClauses& choices, const Values& inputs, const Env& outer,
                          Status miss, llvm::function_ref<void(size_t, Env&)> emit);
@@ -607,7 +629,7 @@ public:
           processes(needsProcesses(input)), variantLayouts(options.layout),
           normalizeMonads(options.normalize), allowInline(options.allowInline),
           fuseSequences(options.sequenceFusion), host(integerSource), cpuLimit(options.dispatch),
-          separateUnits(options.separateUnits) {}
+          separateUnits(options.separateUnits), conditionalInputs(options.conditionalInputs) {}
     llvm::json::Object generate(RecordReuseIR* trace = nullptr,
                                 const RecordReusePlan* selection = nullptr);
     llvm::json::Object generateWithReuse(const LoweringOptions& options);
