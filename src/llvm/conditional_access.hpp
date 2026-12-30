@@ -4,11 +4,14 @@
 #include <vector>
 
 namespace llvm {
+template <typename T>
+class ArrayRef;
 class BranchInst;
 class ConstantInt;
 class DominatorTree;
 class Instruction;
 class Value;
+class WeakVH;
 } // namespace llvm
 
 namespace ebi::aot {
@@ -33,4 +36,7 @@ struct ConditionalAccess {
 
 std::optional<ConditionalAccess>
 checkConditionalAccess(llvm::BranchInst&, const llvm::DominatorTree&, const ConditionalInputs&);
+
+void shareConditionalOffsets(llvm::ArrayRef<llvm::WeakVH>, const llvm::DominatorTree&,
+                             const ConditionalInputs&);
 } // namespace ebi::aot

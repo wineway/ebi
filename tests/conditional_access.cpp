@@ -100,6 +100,176 @@ right:
 }
 )";
 
+// LLVM has already selected the two guarded reads. Only the final stores
+// carry an Ebi opt-in, and each read contributes to its own stored value.
+constexpr auto offsets = R"(
+target datalayout = "e-p:64:64"
+declare void @alias(ptr)
+define void @update(i1 noundef %write, i1 noundef %read, i1 noundef %guard,
+                    ptr %base, ptr %other) {
+entry:
+  %head = select i1 %read, i64 16, i64 0
+  %a = getelementptr i8, ptr %base, i64 %head
+  %x = load i32, ptr %a, align 1
+  br i1 %guard, label %checked, label %failed
+checked:
+  %tail = select i1 %read, i64 28, i64 12
+  %b = getelementptr i8, ptr %base, i64 %tail
+  %y = load i32, ptr %b, align 1
+  br i1 %write, label %yes, label %no
+yes:
+  %p = getelementptr i8, ptr %base, i64 16
+  store i32 %x, ptr %p, align 1
+  %q = getelementptr i8, ptr %base, i64 28
+  store i32 %y, ptr %q, align 1
+  ret void
+no:
+  store i32 %x, ptr %base, align 1
+  %r = getelementptr i8, ptr %base, i64 12
+  store i32 %y, ptr %r, align 1
+  ret void
+failed:
+  ret void
+}
+)";
+
+void sharedOffsets(LLVMContext& context) {
+    auto* layout = StructType::get(context, SmallVector<Type*, 8>(8, Type::getInt32Ty(context)));
+    auto apply = [&](const std::string& source, bool known = true) {
+        auto module = parse(context, source);
+        ConditionalInputs facts;
+        auto* fn = module->getFunction("update");
+        if (known)
+            facts.note(*fn->getArg(3), layout);
+        for (auto& block : *fn)
+            if (auto* test = dyn_cast<BranchInst>(block.getTerminator());
+                test && test->isConditional() && test->getCondition() == fn->getArg(0))
+                facts.mark(*test);
+        return expect(*module, true, facts, false);
+    };
+    expect(*parse(context, offsets), false, {}, false);
+    auto normal = apply(offsets);
+    auto guard = normal.find("br i1 %guard, label %checked, label %failed");
+    auto add = normal.find("add i64 %head, 12");
+    auto load = normal.find("%y = load");
+    auto store = normal.find("select i1 %write, i64 16, i64 0");
+    check(guard < add && add < load && load < store && store != std::string::npos &&
+              !StringRef(normal).contains("i64 28, i64 12") &&
+              normal.find("add i64", store) != std::string::npos,
+          normal);
+    // Reverse the loads, keeping each value associated with its original
+    // field. Subtraction must stay on the guard's successful edge.
+    auto descending = replace(offsets, "%head = select i1 %read, i64 16, i64 0",
+                              "%head = select i1 %read, i64 28, i64 12");
+    descending = replace(descending, "%tail = select i1 %read, i64 28, i64 12",
+                         "%tail = select i1 %read, i64 16, i64 0");
+    descending = replace(descending, "%x = load", "%y = load");
+    descending = replace(descending, "%y = load i32, ptr %b", "%x = load i32, ptr %b");
+    auto down = apply(descending);
+    auto sub = down.find("sub i64 %head, 12");
+    check(down.find("br i1 %guard, label %checked, label %failed") < sub &&
+              sub < down.find("%x = load") && !StringRef(down).contains("%tail = select"),
+          down);
+
+    // The physical order of the reads and the order of the write payloads
+    // can disagree. Both displacements must retain the dominating index.
+    auto backward = replace(offsets, "%tail = select", R"(
+  %mid = select i1 %read, i64 20, i64 4
+  %m = getelementptr i8, ptr %base, i64 %mid
+  %v = load i32, ptr %m, align 1
+  %tail = select)");
+    backward = replace(backward, "  store i32 %x, ptr %p, align 1", "");
+    backward = replace(backward, "  store i32 %x, ptr %base, align 1", "");
+    backward = replace(backward, "  ret void", R"(  %u = getelementptr i8, ptr %base, i64 20
+  store i32 %v, ptr %u, align 1
+  store i32 %x, ptr %p, align 1
+  ret void)");
+    backward = replace(backward, "%r, align 1", R"(%r, align 1
+  %w = getelementptr i8, ptr %base, i64 4
+  store i32 %v, ptr %w, align 1
+  store i32 %x, ptr %base, align 1)");
+    auto three = apply(backward);
+    check(StringRef(three).contains("add i64 %head, 4") &&
+              StringRef(three).contains("add i64 %head, 12") &&
+              StringRef(three).count("sub i64") == 2,
+          three);
+    // The same two marked writes can still combine. An independently
+    // unproved read, decision or alias prevents factoring the input offsets.
+    auto separate = [&](std::string source, bool known = true) {
+        auto result = apply(source, known);
+        check(StringRef(result).contains("%tail = select") &&
+                  !StringRef(result).contains("add i64 %head,") &&
+                  !StringRef(result).contains("sub i64 %head,") &&
+                  !StringRef(result).contains("br i1 %write"),
+              result);
+    };
+    separate(offsets, false);
+    separate(
+        replace(descending, "%tail = select", "call void @alias(ptr %base)\n  %tail = select"));
+    separate(replace(descending, "i64 16, i64 0", "i64 16, i64 1"));
+    for (auto [from, to] : {
+             std::pair{"i1 noundef %read", "i1 %read"},
+             {"%tail = select i1 %read", "%tail = select i1 %guard"},
+             {"i64 28, i64 12", "i64 12, i64 28"},
+             {"i64 28, i64 12", "i64 28, i64 13"},
+             {"ptr %base, i64 %tail", "ptr %other, i64 %tail"},
+             {"%b = getelementptr i8", "%b = getelementptr i32"},
+             {"%b = getelementptr i8", "%b = getelementptr inbounds i8"},
+             {"%y = load i32, ptr %b, align 1", "%y = load i32, ptr %b, align 4"},
+             {"%y = load i32", "%y = load volatile i32"},
+             {"%y = load i32, ptr %b, align 1", "%y = load atomic i32, ptr %b monotonic, align 4"},
+             {"%y = load", "%copy = ptrtoint ptr %b to i64\n  %y = load"},
+             {"%tail = select", "call void @alias(ptr %base)\n  %tail = select"},
+             {"%tail = select", "store i8 0, ptr %other\n  %tail = select"},
+             {"%tail = select", "fence seq_cst\n  %tail = select"},
+             {"%y = load", "%use = add i64 %tail, 1\n  %y = load"},
+             {"%x = load", "%last = getelementptr i8, ptr %base, i64 %head\n  %x = load"},
+             {"label %checked, label %failed", "label %one, label %two\n"
+                                               "one: br label %checked\ntwo: br label %checked"},
+         })
+        separate(replace(offsets, from, to));
+    // A sorted pair of sibling blocks still lacks dominance. Both reads
+    // contribute to their respective stores through different PHI edges.
+    auto siblings =
+        replace(offsets, "entry:", "entry:\n  br i1 %guard, label %one, label %checked\none:");
+    siblings = replace(siblings, "%x = load", "%rawX = load");
+    siblings = replace(siblings, "%y = load", "%rawY = load");
+    siblings = replace(siblings, "br i1 %guard, label %checked, label %failed", "br label %join");
+    separate(replace(siblings, "br i1 %write", R"(br label %join
+join:
+  %x = phi i32 [ %rawX, %one ], [ 0, %checked ]
+  %y = phi i32 [ 0, %one ], [ %rawY, %checked ]
+  br i1 %write)"));
+    separate(replace(offsets, "i64 28, i64 12", "i64 28, i64 12, !custom !0") + "!0 = !{}\n");
+    separate(replace(offsets, "%tail = select",
+                     "%tmp = alloca i8\n  call void @llvm.lifetime.end.p0(i64 1, ptr %tmp)\n  "
+                     "%tail = select") +
+             "declare void @llvm.lifetime.end.p0(i64, ptr)\n");
+    auto crossed = replace(replace(offsets, "i32 %y, ptr %q", "i32 %x, ptr %q"), "i32 %y, ptr %r",
+                           "i32 %x, ptr %r");
+    separate(crossed);
+    for (auto* value : {"undef", "poison"}) {
+        auto input = replace(offsets, "select i1 %read", std::string("select i1 ") + value);
+        separate(replace(input, "select i1 %read", std::string("select i1 ") + value));
+    }
+    auto checkSeparateStores = [&](const std::string& source) {
+        auto result = apply(source);
+        check(!StringRef(result).contains("add i64") && !StringRef(result).contains("sub i64") &&
+                  StringRef(result).contains("select i1 %write"),
+              result);
+    };
+    checkSeparateStores(replace(offsets, "e-p:64:64", "e-p:64:64:64:32"));
+    checkSeparateStores(replace(offsets, "%q = getelementptr i8, ptr %base, i64 28",
+                                "%q = getelementptr i8, ptr %base, i64 27"));
+    // Opposite directions and a subtraction that would underflow one arm.
+    auto opposite = replace(offsets, "ptr %base, i64 28", "ptr %base, i64 4");
+    checkSeparateStores(opposite);
+    checkSeparateStores(replace(opposite, "ptr %base, i64 12", "ptr %base, i64 -12"));
+    // The same modular difference would cross the signed boundary.
+    auto wrap = replace(offsets, "ptr %base, i64 28", "ptr %base, i64 -9223372036854775808");
+    checkSeparateStores(replace(wrap, "ptr %base, i64 12", "ptr %base, i64 9223372036854775792"));
+}
+
 void bindings(LLVMContext& context) {
     for (bool whole : {false, true}) {
         auto input = replace(loads, "i1 noundef %c", "i1 noundef %c, i1 noundef %other");
@@ -389,6 +559,7 @@ void provenance(LLVMContext& context) {
 
 int main() try {
     llvm::LLVMContext context;
+    sharedOffsets(context);
     bindings(context);
     decisions(context);
     joins(context);

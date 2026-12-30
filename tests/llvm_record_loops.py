@@ -156,9 +156,21 @@ def selected_stores(body):
     """Hit and insertion share the updated value but have distinct write sets."""
     choices = {index: (test, int(yes), int(no)) for index, test, yes, no in re.findall(
         VALUE + r" = select i1 " + VALUE + r", i64 (\d+), i64 (\d+)", body)}
+    # Each probe reads the control before the key. The final update reads
+    # the value first, so both earlier fields use negative displacements.
+    check(len({test for test, _, _ in choices.values()}) == 3, body)
+    check(Counter((a, b) for _, a, b in choices.values()) == {(24, 0): 2, (40, 16): 1}, body)
+    for index, op, prior, step in re.findall(
+            VALUE + r" = (add|sub) i64 " + VALUE + r", (\d+)\b", body):
+        if prior in choices:
+            test, yes, no = choices[prior]
+            delta = int(step) if op == "add" else -int(step)
+            choices[index] = (test, yes + delta, no + delta)
     selected = {ptr: choices[index] for ptr, index in re.findall(
         VALUE + r" = getelementptr [^\n]*?i8, ptr %slot, i64 " + VALUE, body)}
     reads = re.findall(r"load i64, ptr " + VALUE + r", align 1\b", body)
+    check(Counter(selected[p] for p in reads) == Counter(choices.values()), body)
+    check(Counter(selected[p][1:] for p in reads) == {(24, 0): 3, (32, 8): 3, (40, 16): 1}, body)
     stores = re.findall(r"store i64 " + VALUE + r", ptr " + VALUE + r", align 1\b", body)
     check(len(stores) == body.count("store ") == 4, body)
     # Each store must use the same selected address as the prior field

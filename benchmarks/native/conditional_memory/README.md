@@ -4,6 +4,8 @@ The [source marker](../../../spec/10-library.md#unpredictable) lets a developer 
 into matching a pair of conditional memory accesses. This comparison includes
 unmarked inputs, explicitly selected accesses and independent C++ implementations.
 [Results](results.md) include the cost of choosing poorly on predictable inputs.
+The [shared offset follow-up](shared/README.md) compares two explicitly marked
+versions and tracks both the table update and the effect on neighboring code.
 
 ## Reproduce
 

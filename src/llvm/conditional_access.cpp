@@ -272,6 +272,79 @@ bool locations(AccessPair& pair, BranchInst& branch, const DominatorTree& dom,
         pair.selected = priorAddress(pair, branch, *gep, *store, dom);
     return true;
 }
+
+// A field is identified by its original base and both ordered byte indices.
+// The address and its users stay in place. Only the selected integer index
+// of a later GEP can be replaced.
+struct IndexedAccess {
+    Instruction* access;
+    GetElementPtrInst* address;
+    SelectInst* index;
+    ConstantInt* yes;
+    ConstantInt* no;
+
+    bool sameBase(const IndexedAccess& other) const {
+        return address->getPointerOperand() == other.address->getPointerOperand() &&
+               address->getNoWrapFlags() == other.address->getNoWrapFlags();
+    }
+
+    bool sameField(const IndexedAccess& other) const {
+        return sameBase(other) && yes == other.yes && no == other.no &&
+               getLoadStoreType(access) == getLoadStoreType(other.access) &&
+               getLoadStoreAlignment(access) == getLoadStoreAlignment(other.access);
+    }
+};
+
+std::optional<IndexedAccess> indexed(Instruction* op) {
+    auto* gep = dyn_cast<GetElementPtrInst>(getLoadStorePointerOperand(op));
+    if (!gep || !byteIndex(*gep) || gep->hasDbgRecords() || gep->getPointerAddressSpace() != 0)
+        return {};
+    auto* sel = dyn_cast<SelectInst>(gep->getOperand(1));
+    if (!sel || !sel->hasOneUse() || sel->isUsedByMetadata() || sel->hasMetadata() ||
+        sel->hasDbgRecords() ||
+        !sel->getType()->isIntegerTy(gep->getDataLayout().getIndexSizeInBits(0)))
+        return {};
+    auto* yes = dyn_cast<ConstantInt>(sel->getTrueValue());
+    auto* no = dyn_cast<ConstantInt>(sel->getFalseValue());
+    if (!yes || !no || yes == no || yes->isNegative() || no->isNegative())
+        return {};
+    for (auto* user : gep->users()) {
+        auto* inst = dyn_cast<Instruction>(user);
+        if (!inst || !isa<LoadInst, StoreInst>(inst) || inst->isAtomic() || inst->isVolatile())
+            return {};
+        if (getLoadStorePointerOperand(inst) != gep || inst->hasMetadata() ||
+            inst->hasDbgRecords() || getLoadStoreType(inst) != getLoadStoreType(op) ||
+            getLoadStoreAlignment(inst) != getLoadStoreAlignment(op))
+            return {};
+    }
+    return IndexedAccess{op, gep, sel, yes, no};
+}
+
+// A guard may skip the later access. Never move the arithmetic or any memory
+// operation across it. Stop at joins, calls, lifetime changes and unverified
+// writes. The converted stores themselves are already ordered and checked.
+bool follows(const IndexedAccess& first, const IndexedAccess& next, const DominatorTree& dom,
+             const SmallPtrSetImpl<Instruction*>& converted) {
+    if (!dom.dominates(first.address, next.index))
+        return false;
+    auto* block = next.index->getParent();
+    auto it = next.index->getIterator();
+    for (;;) {
+        while (it != block->begin()) {
+            auto* op = &*--it;
+            if (op == first.index)
+                return true;
+            if (isa<CallBase>(op) || op->isAtomic() || op->isVolatile() ||
+                (op->mayHaveSideEffects() && !converted.contains(op)))
+                return false;
+        }
+        auto* pred = block->getSinglePredecessor();
+        if (!pred || !dom.properlyDominates(pred, block))
+            return false;
+        block = pred;
+        it = block->end();
+    }
+}
 } // namespace
 
 std::optional<ConditionalAccess> checkConditionalAccess(llvm::BranchInst& branch,
@@ -313,5 +386,102 @@ std::optional<ConditionalAccess> checkConditionalAccess(llvm::BranchInst& branch
     if (!distinct || !stable(branch.getCondition(), dom, inputs))
         return {};
     return site;
+}
+
+void shareConditionalOffsets(llvm::ArrayRef<llvm::WeakVH> accesses, const llvm::DominatorTree& dom,
+                             const ConditionalInputs& inputs) {
+    using namespace llvm;
+    SmallVector<IndexedAccess> fields;
+    SmallPtrSet<Instruction*, 8> converted;
+    for (auto& handle : accesses) {
+        auto* op = dyn_cast_or_null<Instruction>(handle);
+        if (!op)
+            continue;
+        if (auto field = indexed(op)) {
+            fields.push_back(*field);
+            converted.insert(op);
+        }
+    }
+    if (fields.size() < 2)
+        return;
+
+    // LLVM may already have selected fields feeding the stored values.
+    // Follow the actual data dependencies, without authorizing a branch.
+    const auto marked = fields.size();
+    SmallPtrSet<Instruction*, 8> included;
+    for (size_t i = 0; i < marked; ++i) {
+        auto field = fields[i];
+        auto* store = dyn_cast<StoreInst>(field.access);
+        if (!store || !inputs.defined(*field.address->getPointerOperand()))
+            continue;
+        SmallVector<Value*> pending{store->getValueOperand()};
+        SmallPtrSet<Instruction*, 32> seen;
+        while (!pending.empty()) {
+            auto* op = dyn_cast<Instruction>(pending.pop_back_val());
+            if (!op || !seen.insert(op).second || converted.contains(op))
+                continue;
+            if (isa<LoadInst>(op)) {
+                if (auto read = indexed(op);
+                    read && field.sameField(*read) && included.insert(op).second)
+                    fields.push_back(*read);
+            } else if (isa<PHINode, BinaryOperator, CastInst, ICmpInst, SelectInst>(op)) {
+                for (auto& operand : op->operands())
+                    pending.push_back(operand);
+            }
+        }
+    }
+
+    // Data dependencies can be discovered in reverse program order. Visit
+    // dominators first so an index chosen as a source stays live, even when
+    // a third access could otherwise build a chain of offsets.
+    llvm::erase_if(fields, [&](const auto& field) {
+        return !dom.isReachableFromEntry(field.index->getParent());
+    });
+    dom.updateDFSNumbers();
+    llvm::sort(fields, [&](const auto& a, const auto& b) {
+        auto* x = a.index->getParent();
+        auto* y = b.index->getParent();
+        return x == y ? a.index->comesBefore(b.index)
+                      : dom.getNode(x)->getDFSNumIn() < dom.getNode(y)->getDFSNumIn();
+    });
+
+    SmallPtrSet<SelectInst*, 8> replaced;
+    SmallPtrSet<Value*, 8> proved;
+    for (auto& next : fields) {
+        auto* choice = next.index->getCondition();
+        if (replaced.contains(next.index))
+            continue;
+        for (auto& first : fields) {
+            if (first.index == next.index)
+                break;
+            if (first.index->getCondition() != choice || replaced.contains(first.index) ||
+                !first.sameBase(next))
+                continue;
+            // All four indices fit the nonnegative signed domain of the
+            // target index type. Check each order before subtracting.
+            bool subtract = next.yes->getValue().ult(first.yes->getValue());
+            auto& high = subtract ? first : next;
+            auto& low = subtract ? next : first;
+            if (high.yes->getValue().ule(low.yes->getValue()) ||
+                high.no->getValue().ule(low.no->getValue()))
+                continue;
+            auto step = high.yes->getValue() - low.yes->getValue();
+            if (step != high.no->getValue() - low.no->getValue() ||
+                !follows(first, next, dom, converted))
+                continue;
+            if (!proved.contains(choice) && !stable(choice, dom, inputs))
+                break;
+            proved.insert(choice);
+            auto* delta = ConstantInt::get(choice->getContext(), step);
+            auto code = subtract ? Instruction::Sub : Instruction::Add;
+            auto* index =
+                BinaryOperator::Create(code, first.index, delta, "", next.index->getIterator());
+            next.address->setOperand(1, index);
+            replaced.insert(next.index);
+            break;
+        }
+    }
+    for (auto* old : replaced)
+        old->eraseFromParent();
 }
 } // namespace ebi::aot

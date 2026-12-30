@@ -30,20 +30,25 @@ llvm::Value* address(llvm::IRBuilder<>& ir, llvm::Value* choice, const AccessPai
     return ir.CreateGEP(gep->getSourceElementType(), pair.base, offset, "", gep->getNoWrapFlags());
 }
 
-void convert(const ConditionalAccess& site, llvm::DomTreeUpdater& updater) {
+void convert(const ConditionalAccess& site, llvm::DomTreeUpdater& updater,
+             llvm::SmallVectorImpl<llvm::WeakVH>& accesses) {
     auto* branch = site.branch;
     auto* parent = branch->getParent();
     auto* yes = branch->getSuccessor(0);
     auto* no = branch->getSuccessor(1);
     llvm::IRBuilder<> ir(branch);
-    llvm::Value* result{};
+    llvm::Instruction* result{};
     for (const auto& pair : site.pairs) {
         auto* ptr = address(ir, branch->getCondition(), pair);
         if (auto* load = llvm::dyn_cast<llvm::LoadInst>(pair.yes)) {
             result = ir.CreateAlignedLoad(load->getType(), ptr, load->getAlign());
+            if (pair.base)
+                accesses.emplace_back(result);
         } else {
             auto* store = llvm::cast<llvm::StoreInst>(pair.yes);
-            ir.CreateAlignedStore(store->getValueOperand(), ptr, store->getAlign());
+            auto* write = ir.CreateAlignedStore(store->getValueOperand(), ptr, store->getAlign());
+            if (pair.base)
+                accesses.emplace_back(write);
         }
     }
 
@@ -486,11 +491,16 @@ bool convertConditionalAccesses(llvm::Module& module, const ConditionalInputs& i
             continue;
         llvm::DominatorTree tree(fn);
         llvm::DomTreeUpdater updater(tree, llvm::DomTreeUpdater::UpdateStrategy::Eager);
+        llvm::SmallVector<llvm::WeakVH, 8> accesses;
         for (auto* branch : branches)
             if (auto site = checkConditionalAccess(*branch, tree, inputs)) {
-                convert(*site, updater);
+                convert(*site, updater, accesses);
                 changed = true;
             }
+        // Preserve the original SSA witnesses until every decision has
+        // been checked. Nested conversions may erase an earlier access.
+        if (accesses.size() > 1)
+            shareConditionalOffsets(accesses, tree, inputs);
     }
     return changed;
 }

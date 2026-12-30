@@ -59,6 +59,12 @@ def structure(folder, active, direct):
         [choice] = re.findall(VALUE + r" = trunc nuw i8 %\d+ to i1", body)
         offsets = {v: (int(a), int(b)) for v, a, b in re.findall(
             VALUE + rf" = select i1 {choice}, i64 (\d+), i64 (\d+)", body)}
+        # One index selects the channel. Each field retains its own width,
+        # displacement and alignment, including the gap for the untouched id.
+        [base] = offsets
+        check(offsets[base] == (0, 8), body)
+        for index, step in re.findall(VALUE + rf" = add i64 {re.escape(base)}, (\d+)", body):
+            offsets[index] = tuple(pos + int(step) for pos in offsets[base])
         addresses = {p: offsets[i] for p, i in re.findall(
             VALUE + r" = getelementptr inbounds nuw i8, ptr %slot, i64 " + VALUE, body)}
         writes = [(int(width), addresses[p]) for width, p in re.findall(
